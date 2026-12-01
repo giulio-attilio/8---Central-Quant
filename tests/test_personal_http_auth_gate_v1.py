@@ -316,6 +316,18 @@ def _load_real_flask_auth_app(*, draining=False, runtime_ready=True):
         methods=["GET", "POST"],
     )
     app.add_url_rule(
+        "/history/simulate",
+        "synthetic_history_simulate",
+        synthetic_mutation,
+        methods=["GET", "POST"],
+    )
+    app.add_url_rule(
+        "/simulate/full",
+        "synthetic_simulate_full",
+        synthetic_mutation,
+        methods=["GET", "POST"],
+    )
+    app.add_url_rule(
         "/memorystabilizer",
         "synthetic_memory_stabilizer_legacy",
         synthetic_mutation,
@@ -706,6 +718,59 @@ def test_authenticated_get_cannot_commit_registry_query_mutation(monkeypatch):
     assert app.test_mutations == ["GET", "POST"]
     assert preview.status_code == 200
     assert posted.status_code == 200
+
+
+def test_authenticated_head_cannot_commit_registry_query_mutation(monkeypatch):
+    monkeypatch.setenv("CENTRAL_PERSONAL_HTTP_USER", "local-operator")
+    monkeypatch.setenv("CENTRAL_PERSONAL_HTTP_PASSWORD", "synthetic-only-password")
+    app = _load_real_flask_auth_app()
+    client = app.test_client()
+    valid = _runtime_basic_header()
+
+    mutation_intents = (
+        "/registrymode?commit=true",
+        "/history/rotation/commit/text",
+        "/learning/refresh",
+        "/memory/stabilizer?gc=true",
+        "/falcon/centralonly/reconcile?commit=true",
+        "/traderegistry/sync/confirm",
+        "/disasterstop?commit=true",
+        "/paperupdate?close=true",
+        "/execution/engine/run?execute=true",
+        "/realpnlr?commit=true",
+        "/adaptive/build?commit=true",
+        "/executive/alerts/check?check_only=false",
+        "/policyexpiration?check_only=false",
+    )
+    responses = [
+        client.head(path, headers={"Authorization": valid})
+        for path in mutation_intents
+    ]
+
+    assert [response.status_code for response in responses] == [405] * len(
+        mutation_intents
+    )
+    assert all(response.data == b"" for response in responses)
+    assert app.test_mutations == []
+
+
+@pytest.mark.parametrize("method", ("GET", "HEAD"))
+@pytest.mark.parametrize("path", ("/history/simulate", "/simulate/full"))
+def test_authenticated_simulation_routes_cannot_write_via_get_or_head(
+    method, path, monkeypatch
+):
+    monkeypatch.setenv("CENTRAL_PERSONAL_HTTP_USER", "local-operator")
+    monkeypatch.setenv("CENTRAL_PERSONAL_HTTP_PASSWORD", "synthetic-only-password")
+    monkeypatch.setenv("ENABLE_HISTORY_SIMULATION", "true")
+    monkeypatch.setenv("ENABLE_SIMULATION_ENDPOINT", "true")
+    app = _load_real_flask_auth_app()
+    client = app.test_client()
+    valid = _runtime_basic_header()
+
+    response = getattr(client, method.lower())(path, headers={"Authorization": valid})
+
+    assert response.status_code == 405
+    assert app.test_mutations == []
 
 
 def test_authenticated_get_cannot_confirm_registry_sync_or_disaster_stop(monkeypatch):

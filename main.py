@@ -31881,7 +31881,7 @@ def history_audit_route():
         return {"ok": False, "error": str(exc)}
     
 
-@app.route("/history/simulate")
+@app.route("/history/simulate", methods=["GET", "POST"])
 def history_simulate_route():
     if os.environ.get("ENABLE_HISTORY_SIMULATION", "false").lower() != "true":
         return {"ok": False, "error": "history simulation disabled"}
@@ -32001,7 +32001,7 @@ def simulate_route(key=None):
     return {"text": build_simulate_report(key)}
 
 
-@app.route("/simulate/full")
+@app.route("/simulate/full", methods=["GET", "POST"])
 def simulate_full_route():
     if str(os.environ.get("ENABLE_SIMULATION_ENDPOINT", "false")).strip().lower() != "true":
         return {"ok": False, "error": "simulation endpoint disabled"}

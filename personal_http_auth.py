@@ -38,8 +38,8 @@ def central_personal_http_auth_expected_passwords(*, now=None):
 
 
 def central_personal_http_get_mutation_block(method, path, args):
-    """Reject mutation intent over GET, even for an authenticated caller."""
-    if str(method or "").strip().upper() != "GET":
+    """Reject mutation intent over GET/HEAD, even for an authenticated caller."""
+    if str(method or "").strip().upper() not in {"GET", "HEAD"}:
         return None
 
     normalized_path = str(path or "").split("?", 1)[0].strip().lower().rstrip("/") or "/"
@@ -47,6 +47,10 @@ def central_personal_http_get_mutation_block(method, path, args):
         "/history/rotation/commit/text",
         "/history/rotation/emergency/commit/text",
         "/history/trades/rebuild",
+        # These simulation endpoints append synthetic events to persistent
+        # history when enabled; they must not execute on GET or Flask's HEAD.
+        "/history/simulate",
+        "/simulate/full",
         "/policyautorelease",
         "/executive/policy/auto_release",
         "/policypriority",
