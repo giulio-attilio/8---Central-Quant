@@ -773,6 +773,35 @@ def test_authenticated_simulation_routes_cannot_write_via_get_or_head(
     assert app.test_mutations == []
 
 
+@pytest.mark.parametrize("path", ("/history/simulate", "/simulate/full"))
+def test_authenticated_cross_site_post_cannot_execute_simulation_mutation(
+    path, monkeypatch
+):
+    monkeypatch.setenv("CENTRAL_PERSONAL_HTTP_USER", "local-operator")
+    monkeypatch.setenv("CENTRAL_PERSONAL_HTTP_PASSWORD", "synthetic-only-password")
+    monkeypatch.setenv("ENABLE_HISTORY_SIMULATION", "true")
+    monkeypatch.setenv("ENABLE_SIMULATION_ENDPOINT", "true")
+    app = _load_real_flask_auth_app()
+    client = app.test_client()
+    valid = _runtime_basic_header()
+
+    response = client.post(
+        path,
+        headers={
+            "Authorization": valid,
+            "Origin": "https://attacker.example",
+            "Sec-Fetch-Site": "cross-site",
+        },
+    )
+
+    assert response.status_code == 403
+    assert response.get_json() == {
+        "ok": False,
+        "status": "CROSS_SITE_REQUEST_BLOCKED",
+    }
+    assert app.test_mutations == []
+
+
 def test_authenticated_get_cannot_confirm_registry_sync_or_disaster_stop(monkeypatch):
     monkeypatch.setenv("CENTRAL_PERSONAL_HTTP_USER", "local-operator")
     monkeypatch.setenv("CENTRAL_PERSONAL_HTTP_PASSWORD", "synthetic-only-password")
