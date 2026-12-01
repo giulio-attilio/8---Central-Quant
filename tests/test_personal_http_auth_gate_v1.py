@@ -774,6 +774,27 @@ def test_authenticated_simulation_routes_cannot_write_via_get_or_head(
 
 
 @pytest.mark.parametrize("path", ("/history/simulate", "/simulate/full"))
+def test_unauthenticated_simulation_post_cannot_reach_mutation_handler(
+    path, monkeypatch
+):
+    monkeypatch.setenv("CENTRAL_PERSONAL_HTTP_USER", "local-operator")
+    monkeypatch.setenv("CENTRAL_PERSONAL_HTTP_PASSWORD", "synthetic-only-password")
+    monkeypatch.setenv("ENABLE_HISTORY_SIMULATION", "true")
+    monkeypatch.setenv("ENABLE_SIMULATION_ENDPOINT", "true")
+    app = _load_real_flask_auth_app()
+    client = app.test_client()
+
+    response = client.post(path)
+
+    assert response.status_code == 401
+    assert response.get_json() == {
+        "ok": False,
+        "status": "PRIVATE_HTTP_AUTH_REQUIRED",
+    }
+    assert app.test_mutations == []
+
+
+@pytest.mark.parametrize("path", ("/history/simulate", "/simulate/full"))
 def test_authenticated_cross_site_post_cannot_execute_simulation_mutation(
     path, monkeypatch
 ):
