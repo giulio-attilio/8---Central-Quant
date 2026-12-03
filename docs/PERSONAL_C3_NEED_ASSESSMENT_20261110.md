@@ -991,3 +991,28 @@ BingX, nem reconcilia o sinal histórico. A alteração ainda precisa ser
 registrada em commit local e, separadamente, validada/publicada antes de chegar
 ao Render; nenhum push/deploy ou acesso a estado/credenciais de produção foi
 feito nesta etapa.
+
+#### Revalidação read-only de runtime Render — 2026-12-03 19:11 UTC
+
+No workspace confirmado `Central Quant`, o serviço `central-robos-bingx` segue
+na branch `codex/prod-wsgi-20261125`, com auto-deploy `no/off`, uma instância
+Standard, disco persistente de 4 GB em `/data` e health check HTTP `/healthz`.
+O IP allowlist está aberto a `0.0.0.0/0`; portanto é um serviço público e a
+autenticação do aplicativo é uma fronteira crítica, não uma defesa opcional.
+O deploy Live listado é `e697a6a146db72d0eb9e130964ec4208d2fe4a36`; não é o
+HEAD local `04cbdaa354310a7f3c8a8014e0dad33609bf9241`.
+
+Métricas agregadas da hora anterior mostraram processo respondendo, uso de
+memória entre aproximadamente 0,85 e 0,97 GB, respostas HTTP 200 nos buckets
+amostrados e p95 HTTP de aproximadamente 4–5 ms nos pontos disponíveis. Não
+houve leitura de logs nesta checagem. Essas métricas demonstram disponibilidade
+web limitada ao período consultado; não verificam autenticação efetiva das
+rotas, runtime readiness sem chamada autenticada, saúde do disco/latch/ledgers,
+integração da BingX nem prontidão para trading.
+
+Não foi possível conferir o saldo atual de pipeline: a tentativa de inicializar
+o navegador falhou antes de abrir a página de billing; o último screenshot de
+cobrança é histórico e não foi usado como saldo atual. Como o custo de build
+continua incerto, nenhum push ou deploy foi feito. A validação local atual
+continua no commit `04cbdaa`; a publicação, health autenticado, latch/PAPER e
+provas de execução seguem gates não satisfeitos.
