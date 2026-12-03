@@ -1010,6 +1010,11 @@ web limitada ao período consultado; não verificam autenticação efetiva das
 rotas, runtime readiness sem chamada autenticada, saúde do disco/latch/ledgers,
 integração da BingX nem prontidão para trading.
 
+No mesmo horário, uma consulta HTTPS sem credenciais retornou `/healthz` **200**
+e `/livestatus` **401**. Isso confirma somente que o health probe público
+responde e que esse endpoint de status rejeita acesso anônimo; não se tentou
+autenticação nesta checagem.
+
 Não foi possível conferir o saldo atual de pipeline: a tentativa de inicializar
 o navegador falhou antes de abrir a página de billing; o último screenshot de
 cobrança é histórico e não foi usado como saldo atual. Como o custo de build
