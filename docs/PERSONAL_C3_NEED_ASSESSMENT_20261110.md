@@ -1051,3 +1051,8 @@ runner offline que bloqueia rede/subprocessos; `git diff --check` passou. O test
 de reprodução e sua correção estão no worktree local, ainda não commitados ou
 publicados. Evidência sintética não prova formatos reais de todos os retornos
 BingX nem serializa ordens manuais/out-of-band.
+
+Reexecutei a seleção de armazenamento no Ubuntu WSL com o mesmo runner: **21
+passed**, incluindo os testes POSIX de `flock` e persistência temporária. A
+revalidação POSIX foi feita depois do patch de lógica; nenhum pacote foi
+instalado e não houve acesso à rede.
