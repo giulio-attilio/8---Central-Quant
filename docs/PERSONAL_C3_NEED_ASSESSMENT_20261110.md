@@ -944,3 +944,18 @@ alterar o ambiente compartilhado. Essa correção está commitada localmente no
 SHA `59a5ca51b80c5567571f719a711ef7b4f9658261`, na branch
 `codex/personal-falcon-safe-release-20261203`; não está no SHA Live e não foi
 publicada.
+
+#### Regressão ampliada após a reserva de capacidade — 2026-12-03
+
+No HEAD `62e4c4ff826a4bcd9b99acfa4b12e227393ac9bb`, executei novamente o
+runner isolado `tests/run_falcon_pilot_minimal_offline.py` com a rede bloqueada
+pelo próprio runner e dependências locais já existentes, sem instalação:
+
+- `--personal-execution-safety`: **520 passed** em 1059,56 s.
+- `--personal-lifecycle-completeness`: **925 passed, 1 skipped** em 693,98 s.
+
+As duas seleções foram concluídas com código de saída zero após a correção de
+reserva de capacidade documentada acima. Isso reforça a validação do candidato
+local; não prova comportamento da BingX, saúde do `/data`, reconciliação do
+histórico PAPER ou prontidão LIVE. Nenhum estado de produção foi consultado ou
+alterado nesta execução.
