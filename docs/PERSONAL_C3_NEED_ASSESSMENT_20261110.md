@@ -954,8 +954,18 @@ pelo próprio runner e dependências locais já existentes, sem instalação:
 - `--personal-execution-safety`: **520 passed** em 1059,56 s.
 - `--personal-lifecycle-completeness`: **925 passed, 1 skipped** em 693,98 s.
 - `--personal-http-auth`: **252 passed** em 85,25 s.
+- `--broker-account-entry-capacity`: **10 passed** em 0,69 s.
 
-As três seleções foram concluídas com código de saída zero após a correção de
+Auditoria estática do caminho de ordens no mesmo código identificou um único
+sink bruto `ex.create_order`, dentro de
+`broker._create_order_with_reserved_attempt`; o teste de contrato também
+rejeita aliases/dynamic lookups como bypass. A única chamada com papel
+`ROLE_ENTRY` inventariada é `broker.place_market_order`; os caminhos de
+Execution Engine e Predator chegam a esse broker. A reserva de capacidade
+abrange os escritores Central sob o lock do arquivo persistente, mas não
+serializa ordens manuais/out-of-band ou writers externos não inventariados.
+
+As quatro seleções foram concluídas com código de saída zero após a correção de
 reserva de capacidade documentada acima. Isso reforça a validação do candidato
 local; não prova comportamento da BingX, saúde do `/data`, reconciliação do
 histórico PAPER ou prontidão LIVE. Nenhum estado de produção foi consultado ou
