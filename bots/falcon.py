@@ -1930,6 +1930,13 @@ def falcon_position_has_live_order_evidence(pos):
         "terminal_stop_emergency_last_decision",
         "stop_replacement_in_progress",
         "tp50_partial_pending",
+        # These markers are written only after a LIVE entry acknowledgement,
+        # broker-stop reservation/replacement, or broker ownership readback.
+        # Presence is significant even when the stored value is false/unknown.
+        "entry_ack_persistence_degraded",
+        "entry_ownership_verified",
+        "client_order_id_reservation_status",
+        "falcon_client_order_id_generator_version",
     )
     if any(field in pos for field in live_position_evidence_fields):
         return True
