@@ -1015,6 +1015,13 @@ e `/livestatus` **401**. Isso confirma somente que o health probe público
 responde e que esse endpoint de status rejeita acesso anônimo; não se tentou
 autenticação nesta checagem.
 
+No HEAD local `27a180d`, as seleções offline de admissão de capacidade foram
+reexecutadas: `--broker-account-entry-capacity` (**10 passed**) e
+`--account-entry-capacity-storage` no Windows (**17 passed, 2 skipped**). O
+runner manteve a rede e subprocessos bloqueados; os dois skips correspondem a
+casos POSIX-only. Isso verifica fixtures e contenção local, não writers
+out-of-band, estado da conta BingX nem comportamento do SHA Live.
+
 Não foi possível conferir o saldo atual de pipeline: a tentativa de inicializar
 o navegador falhou antes de abrir a página de billing; o último screenshot de
 cobrança é histórico e não foi usado como saldo atual. Como o custo de build
