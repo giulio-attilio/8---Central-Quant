@@ -796,6 +796,97 @@ def test_paper_persistence_marker_does_not_change_live_mode_gate():
     assert health.get("falcon_paper_persistence_reconciliation_required") is None
 
 
+def test_unresolved_paper_latch_does_not_bypass_live_disabled_control():
+    health = {"falcon_live_management_reconciliation_ready": True}
+    latch_reads = []
+
+    def paper_latch_reader():
+        latch_reads.append(True)
+        return True
+
+    execute = _function(
+        "execute_signal_if_allowed",
+        {
+            "FALCON_MODE": "LIVE",
+            "HEALTH": health,
+            "falcon_paper_persistence_reconciliation_required": paper_latch_reader,
+            "FALCON_REAL_NOTIONAL_USDT": 50.0,
+            "FALCON_REQUIRE_REAL_TP50_CAPABLE": False,
+            "FALCON_REAL_MAX_POSITIONS": 3,
+            "ENABLE_REAL_TRADING": False,
+            "safe_float": _safe_float,
+            "falcon_resolve_partial_capable_notional": lambda _sig: {
+                "allowed": True,
+                "notional_usdt": 50.0,
+            },
+            "falcon_live_positions_count": lambda _positions: 0,
+            "central_can_open_trade": lambda _sig, positions=None: {
+                "allowed": True,
+                "decision": "ALLOW",
+            },
+        },
+        definition_index=0,
+    )
+
+    allowed, decision = execute(
+        {"id": "SYNTHETIC-LIVE", "symbol": "BTCUSDT", "side": "LONG"},
+        positions={
+            "paper": {
+                "falcon_persistence_failure_components": [
+                    "REGISTRY_SYNC_FAILED"
+                ]
+            }
+        },
+    )
+
+    assert allowed is False
+    assert decision["decision"] == "DENY"
+    assert "ENABLE_REAL_TRADING=false" in decision["reasons"]
+    assert latch_reads == []
+    assert health.get("falcon_paper_persistence_reconciliation_required") is None
+    assert "last_execution_order" not in health
+
+
+def test_live_entry_denies_invalid_position_snapshot_before_central_gate():
+    health = {"falcon_live_management_reconciliation_ready": True}
+    central_calls = []
+
+    def invalid_position_count(_positions):
+        raise ValueError("FALCON_POSITION_ROW_INVALID_FOR_LIVE_CAP")
+
+    execute = _function(
+        "execute_signal_if_allowed",
+        {
+            "FALCON_MODE": "LIVE",
+            "HEALTH": health,
+            "ENABLE_REAL_TRADING": True,
+            "FALCON_REAL_NOTIONAL_USDT": 50.0,
+            "FALCON_REQUIRE_REAL_TP50_CAPABLE": False,
+            "FALCON_REAL_MAX_POSITIONS": 3,
+            "safe_float": _safe_float,
+            "falcon_resolve_partial_capable_notional": lambda _sig: {
+                "allowed": True,
+                "notional_usdt": 50.0,
+            },
+            "falcon_live_positions_count": invalid_position_count,
+            "central_can_open_trade": lambda *_args, **_kwargs: central_calls.append(
+                True
+            ) or {"allowed": True, "decision": "ALLOW"},
+        },
+        definition_index=0,
+    )
+
+    allowed, decision = execute(
+        {"id": "SYNTHETIC-LIVE", "symbol": "BTCUSDT", "side": "LONG"},
+        positions={"corrupt-row": None},
+    )
+
+    assert allowed is False
+    assert decision["status"] == "FALCON_OPEN_POSITION_STATE_INVALID"
+    assert central_calls == []
+    assert "last_execution_order" not in health
+
+
 def test_paper_persistence_latch_survives_fresh_runtime_and_fails_closed_on_corruption(
     monkeypatch, tmp_path
 ):

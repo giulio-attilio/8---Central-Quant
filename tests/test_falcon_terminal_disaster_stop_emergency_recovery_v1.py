@@ -31,6 +31,14 @@ FALCON_SOURCE = ROOT / "bots" / "falcon.py"
 
 def _load_final_functions(names: tuple[str, ...], globals_dict: dict) -> dict:
     """Compile selected final definitions without importing Falcon's runtime."""
+    if "management_loop" in names:
+        names = tuple(
+            dict.fromkeys(
+                (*names,
+                 "falcon_position_has_live_order_evidence",
+                 "falcon_position_is_quarantined_paper")
+            )
+        )
     tree = ast.parse(FALCON_SOURCE.read_text(encoding="utf-8"))
     selected = []
     for name in names:

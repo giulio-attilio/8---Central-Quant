@@ -308,25 +308,16 @@ class HistoryEventBusSmokeTest(unittest.TestCase):
             self.assertIn("events", query_payload)
             self.assertGreaterEqual(len(query_payload["events"]), 1)
 
-    def test_simulate_full_is_blocked_by_default(self):
+    def test_simulate_full_get_is_rejected_by_default(self):
         with central_main.app.test_client() as client:
             response = client.get("/simulate/full")
-            self.assertEqual(response.status_code, 200)
-            payload = response.get_json()
-            self.assertFalse(payload["ok"])
-            self.assertEqual(payload["error"], "simulation endpoint disabled")
+            self.assertEqual(response.status_code, 405)
 
-    def test_simulate_full_runs_when_enabled(self):
+    def test_simulate_full_get_is_rejected_even_when_enabled(self):
         with mock.patch.dict(central_main.os.environ, {"ENABLE_SIMULATION_ENDPOINT": "true"}, clear=False):
             with central_main.app.test_client() as client:
                 response = client.get("/simulate/full")
-                self.assertEqual(response.status_code, 200)
-                payload = response.get_json()
-                self.assertTrue(payload["ok"])
-                self.assertEqual(payload["generated"], 8)
-                self.assertIn("stats_after", payload)
-                self.assertIn("query_predator", payload)
-                self.assertIn("riskstats_hint", payload)
+                self.assertEqual(response.status_code, 405)
 
     def test_calculate_performance_metrics_from_closed_trades(self):
         history_manager.log_event("TRADE_CLOSED", {"symbol": "BTCUSDT", "pnl_pct": 2.5}, source="unit-test", trade_id="P-1")

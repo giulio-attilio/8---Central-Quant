@@ -1,7 +1,7 @@
 """Run the existing Falcon safety regressions without external access.
 
 Usage: python3 -I tests/run_falcon_pilot_minimal_offline.py
-       [--upstash-sdk-contract|--account-client-order-authority|--live-position-risk-gate|--position-snapshot-reuse|--paper-registry-source-preview|--paper-registry-source-capture|--falcon-telegram-command-auth|--telegram-command-auth|--central-telegram-command-auth|--history-memory-state-io|--history-render-rewrite-guard|--lifecycle-shadow-bridge-storage-guard|--central-runtime-lock-guard|--paper-main-storage-guard|--data-status-lock-guard|--arb-tail-storage-guard|--policy-storage-guard|--journal-learning-storage-guard|--memory-profiler-storage-guard|--paper-integrated-disk-guard-no-flask|--predator-daily-summary-storage-guard|--personal-lifecycle-no-ccxt]
+       [--upstash-sdk-contract|--account-client-order-authority|--live-position-risk-gate|--position-snapshot-reuse|--paper-registry-source-preview|--paper-registry-source-capture|--falcon-telegram-command-auth|--telegram-command-auth|--central-telegram-command-auth|--history-memory-state-io|--history-render-rewrite-guard|--lifecycle-shadow-bridge-storage-guard|--central-runtime-lock-guard|--paper-main-storage-guard|--data-status-lock-guard|--arb-tail-storage-guard|--policy-storage-guard|--journal-learning-storage-guard|--memory-profiler-storage-guard|--paper-integrated-disk-guard-no-flask|--predator-daily-summary-storage-guard|--personal-lifecycle-completeness|--personal-lifecycle-no-ccxt]
 Some tests import main.py, so runtime auto-start is disabled before collection.
 Pytest is loaded only after network, subprocess and .env-file access are denied.
 """
@@ -386,6 +386,7 @@ if __name__ == "__main__":
             "test_broker_entry_fill_stop_sizing_v1.py",
             "test_broker_managed_entry_cancel_v1.py",
             "test_broker_managed_close_timeout_semantics_v1.py",
+            "test_falcon_signal_identity_v2_7a_1.py",
             "test_personal_bot_positions_read_fail_closed_v1.py",
             "test_falcon_initial_stop_failure_containment_v1.py",
             "test_falcon_disaster_stop_failure_forensics_v1.py",

@@ -1903,9 +1903,196 @@ def calc_falcon_score(row, close, atr, range_size, breakout_size, volume_rel, ad
     return score, breakout_atr, range_atr
 
 
+def falcon_position_has_live_order_evidence(pos):
+    if not isinstance(pos, dict):
+        return False
+    # Presence of these fields is evidence even when a terminal attempt is
+    # explicitly false or unresolved. The direct position writers are LIVE
+    # order/stop-management paths; entry_order_snapshot is retained as a
+    # defensive marker for legacy/embedded snapshots, not a confirmed direct
+    # position writer in the current code.
+    live_position_evidence_fields = (
+        "initial_stop_failure_containment",
+        "live_management_reconciliation_pending",
+        "live_management_block_reason",
+        "live_stop_crossed_at",
+        "live_stop_crossed_epoch",
+        "live_stop_verification",
+        "entry_order_snapshot",
+        "stop_anomaly_detected",
+        "stop_anomaly_last_reason",
+        "stop_verification_signature",
+        "terminal_stop_emergency_recovery",
+        "terminal_stop_emergency_incident_id",
+        "terminal_stop_emergency_sent",
+        "terminal_stop_emergency_confirmed",
+        "terminal_stop_emergency_reconcile_required",
+        "terminal_stop_emergency_last_decision",
+        "stop_replacement_in_progress",
+        "tp50_partial_pending",
+    )
+    if any(field in pos for field in live_position_evidence_fields):
+        return True
+    if any(
+        isinstance(field, str)
+        and field.startswith(("broker_stop_", "disaster_stop_", "stop_order_"))
+        for field in pos
+    ):
+        return True
+    # A malformed or empty nested order snapshot cannot prove that the row is
+    # PAPER. Treat present-but-invalid/incomplete containers as order evidence
+    # so callers fail closed instead of quarantining a possibly LIVE row.
+    if "live_order" in pos and not isinstance(pos.get("live_order"), dict):
+        return True
+    live_order = pos.get("live_order") or {}
+    if "info" in live_order and (
+        not isinstance(live_order.get("info"), dict)
+        or not live_order.get("info")
+    ):
+        return True
+    if "disaster_stop" in live_order and not isinstance(
+        live_order.get("disaster_stop"), dict
+    ):
+        return True
+    if "disaster_stop" in live_order and not live_order.get("disaster_stop"):
+        return True
+    if "order" in live_order and (
+        not isinstance(live_order.get("order"), dict)
+        or not live_order.get("order")
+    ):
+        return True
+    live_order_info = live_order.get("info") or {}
+    live_order_disaster_stop = live_order.get("disaster_stop") or {}
+    return bool(
+        any(
+            pos.get(field)
+            for field in (
+                "live_order_id",
+                "bingx_order_id",
+                "exchange_order_id",
+                "broker_order_id",
+                "order_id",
+                "orderId",
+                "orderID",
+                "entry_order_id",
+                "broker_entry_order_id",
+                "close_order_id",
+                "tp50_real_order_id",
+                "tp50_order_id",
+                "emergency_close_order_id",
+                "broker_stop_order_id",
+                "disaster_stop_order_id",
+                "stop_order_id",
+                "broker_stop_client_order_id",
+                "disaster_stop_client_order_id",
+                "stop_client_order_id",
+                "live_client_order_id",
+                "client_order_id",
+                "clientOrderId",
+                "clientOrderID",
+                "entry_client_order_id",
+                "close_client_order_id",
+                "tp50_client_order_id",
+                "emergency_close_client_order_id",
+                "broker_client_order_id",
+                "broker_entry_reference",
+                "broker_ack_at",
+                "initial_stop_failure_incident_id",
+            )
+        )
+        or pos.get("execution_sent")
+        or pos.get("entry_sent")
+        or ("execution_sent" in pos and pos.get("execution_sent") is not False)
+        or ("entry_sent" in pos and pos.get("entry_sent") is not False)
+        or (
+            "entry_acknowledged" in pos
+            and pos.get("entry_acknowledged") is not None
+        )
+        or (
+            "send_outcome_unknown" in pos
+            and pos.get("send_outcome_unknown") is not False
+        )
+        or pos.get("tp50_real_executed")
+        or pos.get("emergency_close_attempted")
+        or pos.get("emergency_close_sent")
+        or pos.get("emergency_close_confirmed")
+        or pos.get("tp50_real_execution")
+        or pos.get("real_management_version")
+        or pos.get("falcon_live_execution_path")
+        or pos.get("initial_stop_failure_containment_triggered")
+        or pos.get("stop_client_order_id_pending")
+        or pos.get("tp50_client_order_id_pending")
+        or pos.get("client_order_id_reservation")
+        or pos.get("entry_acknowledged")
+        or pos.get("disaster_stop_created")
+        or pos.get("disaster_stop_operationally_armed")
+        or pos.get("disaster_stop_order_id_readback_verified")
+        or live_order.get("order_id")
+        or live_order.get("orderId")
+        or live_order.get("orderID")
+        or live_order.get("order")
+        or live_order.get("client_order_id")
+        or live_order.get("clientOrderId")
+        or live_order.get("clientOrderID")
+        or live_order.get("client_tag")
+        or live_order.get("id")
+        or live_order.get("sent")
+        or ("sent" in live_order and live_order.get("sent") is not False)
+        or (
+            "send_attempted" in live_order
+            and live_order.get("send_attempted") is not False
+        )
+        or live_order_info.get("orderId")
+        or live_order_info.get("orderID")
+        or live_order_info.get("order_id")
+        or live_order_info.get("clientOrderId")
+        or live_order_info.get("clientOrderID")
+        or live_order_info.get("client_order_id")
+        or live_order_disaster_stop.get("order_id")
+        or live_order_disaster_stop.get("orderId")
+        or live_order_disaster_stop.get("client_order_id")
+        or live_order_disaster_stop.get("clientOrderId")
+        or live_order_disaster_stop.get("clientOrderID")
+        or live_order_disaster_stop.get("expected_client_order_id")
+        or live_order_disaster_stop.get("expected_disaster_stop_client_order_id")
+        or live_order_disaster_stop.get("stop_operationally_armed")
+    )
+
+
+def falcon_position_is_quarantined_paper(pos):
+    if not isinstance(pos, dict):
+        return False
+    execution_mode = str(pos.get("execution_mode") or "").strip().upper()
+    registry_mode = str(pos.get("registry_mode") or "").strip().upper()
+    return (
+        execution_mode == "PAPER"
+        and registry_mode in {"", "PAPER"}
+        and not falcon_position_has_live_order_evidence(pos)
+    )
+
+
+def falcon_open_position_count_for_runtime(positions, runtime_mode=None):
+    if not isinstance(positions, dict):
+        raise ValueError("FALCON_POSITIONS_INVALID_FOR_LIMIT")
+    mode = str(runtime_mode or FALCON_MODE or "").strip().upper()
+    return sum(
+        1
+        for pos in positions.values()
+        if not (
+            mode == "LIVE"
+            and falcon_position_is_quarantined_paper(pos)
+        )
+    )
+
+
 def has_open_position_for_symbol(positions, symbol, setup=None, side=None):
     for p in positions.values():
         if p.get("symbol") != symbol:
+            continue
+        if (
+            str(FALCON_MODE or "").strip().upper() == "LIVE"
+            and falcon_position_is_quarantined_paper(p)
+        ):
             continue
         if ALLOW_SAME_SYMBOL_BOTH_SETUPS:
             if setup and p.get("setup") == setup:
@@ -2140,14 +2327,20 @@ def normalize_symbol_for_central(symbol):
 
 def falcon_live_positions_count(positions=None):
     positions = positions if positions is not None else get_positions()
+    if not isinstance(positions, dict):
+        raise ValueError("FALCON_POSITIONS_INVALID_FOR_LIVE_CAP")
     count = 0
-    for p in (positions or {}).values():
+    for p in positions.values():
         if not isinstance(p, dict):
-            continue
+            raise ValueError("FALCON_POSITION_ROW_INVALID_FOR_LIVE_CAP")
         if str(p.get("status", "OPEN")).upper() in {"ENCERRADO", "CLOSED", "FECHADO"}:
             continue
-        if p.get("execution_mode") == "LIVE" or p.get("live_order_id") or p.get("bingx_order_id"):
-            count += 1
+        # Count every open row except one positively classified as PAPER.
+        # Missing/unrecognized mode or REAL registry provenance must consume
+        # the LIVE cap rather than silently permit another entry.
+        if falcon_position_is_quarantined_paper(p):
+            continue
+        count += 1
     return count
 
 
@@ -4841,11 +5034,24 @@ def execute_signal_if_allowed(sig, positions=None):
         HEALTH["last_execution_decision"] = decision
         return True, decision
 
-    if falcon_live_positions_count(positions) >= FALCON_REAL_MAX_POSITIONS:
+    try:
+        live_position_count = falcon_live_positions_count(positions)
+    except Exception as exc:
         decision = {
             "allowed": False,
             "decision": "DENY",
-            "reasons": [f"limite real Falcon atingido: {falcon_live_positions_count(positions)}/{FALCON_REAL_MAX_POSITIONS}"],
+            "status": "FALCON_OPEN_POSITION_STATE_INVALID",
+            "reasons": ["FALCON_OPEN_POSITION_STATE_INVALID"],
+            "warnings": [type(exc).__name__],
+        }
+        sig["execution_decision"] = decision
+        HEALTH["last_execution_decision"] = decision
+        return False, decision
+    if live_position_count >= FALCON_REAL_MAX_POSITIONS:
+        decision = {
+            "allowed": False,
+            "decision": "DENY",
+            "reasons": [f"limite real Falcon atingido: {live_position_count}/{FALCON_REAL_MAX_POSITIONS}"],
             "warnings": [],
         }
         sig["execution_decision"] = decision
@@ -5633,7 +5839,7 @@ def scanner_loop():
             last_candles = get_last_candles_by_symbol()
 
             for symbol in watchlist:
-                if len(positions) >= MAX_OPEN_POSITIONS:
+                if falcon_open_position_count_for_runtime(positions) >= MAX_OPEN_POSITIONS:
                     break
 
                 df = safe_fetch_ohlcv(symbol)
@@ -5648,7 +5854,7 @@ def scanner_loop():
                 funnel_inc("ativos_analisados")
 
                 for setup_key, setup_cfg in SETUPS.items():
-                    if len(positions) >= MAX_OPEN_POSITIONS:
+                    if falcon_open_position_count_for_runtime(positions) >= MAX_OPEN_POSITIONS:
                         break
 
                     sig = analyze_symbol_setup(symbol, setup_key, setup_cfg, closed)
@@ -13910,8 +14116,47 @@ def management_loop():
                 tp50 = safe_float(pos["tp50"])
                 initial_stop = safe_float(pos.get("initial_stop", stop))
                 is_real = falcon_is_live_real_position(pos)
+                position_execution_mode = str(
+                    pos.get("execution_mode") or ""
+                ).strip().upper()
+                position_registry_mode = str(
+                    pos.get("registry_mode") or ""
+                ).strip().upper()
+                has_live_order_evidence = falcon_position_has_live_order_evidence(
+                    pos
+                )
+                quarantined_paper = falcon_position_is_quarantined_paper(pos)
+                live_mode = (
+                    position_execution_mode == "LIVE"
+                    or position_registry_mode in {"LIVE", "REAL"}
+                    or has_live_order_evidence
+                )
 
-                live_mode = str(pos.get("execution_mode") or "").upper() == "LIVE" or str(pos.get("registry_mode") or "").upper() == "REAL"
+                # A LIVE runtime must not advance historical PAPER positions
+                # using current prices: that would rewrite their simulated
+                # outcome while the PAPER ledger/latch is unresolved.
+                # Preserve an explicitly PAPER-only row unchanged. Unknown
+                # modes and rows carrying any live-order evidence remain
+                # fail-closed below instead of being treated as simulations.
+                if (
+                    falcon_runtime_mode == "LIVE"
+                    and not is_real
+                    and quarantined_paper
+                ):
+                    continue
+
+                if (
+                    falcon_runtime_mode == "LIVE"
+                    and not is_real
+                    and not live_mode
+                ):
+                    live_management_reconciliation_ok = False
+                    pos["live_management_block_reason"] = (
+                        "POSITION_EXECUTION_MODE_UNVERIFIED"
+                    )
+                    positions[pid] = pos
+                    continue
+
                 if live_mode and not is_real:
                     live_management_reconciliation_ok = False
                     pos["live_management_block_reason"] = "LIVE_ORDER_IDENTITY_INSUFFICIENT"

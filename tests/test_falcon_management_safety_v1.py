@@ -19,6 +19,31 @@ BROKER_SOURCE = ROOT / "broker.py"
 
 def _load_functions(names: tuple[str, ...], globals_dict: dict) -> dict:
     """Load selected final Falcon functions without importing its runtime module."""
+    if "management_loop" in names:
+        names = tuple(
+            dict.fromkeys(
+                (*names,
+                 "falcon_position_has_live_order_evidence",
+                 "falcon_position_is_quarantined_paper")
+            )
+        )
+    if "scanner_loop" in names:
+        names = tuple(
+            dict.fromkeys(
+                (*names,
+                 "falcon_position_has_live_order_evidence",
+                 "falcon_position_is_quarantined_paper",
+                 "falcon_open_position_count_for_runtime")
+            )
+        )
+    if "falcon_live_positions_count" in names:
+        names = tuple(
+            dict.fromkeys(
+                (*names,
+                 "falcon_position_has_live_order_evidence",
+                 "falcon_position_is_quarantined_paper")
+            )
+        )
     tree = ast.parse(FALCON_SOURCE.read_text(encoding="utf-8"))
     selected = []
     for name in names:
@@ -1467,6 +1492,383 @@ def test_management_loop_central_only_preflight_skips_all_normal_management_and_
     assert positions["PID-1"]["live_management_block_reason"] == "CENTRAL_ONLY_RECONCILE_REQUIRED"
     assert [call[0] for call in broker.read_calls] == ["position", "order", "order"]
     assert broker.mutation_calls == []
+
+
+def _run_live_management_for_unreconciled_position(position):
+    drain_state = RuntimeDrainState()
+    original_position = dict(position)
+    positions = {"PID-HISTORIC": position}
+    forbidden_calls: list[str] = []
+    saved: list[dict] = []
+
+    def forbidden(name):
+        def fail(*_args, **_kwargs):
+            forbidden_calls.append(name)
+            raise AssertionError(f"historical position reached normal management: {name}")
+
+        return fail
+
+    def save_then_begin_drain(value):
+        saved.append({key: dict(row) for key, row in value.items()})
+        drain_state.begin_draining()
+        return True
+
+    namespace = _load_functions(
+        (
+            "falcon_position_has_live_order_evidence",
+            "falcon_position_is_quarantined_paper",
+            "management_loop",
+        ),
+        {
+            "safe_float": _safe_float,
+            "time": _SingleCycleClock,
+            "RUNTIME_DRAIN": drain_state,
+            "FALCON_MODE": "LIVE",
+            "data_hora_sp_str": lambda: "02/12/2026 10:00:00",
+            "HEALTH": {},
+            "get_positions": lambda: positions,
+            "save_positions": save_then_begin_drain,
+            "falcon_is_live_real_position": lambda _pos: False,
+            "falcon_management_alert_decision": lambda *_args, **_kwargs: {
+                "send": False,
+                "suppressed": True,
+            },
+            "safe_fetch_price": forbidden("price"),
+            "update_mfe_mae": forbidden("mfe_mae"),
+            "close_position": forbidden("close"),
+            "record_event": forbidden("event"),
+            "safe_send_telegram": forbidden("telegram"),
+            "falcon_refresh_management_safety_health": lambda value: {"count": len(value)},
+            "refresh_health_stats": lambda: None,
+            "MANAGEMENT_SLEEP_SECONDS": 1,
+        },
+    )
+
+    namespace["management_loop"]()
+    return namespace, positions, original_position, saved, forbidden_calls
+
+
+def _unreconciled_paper_management_row(**updates):
+    row = {
+        "symbol": "XRPUSDT",
+        "side": "LONG",
+        "entry": 2.0,
+        "stop": 1.8,
+        "tp50": 2.2,
+        "execution_mode": "PAPER",
+        "registry_mode": "PAPER",
+    }
+    row.update(updates)
+    return row
+
+
+def test_live_management_preserves_unreconciled_paper_position_without_advancing_it():
+    historical_paper = _unreconciled_paper_management_row()
+
+    namespace, positions, original, saved, forbidden_calls = (
+        _run_live_management_for_unreconciled_position(historical_paper)
+    )
+
+    assert forbidden_calls == []
+    assert positions["PID-HISTORIC"] == original
+    assert saved == [{"PID-HISTORIC": original}]
+    assert namespace["HEALTH"]["falcon_live_management_reconciliation_ready"] is True
+
+
+@pytest.mark.parametrize(
+    ("runtime_mode", "position_updates", "expected_open"),
+    (
+        ("LIVE", {}, False),
+        ("LIVE", {"execution_mode": "", "registry_mode": ""}, True),
+        ("LIVE", {"live_order": {"clientOrderId": "UNVERIFIED"}}, True),
+        ("LIVE", {"registry_mode": "VERIFY"}, True),
+        ("PAPER", {}, True),
+    ),
+)
+def test_quarantined_paper_blocks_only_paper_symbol_duplicate_checks(
+    runtime_mode, position_updates, expected_open
+):
+    functions = _load_functions(
+        (
+            "falcon_position_has_live_order_evidence",
+            "falcon_position_is_quarantined_paper",
+            "has_open_position_for_symbol",
+        ),
+        {
+            "FALCON_MODE": runtime_mode,
+            "ALLOW_SAME_SYMBOL_BOTH_SETUPS": False,
+        },
+    )
+    position = _unreconciled_paper_management_row(**position_updates)
+
+    assert functions["has_open_position_for_symbol"](
+        {"PID-HISTORIC": position}, "XRPUSDT"
+    ) is expected_open
+
+
+@pytest.mark.parametrize(
+    ("runtime_mode", "rows", "expected_count"),
+    (
+        ("LIVE", [_unreconciled_paper_management_row()], 0),
+        ("LIVE", [_unreconciled_paper_management_row(), {"execution_mode": "LIVE"}], 1),
+        (
+            "LIVE",
+            [
+                _unreconciled_paper_management_row(),
+                _unreconciled_paper_management_row(live_order_id="UNKNOWN"),
+            ],
+            1,
+        ),
+        ("PAPER", [_unreconciled_paper_management_row()], 1),
+    ),
+)
+def test_runtime_position_limit_excludes_only_quarantined_paper_rows(
+    runtime_mode, rows, expected_count
+):
+    functions = _load_functions(
+        (
+            "falcon_position_has_live_order_evidence",
+            "falcon_position_is_quarantined_paper",
+            "falcon_open_position_count_for_runtime",
+        ),
+        {"FALCON_MODE": runtime_mode},
+    )
+
+    assert functions["falcon_open_position_count_for_runtime"](
+        {str(index): row for index, row in enumerate(rows)}
+    ) == expected_count
+
+
+@pytest.mark.parametrize(
+    ("position", "expected_count"),
+    (
+        ({"execution_mode": "PAPER", "registry_mode": "PAPER"}, 0),
+        ({"execution_mode": "paper", "registry_mode": ""}, 0),
+        ({"registry_mode": "REAL"}, 1),
+        ({"execution_mode": "LIVE"}, 1),
+        ({}, 1),
+        ({"execution_mode": "PAPER", "live_order_id": "UNVERIFIED"}, 1),
+        ({"execution_mode": "LIVE", "status": "CLOSED"}, 0),
+    ),
+)
+def test_live_position_cap_fails_closed_for_every_open_non_paper_row(
+    position, expected_count
+):
+    functions = _load_functions(("falcon_live_positions_count",), {})
+
+    assert functions["falcon_live_positions_count"]({"PID": position}) == expected_count
+
+
+def test_live_position_cap_rejects_non_mapping_snapshot_rows():
+    functions = _load_functions(("falcon_live_positions_count",), {})
+
+    with pytest.raises(ValueError, match="FALCON_POSITION_ROW_INVALID_FOR_LIVE_CAP"):
+        functions["falcon_live_positions_count"]({"PID": None})
+
+
+def test_live_management_blocks_position_with_unverified_execution_mode():
+    unknown_position = _unreconciled_paper_management_row(
+        execution_mode="",
+        registry_mode="",
+    )
+
+    namespace, positions, _original, saved, forbidden_calls = (
+        _run_live_management_for_unreconciled_position(unknown_position)
+    )
+
+    assert forbidden_calls == []
+    assert positions["PID-HISTORIC"]["live_management_block_reason"] == (
+        "POSITION_EXECUTION_MODE_UNVERIFIED"
+    )
+    assert saved[0]["PID-HISTORIC"]["live_management_block_reason"] == (
+        "POSITION_EXECUTION_MODE_UNVERIFIED"
+    )
+    assert namespace["HEALTH"]["falcon_live_management_reconciliation_ready"] is False
+
+
+def test_live_management_does_not_skip_paper_labeled_row_with_live_order_evidence():
+    conflicting_position = _unreconciled_paper_management_row(
+        live_order_id="UNVERIFIED-LIVE-ORDER",
+    )
+
+    namespace, positions, _original, _saved, forbidden_calls = (
+        _run_live_management_for_unreconciled_position(conflicting_position)
+    )
+
+    assert forbidden_calls == []
+    assert positions["PID-HISTORIC"]["live_management_block_reason"] == (
+        "LIVE_ORDER_IDENTITY_INSUFFICIENT"
+    )
+    assert positions["PID-HISTORIC"]["stop_anomaly_detected"] is True
+    assert namespace["HEALTH"]["falcon_live_management_reconciliation_ready"] is False
+
+
+def test_live_management_does_not_skip_paper_execution_with_unrecognized_registry_mode():
+    conflicting_position = _unreconciled_paper_management_row(
+        registry_mode="VERIFY",
+    )
+
+    namespace, positions, _original, _saved, forbidden_calls = (
+        _run_live_management_for_unreconciled_position(conflicting_position)
+    )
+
+    assert forbidden_calls == []
+    assert positions["PID-HISTORIC"]["live_management_block_reason"] == (
+        "POSITION_EXECUTION_MODE_UNVERIFIED"
+    )
+    assert namespace["HEALTH"]["falcon_live_management_reconciliation_ready"] is False
+
+
+def test_live_management_fails_closed_on_paper_execution_real_registry_mode():
+    conflicting_position = _unreconciled_paper_management_row(
+        registry_mode="REAL",
+    )
+
+    namespace, positions, _original, _saved, forbidden_calls = (
+        _run_live_management_for_unreconciled_position(conflicting_position)
+    )
+
+    assert forbidden_calls == []
+    assert namespace["falcon_position_is_quarantined_paper"](
+        positions["PID-HISTORIC"]
+    ) is False
+    assert positions["PID-HISTORIC"]["live_management_block_reason"] == (
+        "LIVE_ORDER_IDENTITY_INSUFFICIENT"
+    )
+    assert positions["PID-HISTORIC"]["stop_anomaly_detected"] is True
+    assert namespace["HEALTH"]["falcon_live_management_reconciliation_ready"] is False
+
+
+@pytest.mark.parametrize(
+    ("evidence_location", "evidence_field", "evidence_value"),
+    (
+        ("position", "entry_order_id", "UNVERIFIED-ORDER"),
+        ("position", "tp50_real_order_id", "UNVERIFIED-CLOSE-ORDER"),
+        ("position", "emergency_close_order_id", "UNVERIFIED-CLOSE-ORDER"),
+        ("position", "entry_sent", True),
+        ("position", "entry_sent", None),
+        ("position", "tp50_real_executed", True),
+        ("position", "emergency_close_attempted", True),
+        ("position", "tp50_client_order_id_pending", {"client_order_id": "PENDING"}),
+        ("position", "stop_client_order_id_pending", {"client_order_id": "PENDING"}),
+        ("position", "initial_stop_failure_incident_id", "INCIDENT"),
+        ("position", "initial_stop_failure_containment", {"attempted": True}),
+        ("position", "live_management_reconciliation_pending", False),
+        ("position", "live_management_block_reason", "LIVE_RECONCILIATION_PENDING"),
+        ("position", "live_stop_crossed_epoch", 0.0),
+        ("position", "live_stop_crossed_at", "02/12/2026 10:00:00"),
+        ("position", "live_stop_verification", {"status": "STOP_UNKNOWN"}),
+        ("position", "entry_order_snapshot", {"status": "UNKNOWN", "read_only": True}),
+        ("position", "stop_anomaly_detected", False),
+        ("position", "stop_anomaly_last_reason", None),
+        ("position", "stop_verification_signature", "VERIFICATION-DIGEST"),
+        ("position", "tp50_partial_pending", False),
+        ("position", "terminal_stop_emergency_recovery", {"sent": None}),
+        ("position", "terminal_stop_emergency_incident_id", "INCIDENT"),
+        ("position", "terminal_stop_emergency_sent", False),
+        ("position", "terminal_stop_emergency_confirmed", False),
+        ("position", "terminal_stop_emergency_reconcile_required", False),
+        ("position", "terminal_stop_emergency_last_decision", {"status": "UNKNOWN"}),
+        ("position", "stop_replacement_in_progress", False),
+        ("position", "stop_order_active", False),
+        ("position", "stop_order_status", "CANCELED"),
+        ("position", "stop_order_id", "STOP-ID"),
+        ("position", "disaster_stop_active_verified", False),
+        ("position", "broker_stop_amount", 0.0),
+        ("position", "disaster_stop_order_id_readback_verified", False),
+        ("tp50_real_execution", "sent", True),
+        ("live_order", "sent", None),
+        ("position", "exchange_order_id", "UNVERIFIED-ORDER"),
+        ("position", "orderId", "UNVERIFIED-ORDER"),
+        ("position", "clientOrderID", "UNVERIFIED-CLIENT"),
+        ("position", "broker_stop_order_id", "UNVERIFIED-ORDER"),
+        ("position", "broker_stop_client_order_id", "UNVERIFIED-CLIENT"),
+        ("position", "disaster_stop_client_order_id", "UNVERIFIED-CLIENT"),
+        ("position", "broker_entry_reference", "UNVERIFIED-REFERENCE"),
+        ("position", "execution_sent", True),
+        ("position", "execution_sent", "true"),
+        ("position", "entry_acknowledged", True),
+        ("live_order", "client_order_id", "UNVERIFIED-ORDER"),
+        ("live_order", "clientOrderID", "UNVERIFIED-ORDER"),
+        ("live_order", "orderID", "UNVERIFIED-ORDER"),
+        ("live_order", "order", {"id": "UNVERIFIED-ORDER"}),
+        ("live_order_info", "orderId", "UNVERIFIED-ORDER"),
+        ("live_order_info", "clientOrderID", "UNVERIFIED-CLIENT"),
+        ("live_order_disaster_stop", "orderId", "UNVERIFIED-STOP"),
+        ("live_order_disaster_stop", "clientOrderID", "UNVERIFIED-CLIENT"),
+        ("live_order_disaster_stop", "stop_operationally_armed", True),
+    ),
+)
+def test_live_management_blocks_paper_labeled_rows_with_order_identity_aliases(
+    evidence_location, evidence_field, evidence_value
+):
+    conflicting_position = _unreconciled_paper_management_row(live_order={})
+    if evidence_location == "live_order_info":
+        conflicting_position["live_order"]["info"] = {
+            evidence_field: evidence_value
+        }
+    elif evidence_location == "live_order_disaster_stop":
+        conflicting_position["live_order"]["disaster_stop"] = {
+            evidence_field: evidence_value
+        }
+    elif evidence_location == "tp50_real_execution":
+        conflicting_position["tp50_real_execution"] = {
+            evidence_field: evidence_value
+        }
+    elif evidence_location == "live_order":
+        conflicting_position["live_order"] = {evidence_field: evidence_value}
+    else:
+        conflicting_position[evidence_field] = evidence_value
+
+    namespace, positions, _original, _saved, forbidden_calls = (
+        _run_live_management_for_unreconciled_position(conflicting_position)
+    )
+
+    assert forbidden_calls == []
+    assert positions["PID-HISTORIC"]["live_management_block_reason"] == (
+        "LIVE_ORDER_IDENTITY_INSUFFICIENT"
+    )
+    assert namespace["HEALTH"]["falcon_live_management_reconciliation_ready"] is False
+
+
+@pytest.mark.parametrize(
+    "row_updates",
+    (
+        {"live_order": None},
+        {"live_order": []},
+        {"live_order": {"info": None}},
+        {"live_order": {"info": []}},
+        {"live_order": {"info": {}}},
+        {"live_order": {"disaster_stop": None}},
+        {"live_order": {"disaster_stop": "unknown"}},
+        {"live_order": {"disaster_stop": {}}},
+        {"live_order": {"order": None}},
+        {"live_order": {"order": []}},
+        {"live_order": {"order": "unknown"}},
+        {"live_order": {"order": {}}},
+    ),
+)
+def test_malformed_nested_order_snapshots_are_not_quarantined_as_paper(row_updates):
+    functions = _load_functions(
+        (
+            "falcon_position_has_live_order_evidence",
+            "falcon_position_is_quarantined_paper",
+        ),
+        {},
+    )
+    row = _unreconciled_paper_management_row(**row_updates)
+
+    assert functions["falcon_position_has_live_order_evidence"](row) is True
+    assert functions["falcon_position_is_quarantined_paper"](row) is False
+
+    namespace, positions, _original, _saved, forbidden_calls = (
+        _run_live_management_for_unreconciled_position(row)
+    )
+    assert forbidden_calls == []
+    assert positions["PID-HISTORIC"]["live_management_block_reason"] == (
+        "LIVE_ORDER_IDENTITY_INSUFFICIENT"
+    )
+    assert namespace["HEALTH"]["falcon_live_management_reconciliation_ready"] is False
 
 
 def test_two_management_cycles_emit_one_central_only_alert_and_never_tp50_spam():
