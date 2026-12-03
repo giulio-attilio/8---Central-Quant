@@ -406,9 +406,24 @@ class AccountEntryCapacityAttempt:
                     row["position_observed"] = True
                     changed = True
                 active.append(row)
+                # The reservation is known to represent a risk-increasing
+                # ENTRY. If its matching open order is inconsistently marked
+                # reduce-only, the position count covers the live position,
+                # but the pending entry can still add exposure. Keep one more
+                # slot reserved instead of trusting that contradictory flag.
+                if open_order is not None and not self._is_risk_increasing_order(
+                    open_order
+                ):
+                    unresolved_count += 1
                 continue
             if open_order is not None:
                 active.append(row)
+                # A matching order belongs to a persisted ENTRY attempt. Its
+                # identity proves it is not an unrelated reduce-only order;
+                # contradictory exchange metadata must not make this attempt
+                # disappear from the account-wide capacity calculation.
+                if not self._is_risk_increasing_order(open_order):
+                    unresolved_count += 1
                 continue
             order_id = row.get("order_id")
             if not order_id:

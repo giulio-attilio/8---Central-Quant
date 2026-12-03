@@ -1028,3 +1028,26 @@ cobrança é histórico e não foi usado como saldo atual. Como o custo de build
 continua incerto, nenhum push ou deploy foi feito. A validação local atual
 continua no commit `04cbdaa`; a publicação, health autenticado, latch/PAPER e
 provas de execução seguem gates não satisfeitos.
+
+#### Reserva de entrada versus metadado `reduceOnly` contraditório — 2026-12-03
+
+Uma nova fixture reproduziu um defeito no cálculo de capacidade: se uma ordem
+aberta correspondia por client/order ID a uma reserva persistida de `ENTRY`,
+mas o snapshot a rotulava `reduceOnly=true`, o contador excluía a ordem e
+liberava um slot. O cenário também falhava quando a posição já estava visível e
+a entrada pendente podia ainda acrescentar exposição. Antes do patch, os dois
+casos novos falharam: a próxima entrada era permitida no limite.
+
+A reconciliação agora mantém um slot conservador para uma ordem que corresponde
+a uma tentativa `ENTRY` e cujo rótulo de redução contradiz o papel registrado.
+Se já houver posição, ela continua contando como exposição separada da ordem
+pendente. Ordens `reduceOnly` não associadas a uma reserva continuam seguindo o
+classificador existente. A correção não muda dados nem estado de produção.
+
+Após o patch: `--account-entry-capacity-storage` (**19 passed, 2 skipped** no
+Windows), `--broker-account-entry-capacity` (**10 passed**) e
+`--personal-lifecycle-completeness` (**925 passed, 1 skipped**, 766,22 s), pelo
+runner offline que bloqueia rede/subprocessos; `git diff --check` passou. O teste
+de reprodução e sua correção estão no worktree local, ainda não commitados ou
+publicados. Evidência sintética não prova formatos reais de todos os retornos
+BingX nem serializa ordens manuais/out-of-band.

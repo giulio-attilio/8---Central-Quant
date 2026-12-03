@@ -331,6 +331,49 @@ def test_open_position_or_non_reduce_open_order_consumes_capacity(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("positions", "capacity"),
+    [
+        ({"ok": True, "count": 0, "open_items": []}, 1),
+        (
+            {
+                "ok": True,
+                "count": 1,
+                "open_items": [{"symbol": "BTC/USDT:USDT", "side": "long"}],
+            },
+            2,
+        ),
+    ],
+)
+def test_matching_entry_reservation_consumes_capacity_despite_reduce_only_label(
+    tmp_path, positions, capacity
+):
+    with _factory(tmp_path, "ONE", capacity=capacity) as first:
+        assert first.allowed is True
+        assert first.acknowledge(
+            order_id="ORDER_ONE", returned_identity_matches=True
+        ) is True
+
+    matching_entry_order = {
+        "id": "ORDER_ONE",
+        "clientOrderId": "ENT1_ONE",
+        "symbol": "BTC/USDT:USDT",
+        "side": "buy",
+        "status": "open",
+        "reduceOnly": True,
+    }
+    with _factory(
+        tmp_path,
+        "TWO",
+        positions=positions,
+        orders=[matching_entry_order],
+        capacity=capacity,
+    ) as next_attempt:
+        assert next_attempt.allowed is False
+        assert next_attempt.result["status"] == "ACCOUNT_ENTRY_CAPACITY_EXHAUSTED"
+        assert next_attempt.result["unresolved_entry_reservations"] == 1
+
+
+@pytest.mark.parametrize(
     ("direct", "nested", "expected_risk"),
     [
         (True, True, False),
