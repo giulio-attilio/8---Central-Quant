@@ -1946,12 +1946,32 @@ def falcon_position_has_live_order_evidence(pos):
         for field in pos
     ):
         return True
-    # A malformed or empty nested order snapshot cannot prove that the row is
-    # PAPER. Treat present-but-invalid/incomplete containers as order evidence
-    # so callers fail closed instead of quarantining a possibly LIVE row.
-    if "live_order" in pos and not isinstance(pos.get("live_order"), dict):
+    # A malformed, empty, or unrecognized nested order snapshot cannot prove
+    # that the row is PAPER. Treat present-but-invalid/incomplete containers
+    # as order evidence so callers fail closed instead of quarantining a
+    # possibly LIVE row.
+    if "live_order" in pos and (
+        not isinstance(pos.get("live_order"), dict) or not pos.get("live_order")
+    ):
         return True
     live_order = pos.get("live_order") or {}
+    known_live_order_fields = {
+        "sent",
+        "send_attempted",
+        "order_id",
+        "orderId",
+        "orderID",
+        "id",
+        "client_order_id",
+        "clientOrderId",
+        "clientOrderID",
+        "client_tag",
+        "info",
+        "disaster_stop",
+        "order",
+    }
+    if live_order and not known_live_order_fields.intersection(live_order):
+        return True
     if "info" in live_order and (
         not isinstance(live_order.get("info"), dict)
         or not live_order.get("info")

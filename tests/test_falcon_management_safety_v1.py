@@ -1840,6 +1840,9 @@ def test_live_management_blocks_paper_labeled_rows_with_order_identity_aliases(
     (
         {"live_order": None},
         {"live_order": []},
+        {"live_order": {}},
+        {"live_order": {"status": "open"}},
+        {"live_order": {"unexpected_snapshot_field": "unknown"}},
         {"live_order": {"info": None}},
         {"live_order": {"info": []}},
         {"live_order": {"info": {}}},
