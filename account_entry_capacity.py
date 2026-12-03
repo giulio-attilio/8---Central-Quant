@@ -392,10 +392,11 @@ class AccountEntryCapacityAttempt:
         position_count: int,
         positions: list[dict[str, Any]],
         orders: list[dict[str, Any]],
-    ) -> tuple[list[dict[str, Any]], int, bool]:
+    ) -> tuple[list[dict[str, Any]], int, bool, int]:
         active = []
         unresolved_count = 0
         changed = False
+        conservative_position_count = position_count
         for original in state["active"]:
             row = dict(original)
             open_order = self._matching_open_order(row, orders)
@@ -437,18 +438,36 @@ class AccountEntryCapacityAttempt:
             filled = self._order_filled_amount(order)
             no_fill_proven = filled == 0
             filled_position_was_observed = row.get("position_observed") is True
-            if (
-                identity_ok
-                and status in _TERMINAL_ORDER_STATUSES
-                and (no_fill_proven or filled_position_was_observed)
-            ):
-                changed = True
-                continue
+            if identity_ok and status in _TERMINAL_ORDER_STATUSES:
+                if no_fill_proven or filled_position_was_observed:
+                    changed = True
+                    continue
+                if filled is not None and filled > 0:
+                    # A position can open and close between capacity checks.
+                    # Do not leave its slot reserved forever, but do not rely
+                    # on the pre-order snapshot either: once the exact order is
+                    # terminal, take a fresh complete position snapshot and
+                    # release only if that exact symbol/side is still flat.
+                    post_order_position_count, post_order_positions = (
+                        self._position_snapshot()
+                    )
+                    conservative_position_count = max(
+                        conservative_position_count,
+                        post_order_position_count,
+                    )
+                    if not self._matching_position(row, post_order_positions):
+                        changed = True
+                        continue
             active.append(row)
             unresolved_count += 1
         if position_count < 0:
             raise ValueError("POSITION_SNAPSHOT_INVALID")
-        return active, unresolved_count, changed
+        return (
+            active,
+            unresolved_count,
+            changed,
+            conservative_position_count,
+        )
 
     def _reserve_locked(self) -> None:
         attempt = self._validate_attempt()
@@ -482,12 +501,18 @@ class AccountEntryCapacityAttempt:
             return
         position_count, positions = self._position_snapshot()
         orders = self._open_orders_snapshot()
-        active, unresolved_count, changed = self._reconcile_locked(
+        (
+            active,
+            unresolved_count,
+            changed,
+            conservative_position_count,
+        ) = self._reconcile_locked(
             state, position_count, positions, orders
         )
         risk_orders_count = sum(
             1 for order in orders if self._is_risk_increasing_order(order)
         )
+        position_count = conservative_position_count
         used = position_count + risk_orders_count + unresolved_count
         state_changed = changed or len(active) != len(state["active"])
         state["active"] = active

@@ -868,9 +868,9 @@ consulta à corretora ou mutação de produção.
 
 #### Validação consolidada do worktree — 2026-12-03
 
-O HEAD continua `83db7f733c97b582eea0b404ddf98406d5047b32`, na branch
-`codex/personal-falcon-safe-release-20261203`; os arquivos de capacidade e as
-alterações associadas continuam modificações locais não commitadas. A suíte
+O HEAD é `da47f8223cbbcb206c542a09c9e7d5b59fe9ce1c`, na branch
+`codex/personal-falcon-safe-release-20261203`; a implementação de capacidade,
+integração e testes está commitada localmente. A suíte
 ampla `--personal-execution-safety` passou **520 testes** (681,87 s) e
 `--personal-lifecycle-completeness` passou **925, 1 skipped** (743,62 s), sob o
 runner offline. Também passaram `--personal-http-auth` (**252**),
@@ -897,6 +897,46 @@ manuais/out-of-band entre snapshot e envio.
 
 Sem mudança externa neste checkpoint: nenhum push, deploy, consulta de segredo,
 conta, `/data` ou Upstash; controles LIVE permanecem sem alteração. O próximo
-gate é revalidar o runtime/estado externo por leitura autorizada e, depois de
-um release candidato integralmente validado, resolver o custo do pipeline antes
-de qualquer push/deploy. Trading LIVE continua bloqueado e não autorizado.
+gate operacional é revalidar `/data`, latch e estado PAPER por leitura autorizada
+e, antes de qualquer push/deploy, confirmar o custo atual do pipeline. Trading
+LIVE continua bloqueado e não autorizado.
+
+#### Revalidação somente leitura do Render — 2026-12-03
+
+Render MCP confirmou o workspace `Central Quant` e o serviço `central-robos-bingx`
+na branch `codex/prod-wsgi-20261125`, com auto-deploy desligado, uma instância
+Standard, disco persistente de 4 GB em `/data`, health check `/healthz` e start
+command `GUNICORN_CMD_ARGS='' gunicorn -c gunicorn.conf.py central_wsgi:app`.
+O último deploy listado como Live ainda usa o SHA
+`e697a6a146db72d0eb9e130964ec4208d2fe4a36`, não o candidato local `da47f82`.
+Uma leitura HTTP pública de `/healthz` respondeu 200. Isso não atesta a saúde
+do estado PAPER nem a autorização de `/livestatus`; nenhum segredo ou endpoint
+autenticado foi consultado nesta revalidação. A configuração single-worker e o
+inventário local de um único `ex.create_order()` sustentam serialização local
+entre os writers Central, mas não cobrem ordens manuais/out-of-band nem provam
+que nenhum processo externo escreva na mesma conta.
+
+Não houve push ou deploy. O saldo atual de minutos de pipeline e o custo efetivo
+de uma publicação não foram verificados; portanto, a autorização condicional de
+mudanças sem custo comprovado não permite iniciar essa etapa. Também não foram
+reconsultados `/data`, latch, ledgers, Upstash ou a conta BingX. O commit local
+preserva as alterações e não altera o release ativo.
+
+#### Reserva preenchida entre snapshots — 2026-12-03
+
+Revisão do ciclo da reserva encontrou que uma entrada aceita e encerrada entre
+duas verificações deixaria o slot ocupado indefinidamente caso o sistema nunca
+observasse a posição aberta. No worktree, após validar identidade exata e
+terminalidade da ordem preenchida, a reconciliação agora exige uma segunda
+fotografia completa de posições feita depois da leitura terminal. Libera somente
+se a posição daquele símbolo/lado continuar ausente; leitura inválida ou posição
+presente mantém a reserva. A contagem usada para o limite é conservadora entre
+as duas fotografias. Isso não torna os snapshots atômicos e não coordena ações
+manuais/out-of-band.
+
+Validação offline após a alteração: `--account-entry-capacity-storage`, **17
+passed, 2 skipped**; integração isolada `--account-entry-capacity`, **10
+passed**. O runner bloqueou rede, subprocessos e leitura de `.env`; as
+dependências foram disponibilizadas somente por caminhos locais explícitos, sem
+alterar o ambiente compartilhado. Essa correção é uma alteração local ainda não
+commitada, sobre o HEAD `da47f82`; não está no SHA Live e não foi publicada.

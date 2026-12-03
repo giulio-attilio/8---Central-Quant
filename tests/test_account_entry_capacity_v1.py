@@ -60,6 +60,7 @@ def _factory(
     name,
     *,
     positions=None,
+    position_reader=None,
     orders=None,
     order_reader=None,
     capacity=1,
@@ -72,7 +73,7 @@ def _factory(
     return AccountEntryCapacityAttempt(
         _attempt(name),
         max_open_positions=capacity,
-        position_snapshot_reader=lambda: positions,
+        position_snapshot_reader=position_reader or (lambda: positions),
         open_orders_snapshot_reader=lambda: {"ok": True, "orders": list(orders)},
         order_snapshot_reader=order_reader,
         data_dir=tmp_path,
@@ -144,7 +145,7 @@ def test_exact_terminal_order_and_flat_snapshots_release_capacity(tmp_path):
         assert next_reservation.release_pre_send() is True
 
 
-def test_filled_terminal_order_stays_reserved_until_position_was_observed(
+def test_filled_terminal_order_releases_after_post_terminal_flat_snapshot(
     tmp_path,
 ):
     def read_filled_order(order_id, _symbol):
@@ -167,12 +168,104 @@ def test_filled_terminal_order_stays_reserved_until_position_was_observed(
         ) is True
 
     empty = {"ok": True, "count": 0, "open_items": []}
+    snapshots = iter((empty, empty))
+    calls = []
+
+    def read_positions():
+        calls.append(True)
+        return next(snapshots)
+
     with _factory(
-        tmp_path, "TWO", positions=empty, order_reader=read_filled_order
+        tmp_path,
+        "TWO",
+        positions=empty,
+        position_reader=read_positions,
+        order_reader=read_filled_order,
+    ) as next_reservation:
+        assert next_reservation.allowed is True
+        assert next_reservation.result["status"] == "ACCOUNT_ENTRY_CAPACITY_RESERVED"
+        assert next_reservation.result["unresolved_entry_reservations"] == 0
+        assert len(calls) == 2
+        assert next_reservation.release_pre_send() is True
+
+
+def test_filled_terminal_order_remains_reserved_if_post_terminal_position_exists(
+    tmp_path,
+):
+    def read_filled_order(order_id, _symbol):
+        return {
+            "ok": True,
+            "order": {
+                "id": order_id,
+                "clientOrderId": "ENT1_ONE",
+                "symbol": "BTC/USDT:USDT",
+                "side": "buy",
+                "status": "closed",
+                "filled": 0.5,
+            },
+        }
+
+    with _factory(tmp_path, "ONE") as first:
+        assert first.allowed is True
+        assert first.acknowledge(
+            order_id="ORDER_ONE", returned_identity_matches=True
+        ) is True
+
+    empty = {"ok": True, "count": 0, "open_items": []}
+    still_open = {
+        "ok": True,
+        "count": 1,
+        "open_items": [{"symbol": "BTC/USDT:USDT", "side": "long"}],
+    }
+    snapshots = iter((empty, still_open))
+    with _factory(
+        tmp_path,
+        "TWO",
+        positions=empty,
+        position_reader=lambda: next(snapshots),
+        order_reader=read_filled_order,
     ) as next_reservation:
         assert next_reservation.allowed is False
         assert next_reservation.result["status"] == "ACCOUNT_ENTRY_CAPACITY_EXHAUSTED"
+        assert next_reservation.result["open_positions"] == 1
         assert next_reservation.result["unresolved_entry_reservations"] == 1
+
+
+def test_filled_terminal_order_post_snapshot_failure_fails_closed(tmp_path):
+    def read_filled_order(order_id, _symbol):
+        return {
+            "ok": True,
+            "order": {
+                "id": order_id,
+                "clientOrderId": "ENT1_ONE",
+                "symbol": "BTC/USDT:USDT",
+                "side": "buy",
+                "status": "closed",
+                "filled": 0.5,
+            },
+        }
+
+    with _factory(tmp_path, "ONE") as first:
+        assert first.allowed is True
+        assert first.acknowledge(
+            order_id="ORDER_ONE", returned_identity_matches=True
+        ) is True
+
+    empty = {"ok": True, "count": 0, "open_items": []}
+    snapshots = iter((empty, {"ok": False, "count": None}))
+    with _factory(
+        tmp_path,
+        "TWO",
+        positions=empty,
+        position_reader=lambda: next(snapshots),
+        order_reader=read_filled_order,
+    ) as next_reservation:
+        assert next_reservation.allowed is False
+        assert next_reservation.result["status"] == "ACCOUNT_ENTRY_CAPACITY_AUTHORITY_ERROR"
+
+    state = json.loads((tmp_path / ACCOUNT_ENTRY_CAPACITY_STATE_NAME).read_text())
+    assert len(state["active"]) == 1
+    assert state["active"][0]["status"] == "ACKNOWLEDGED"
 
 
 def test_filled_order_is_released_only_after_position_seen_then_flat(
