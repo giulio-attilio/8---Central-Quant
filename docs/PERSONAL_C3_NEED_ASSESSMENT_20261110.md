@@ -668,3 +668,235 @@ Após o deploy, os logs de request registraram 14 GETs de `/healthz`, todos HTTP
 No checkout atual, com rede/subprocessos e leitura de `.env` bloqueados pelo runner offline, passaram `--registry-writers` (**73**), `--registry-lock-audit` (**1**, 72 fora do filtro) e `--c3-dormant-startup` (**24** e 3 subtestes). A decisão permanece: não há evidência concreta atual de segundo escritor/processo que justifique C3 distribuído no caminho crítico. As 19 superfícies lógicas de writer não equivalem a 19 processos. C3 permanece preservado e dormente; os testes validam fixtures locais, não contenção de Shell ou escritores externos em produção. As divergências históricas do contrato de âncoras continuam impedindo qualquer preflight de ativação.
 
 O worktree está sujo em sete arquivos, incluindo este relatório; nada foi commitado, enviado ou publicado nesta verificação. Não li `/data`, Upstash, segredos ou estado de conta. A evidência anterior fornecida pelo operador ainda indicava `PAPER_STATE_FILES_MISSING`, mas o health PAPER não foi reconsultado no Shell após o deploy `9f6c791`. Mantêm-se LIVE desligado e o bloqueio de prontidão.
+
+## Revalidação local no release candidato — 2026-12-03
+
+Checkout: branch `codex/personal-falcon-safe-release-20261203`, HEAD
+`83db7f733c97b582eea0b404ddf98406d5047b32`; status limpo antes desta atualização.
+Esta rodada foi local/offline: não consultou Render, `/data`, Upstash, credenciais
+ou BingX.
+
+- `gunicorn.conf.py` fixa `workers=1`, `worker_class="gthread"`, `threads=16` e
+  `preload_app=False`, e falha se o runtime tentar usar múltiplos workers ou
+  preload. Isso permite concorrência intraprocesso; não prova nem exclui outra
+  instância, processo, serviço ou writer externo no ambiente atualmente Live.
+- `trade_registry.py` declara um `threading.RLock` compartilhado. Os caminhos
+  de Registry revisados usam esse lock; `_trpsf_v1_registry_lock()` em `main.py`
+  resolve o mesmo objeto. Os `fcntl.flock` de `acquire_runtime_file_lock()` são
+  locks de eleição de loops específicos e não substituem o lock universal do
+  Registry nem constituem reserva de capacidade para ordens.
+- As 19 superfícies lógicas documentadas (8 na camada `trade_registry.py`, 11
+  em `main.py`) são funções/callsites, não 19 writers simultâneos. Permanecem
+  fora da prova estática efeitos indiretos/reflection e qualquer writer
+  externo/manual. O coordenador C3 de closed-repair segue construído com
+  `enabled=False`; bindings e recuperação de produção também permanecem
+  explicitamente dormentes.
+- No HEAD acima, o runner `python -I tests/run_falcon_pilot_minimal_offline.py`
+  passou `--registry-writers` (**73 passed** em 120,69 s),
+  `--c3-dormant-startup` (**24 passed, 3 subtests passed** em 328,47 s) e
+  `--registry-lock-audit` (**1 passed, 72 deselected** em 49,14 s). O runner
+  isola a execução e bloqueia rede; esses resultados verificam fixtures locais,
+  não a contenção em produção.
+- Decisão: este código não fornece evidência concreta para ativar C3 distribuído
+  no caminho crítico de uma instalação pessoal configurada para um worker. C3
+  fica preservado e dormente; essa conclusão não certifica a topologia externa
+  atual. Reabrir se a inspeção read-only atual comprovar outro processo/instância,
+  outro serviço/operador escritor ou armazenamento compartilhado sem lock comum.
+- Bloqueio distinto, relevante a LIVE: a admissão por snapshot ainda precisa de
+  reserva de capacidade serializada e durável entre identidades de ordem, com
+  posições e ordens pendentes e fail-closed para ACK/timeout desconhecido. O
+  `RLock` do Registry e C3 dormente não resolvem essa corrida. Nenhum controle
+  LIVE foi alterado; não houve push, deploy ou ordem.
+
+## Revalidação da admissão por capacidade — 2026-12-03
+
+No mesmo HEAD `83db7f733c97b582eea0b404ddf98406d5047b32`, o mapa dos chamadores
+de entrada encontrou `execution_engine.py` e `bots/predator.py` encaminhando para
+`broker.place_market_order()`. Ambos reservam a identidade individual
+`clientOrderID` pela autoridade persistente `reserve_account_client_order_attempt`;
+essa autoridade impede repetição/colisão do ID, mas não reserva o limite agregado
+de posições para identidades diferentes. A verificação de reserva no broker
+confirma precisamente a autorização dessa identidade.
+
+Os chamadores convergem no helper `_create_order_with_reserved_attempt()`;
+`broker.py` contém uma única chamada direta a `exchange.create_order()` nesse
+limite central. Esse é o seam natural para uma reserva comum restrita à role
+`ENTRY`, em vez de dois checks independentes nos bots. A reserva teria de ser
+persistente e protegida contra threads/processos, sobreviver a crash entre a
+chamada externa e a gravação do ACK, e permanecer ocupada para resultado
+desconhecido até reconciliação factual. O fechamento/liberação exige ainda um
+caminho que comprove estado terminal da ordem e ausência de posição/ordem de
+entrada; não basta expirar um lock ou observar um único snapshot vazio.
+
+`broker_real_pilot_guard_v1_validate()` chama
+`_broker_rpg_v1_open_positions_count()`, que exige e conta snapshot de posições
+via `get_positions(strict=True)`. O snapshot `managed_open_orders_snapshot(symbol)`
+é específico por símbolo e não é chamado pelo guard de admissão. Não encontrei
+uma autoridade de capacidade que inclua entradas pendentes de outros símbolos ou
+identidades e serialize todos os senders antes do envio. O resultado histórico
+reproduzido de duas decisões permitidas com snapshot vazio é coerente com esse
+fluxo, mas não representa ordem real.
+
+No HEAD atual, `python -I tests/run_falcon_pilot_minimal_offline.py
+--can-open-risk` passou **10 testes**, com 67 fora da seleção, em 139,28 s.
+Essa suíte valida decisões/snapshots do guard, não a disputa concorrente por
+identidade distinta nem o ciclo persistente reserva → ACK/fill/rejeição/timeout
+→ reconciliação após restart. Portanto o bloqueio de capacidade LIVE permanece
+aberto; não implementei lock parcial. C3 distribuído não é a solução demonstrada:
+o primeiro requisito de projeto é uma reserva de capacidade única e durável
+consumida por todos os caminhos de entrada, com ordens abertas incluídas e
+resultado incerto mantendo o slot até prova factual.
+
+### Implementação local da reserva de capacidade — 2026-12-03
+
+Foi adicionada a autoridade local `account_entry_capacity.py` e o broker agora
+entra nela apenas para a role `ENTRY`, no único limite compartilhado de
+`exchange.create_order()`. Ela exige snapshot estrito de posições, snapshot de
+ordens abertas padrão e TWAP, monta um lock de thread + arquivo no `/data`
+verificado e persiste `SEND_STARTED` antes de chamar a corretora. Um ACK precisa
+ter order ID e o clientOrderID esperado; timeouts, ACKs incompletos ou falhas de
+persistência retêm a capacidade como `UNKNOWN`. Arquivo inválido, montagem
+ausente, snapshot incompleto ou falha de I/O bloqueiam antes do envio. O
+`attempt_id` persistido é um digest local, não o valor externo bruto.
+
+O snapshot usa a mesma instância de exchange passada à fronteira de envio. A
+referência da API oficial BingX descreve `swap/v2/trade/openOrders` sem símbolo
+como consulta de todas as ordens abertas, incluindo condicionais, e expõe a
+consulta de TWAP separadamente. O código local CCXT suporta ambos via
+`fetch_open_orders()` e `fetch_open_orders(params={"twap": True})`. Isso reduz a
+lacuna de cobertura de ordens pendentes; não cria atomicidade entre uma leitura
+na corretora e uma ordem manual/out-of-band feita depois do snapshot. O lock
+serializa os senders que usam este serviço/volume, não o operador nem outros
+clientes de API. Se houver concorrência externa durante o envio, ainda é
+necessário um preflight/controle operacional que impeça esse uso simultâneo.
+Referência consultada: https://github.com/BingX-API/api-ai-skills/blob/main/skills/swap-trade/api-reference.md
+
+Verificação reproduzível, toda offline, com diretório temporário e runner que
+bloqueia rede/subprocessos/arquivos `.env`:
+
+- WSL/Linux `--account-entry-capacity-storage`: **9 passed**, incluindo disputa
+  entre processos via `flock`, reinício com reserva `UNKNOWN`, liberação apenas
+  após ordem terminal exata e rejeição de diretório temporário quando o mount é
+  obrigatório.
+- Windows `--broker-account-entry-capacity`: **8 passed**, com exchange fake,
+  incluindo bloqueio antes de `create_order` em snapshot inválido, capacidade
+  cheia, ordem TWAP e falha de escrita; o teste observa `SEND_STARTED` durável
+  imediatamente antes da chamada e mantém resultado `UNKNOWN` se o client ID
+  retornado divergir.
+- Windows `--entry-fill-stop`: **37 passed**; `--account-client-order-authority`:
+  **96 passed, 1 skipped**.
+
+Essa implementação cobre contenção local entre writers deste Central, não
+processos/operadores externos nem uma garantia atômica fornecida pela BingX. O
+código permanece somente neste worktree, sem commit, push ou deploy; não alterei
+`/data`, latch, controles LIVE, Upstash ou conta BingX. A evidência operacional
+mais recente fornecida pelo operador (02/12) ainda mostrava
+`PAPER_STATE_FILES_MISSING`, latch `reconciliation_required=true` sem identidade
+do sinal e nenhum ledger PAPER integrado. Não consultei esses estados de novo.
+Portanto o sinal histórico pode continuar preservado e em quarentena enquanto
+terminamos a engenharia, mas o projeto não está pronto para ativar LIVE. A
+ativação futura requer uma recuperação revisada que preserve a proveniência e
+resolva o latch sem apagá-lo, estado PAPER íntegro ou formalmente segregado,
+reconciliação independente atual, backup restaurado fora de produção, proteção
+de desastre validada e preflight operacional recente sem bloqueios. Testes
+locais não satisfazem esses gates.
+
+#### Reexecução local de validação — 2026-12-03
+
+No mesmo checkout/HEAD, sem rede, produção, credenciais ou dados persistentes:
+
+- `--account-entry-capacity-storage` (WSL/Linux): **12 passed**.
+- `--broker-account-entry-capacity` (Windows): **9 passed**.
+- `--entry-fill-stop` (Windows): **39 passed**.
+- `--account-client-order-authority` (Windows): **96 passed, 1 skipped**.
+- `--personal-lifecycle-completeness` (Windows): **925 passed, 1 skipped**.
+- `git diff --check`: sem erros de whitespace na revalidação.
+
+Esses resultados atualizam a evidência offline para o worktree atual; não
+verificam o SHA Live nem as rotas, mount, latch, ledgers PAPER ou estado da
+conta hoje. O guard serializa apenas senders deste serviço que compartilham
+`/data`; uma ordem manual ou de outro cliente ainda pode surgir após os
+snapshots da corretora. A engenharia local avançou, mas a prontidão LIVE segue
+bloqueada e não há autorização para deploy ou alteração de controles.
+
+- Reexecução `--c3-dormant-startup` no mesmo checkout: **24 passed, 3 subtests
+  passed**. Isso confirma o comportamento testado de startup dormente em
+  fixtures locais, não a topologia externa atual nem prontidão para ativação.
+- Reexecução `--paper-integrated-disk-guard-no-flask` (WSL/Linux): **136 passed,
+  1 deselected, 15 subtests passed**. Inclui rejeição de symlink no `/data`,
+  symlink em níveis inferiores, submounts e abertura/escrita ancoradas em
+  descritores. O caso excluído depende do Flask; isso não valida o mount nem os
+  arquivos da instância Render.
+- Inspeção sem rede do CCXT **4.5.89** instalado confirmou que `fetch_open_orders()`
+  sem símbolo encaminha para a rota swap de todas as ordens abertas e
+  `params={"twap": true}` encaminha à rota de TWAP; `fetch_positions(None)` usa
+  a rota swap de posições. Isso valida o roteamento da biblioteca instalada,
+  não disponibilidade/autorização/resposta real da conta BingX.
+
+#### Fechamento seguro de reserva após fill — 2026-12-03
+
+Na reauditoria pós-ACK, a liberação apenas por ordem terminal + snapshot vazio
+permitiria que um snapshot de posições lido antes do fill parecesse prova de
+ausência. A regra foi endurecida: uma ordem terminal só libera automaticamente
+com `filled=0`, ou quando uma posição correspondente já foi observada e um
+snapshot posterior confirma que ela não está aberta. Campo de fill ausente ou
+inválido e fills sem posição previamente observada permanecem como reservas
+não resolvidas; isso pode exigir revisão manual e reduz capacidade, mas não
+libera um slot por inferência. Reservas antigas sem `position_observed` são
+tratadas como `False`.
+
+O resultado do broker também passou a marcar `reconciliation_required=true`
+quando o envio foi aceito mas não foi possível persistir o ACK da capacidade.
+O slot permanece durável em `UNKNOWN`; o fluxo ainda tenta armar o stop de
+desastre e não repete a entrada. Revalidação após esses ajustes: **12 testes de
+armazenamento/concorrência WSL, 9 de integração Windows, 39 de fill/stop e
+925 da suíte ampla (1 skip)**. Não houve consulta a produção nem alteração de
+`/data`, Upstash, conta BingX ou controles LIVE.
+
+#### Aliases `reduceOnly` conflitantes — 2026-12-03
+
+Revisão do classificador de ordens abertas encontrou que uma representação
+`reduceOnly=true` excluía capacidade mesmo quando outra representação
+contradizia com `false`; também não bloqueava uma informação aninhada malformada.
+Agora a ordem só é excluída quando todos os aliases presentes são booleanos
+`true`; conflitos, campos malformados e ausência de evidência continuam
+consumindo capacidade. Casos de conflito direto/aninhado e payload malformado
+foram adicionados. Revalidação: storage/concorrência **17 passed** no WSL,
+integração de entrada **10 passed** e fill/stop **39 passed** no venv Windows;
+suíte de ciclo de vida **925 passed, 1 skipped**. Tudo offline e local, sem
+consulta à corretora ou mutação de produção.
+
+#### Validação consolidada do worktree — 2026-12-03
+
+O HEAD continua `83db7f733c97b582eea0b404ddf98406d5047b32`, na branch
+`codex/personal-falcon-safe-release-20261203`; os arquivos de capacidade e as
+alterações associadas continuam modificações locais não commitadas. A suíte
+ampla `--personal-execution-safety` passou **520 testes** (681,87 s) e
+`--personal-lifecycle-completeness` passou **925, 1 skipped** (743,62 s), sob o
+runner offline. Também passaram `--personal-http-auth` (**252**),
+`--paper-integrated-disk-guard-no-flask` no WSL/Linux (**123 passed, 13 skipped,
+1 deselected, 15 subtests**), `--c3-dormant-startup` (**24 + 3 subtests**),
+`--account-client-order-authority` (**96, 1 skipped**),
+`--entry-fill-stop` (**39**) e a integração de capacidade do broker (**10**).
+
+O ambiente Windows compartilhado tinha CCXT `4.5.89`, divergente do pin
+`ccxt==4.5.88` em `requirements.txt`; por isso a primeira execução da suíte
+ampla de segurança reportou **518 passed, 2 falhas de asserção de versão**.
+Não alterei o ambiente compartilhado. O wheel `4.5.88` já disponível no cache
+foi extraído para diretório temporário e a suíte foi repetida com o runner que
+bloqueia rede: **520 passed**; o contrato BingX/CCXT isolado também passou
+**2/2**. O diretório temporário não faz parte do repositório.
+
+Os testes unitários de capacidade agora exercitam `msvcrt` no Windows com I/O
+temporário adaptado (**15 passed, 2 skipped**, incluindo o teste de mount
+POSIX-only) e os guards/locks reais no WSL/Linux (**17 passed**, incluindo
+`flock` entre processos). O `git diff --check` passou. Isso valida código e
+fixtures locais, não confirma release idêntico no Render, estado atual de
+`/data`/latch/ledgers, resposta/autorização da BingX, nem protege contra ordens
+manuais/out-of-band entre snapshot e envio.
+
+Sem mudança externa neste checkpoint: nenhum push, deploy, consulta de segredo,
+conta, `/data` ou Upstash; controles LIVE permanecem sem alteração. O próximo
+gate é revalidar o runtime/estado externo por leitura autorizada e, depois de
+um release candidato integralmente validado, resolver o custo do pipeline antes
+de qualquer push/deploy. Trading LIVE continua bloqueado e não autorizado.

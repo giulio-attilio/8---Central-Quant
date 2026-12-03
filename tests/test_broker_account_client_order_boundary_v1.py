@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 import broker
+import account_entry_capacity as capacity_module
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,9 +15,42 @@ ENTRY_CLIENT_ORDER_ID = "ENT1-0123456789ABCDEF01234567"
 
 
 @pytest.fixture(autouse=True)
-def _allow_synthetic_exchange_write_boundary(monkeypatch):
+def _allow_synthetic_exchange_write_boundary(monkeypatch, tmp_path):
     """Exercise post-guard send logic only with this module's fake exchanges."""
     monkeypatch.setattr(broker, "_broker_factual_writes_enabled", lambda: True)
+    monkeypatch.setattr(broker, "CENTRAL_DATA_DIR", tmp_path)
+    monkeypatch.setattr(broker, "BROKER_REAL_PILOT_MAX_OPEN_POSITIONS", 128)
+    monkeypatch.setattr(
+        broker,
+        "_broker_rpg_v1_open_positions_count",
+        lambda _exchange=None: {"ok": True, "count": 0, "open_items": []},
+    )
+    real_capacity = broker.AccountEntryCapacityAttempt
+
+    def temporary_capacity(attempt, **kwargs):
+        kwargs.update(data_dir=tmp_path, data_root=tmp_path, require_mount=False)
+        return real_capacity(attempt, **kwargs)
+
+    monkeypatch.setattr(broker, "AccountEntryCapacityAttempt", temporary_capacity)
+    if __import__("os").name == "nt":
+        def open_temp(path, mode, **_kwargs):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            return path.open(mode)
+
+        def exists_temp(path, **_kwargs):
+            return path.is_file()
+
+        def write_temp(path, content, **_kwargs):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_name(f".{path.name}.test-tmp")
+            temporary.write_bytes(content)
+            __import__("os").replace(temporary, path)
+
+        monkeypatch.setattr(capacity_module, "open_paper_binary", open_temp)
+        monkeypatch.setattr(capacity_module, "paper_file_exists", exists_temp)
+        monkeypatch.setattr(
+            capacity_module, "write_paper_bytes_atomically", write_temp
+        )
 
 
 def test_bingx_ccxt_entry_setup_readback_shape_offline():
@@ -117,6 +151,10 @@ class _FakeExchange:
             "status": "open",
             "clientOrderId": params["clientOrderId"],
         }
+
+    def fetch_open_orders(self, *, params=None):
+        del params
+        return []
 
 
 def _install_one_time_claim(monkeypatch):
@@ -493,8 +531,9 @@ def test_unknown_send_with_unpersisted_outcome_keeps_material_unknown_state(
 
 
 @pytest.mark.parametrize("sparse_entry_ack", [False, True])
+@pytest.mark.parametrize("failure_kind", ["attempt_outcome", "capacity_ack"])
 def test_entry_ack_persistence_failure_still_arms_stop_and_never_resends_entry(
-    monkeypatch, sparse_entry_ack,
+    monkeypatch, sparse_entry_ack, failure_kind,
 ):
     stop_client_order_id = CLIENT_ORDER_ID
 
@@ -566,7 +605,7 @@ def test_entry_ack_persistence_failure_still_arms_stop_and_never_resends_entry(
 
     def record(receipt, *, outcome_state, **_details):
         outcomes.append((receipt["role"], outcome_state))
-        if receipt["role"] == "ENTRY":
+        if receipt["role"] == "ENTRY" and failure_kind == "attempt_outcome":
             return {
                 "ok": False,
                 "status": "ATTEMPT_OUTCOME_PERSISTENCE_ERROR",
@@ -656,6 +695,14 @@ def test_entry_ack_persistence_failure_still_arms_stop_and_never_resends_entry(
             self.fetch_order_calls.append(str(order_id))
             return dict(self.orders[str(order_id)])
 
+        def fetch_open_orders(self, *, params=None):
+            del params
+            return [
+                dict(order)
+                for order in self.orders.values()
+                if str(order.get("status") or "").lower() == "open"
+            ]
+
     exchange = ExchangeProbe()
     audit_events = []
     monkeypatch.setattr(broker, "EXECUTION_MODE", "LIVE")
@@ -703,6 +750,21 @@ def test_entry_ack_persistence_failure_still_arms_stop_and_never_resends_entry(
     monkeypatch.setattr(
         broker, "record_account_client_order_attempt_outcome", record
     )
+    if failure_kind == "capacity_ack":
+        original_write = capacity_module.write_paper_bytes_atomically
+        capacity_write_calls = {"count": 0}
+
+        def fail_capacity_ack_once(*args, **kwargs):
+            capacity_write_calls["count"] += 1
+            if capacity_write_calls["count"] == 2:
+                raise OSError("simulated capacity ACK write failure")
+            return original_write(*args, **kwargs)
+
+        monkeypatch.setattr(
+            capacity_module,
+            "write_paper_bytes_atomically",
+            fail_capacity_ack_once,
+        )
     monkeypatch.setattr(broker, "log_execution_event", lambda event: audit_events.append(event))
     monkeypatch.setattr(
         broker, "log_execution_audit_event", lambda event: audit_events.append(event)
@@ -733,12 +795,21 @@ def test_entry_ack_persistence_failure_still_arms_stop_and_never_resends_entry(
 
     assert first["ok"] is False
     assert first["status"] == (
-        "LIVE_SENT_PROTECTED_ENTRY_ACK_PERSISTENCE_ERROR"
+        "LIVE_SENT_PROTECTED_CAPACITY_RECONCILIATION_REQUIRED"
+        if failure_kind == "capacity_ack"
+        else "LIVE_SENT_PROTECTED_ENTRY_ACK_PERSISTENCE_ERROR"
     )
     assert first["sent"] is True
     assert first["entry_acknowledged"] is True
-    assert first["entry_ack_persistence_degraded"] is True
-    assert first["attempt_outcome_persistence_ok"] is False
+    assert first["entry_ack_persistence_degraded"] is (
+        failure_kind == "attempt_outcome"
+    )
+    assert first["entry_capacity_persistence_degraded"] is (
+        failure_kind == "capacity_ack"
+    )
+    assert first["attempt_outcome_persistence_ok"] is (
+        failure_kind != "attempt_outcome"
+    )
     assert first["reconciliation_required"] is True
     assert first["returned_client_order_id"] == ENTRY_CLIENT_ORDER_ID
     assert first["returned_client_order_id_matches"] is True

@@ -8,6 +8,7 @@ Pytest is loaded only after network, subprocess and .env-file access are denied.
 
 import builtins
 import http.client
+import importlib.util
 import inspect
 import io
 import os
@@ -561,6 +562,22 @@ if __name__ == "__main__":
             "test_upstash_httpx_redis_get_timeout_with_mock_transport",
         ]
     elif sys.argv[1:] == ["--account-client-order-authority"]:
+        filters = []
+    elif sys.argv[1:] == ["--account-entry-capacity"]:
+        capacity_cases = []
+        if os.name != "nt":
+            capacity_cases.append("test_account_entry_capacity_v1.py")
+        if importlib.util.find_spec("ccxt") is not None:
+            capacity_cases.append(
+                "test_broker_account_entry_capacity_integration_v1.py"
+            )
+        cases = tuple(capacity_cases)
+        filters = []
+    elif sys.argv[1:] == ["--account-entry-capacity-storage"]:
+        cases = ("test_account_entry_capacity_v1.py",)
+        filters = []
+    elif sys.argv[1:] == ["--broker-account-entry-capacity"]:
+        cases = ("test_broker_account_entry_capacity_integration_v1.py",)
         filters = []
     elif sys.argv[1:] == ["--personal-safety-no-ccxt"]:
         filters = []

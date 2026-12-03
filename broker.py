@@ -77,6 +77,7 @@ from account_client_order_id import (
     record_account_client_order_attempt_outcome,
     verify_account_client_order_id_reservation,
 )
+from account_entry_capacity import AccountEntryCapacityAttempt
 
 TIMEZONE_BR = timezone(timedelta(hours=-3))
 
@@ -874,6 +875,113 @@ def _create_order_with_reserved_attempt(
             "reservation_verification": verification,
             "send_claim": send_claim,
         }
+
+    # Entries reserve account-wide capacity durably before crossing the sole
+    # exchange-write boundary. Management/reduce-only orders do not consume an
+    # entry slot. This coordinates this service's writers; it is not an
+    # exchange-atomic reservation, so uncertain sends remain reserved.
+    entry_capacity = None
+    entry_capacity_context_open = False
+    entry_capacity_result = None
+    expected_roles = {
+        str(value or "").upper().strip()
+        for value in (expected_reservation_roles or ())
+    }
+    if ROLE_ENTRY in expected_roles:
+        capacity_attempt_identity = {
+            "canonical_operation_id": verification.get("canonical_operation_id"),
+            "attempt_id": verification.get("attempt_id"),
+            "attempt_sequence": verification.get("attempt_sequence"),
+            "client_order_id": exact_client_order_id,
+        }
+        capacity_attempt_id = hashlib.sha256(
+            json.dumps(
+                capacity_attempt_identity,
+                sort_keys=True,
+                ensure_ascii=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest().upper()
+
+        def read_positions_snapshot():
+            return _broker_rpg_v1_open_positions_count(ex)
+
+        def read_open_orders_snapshot():
+            all_orders = []
+            # BingX exposes TWAP open orders through the same CCXT method but
+            # a separate endpoint. Both snapshots are required before entry.
+            for query in ({}, {"twap": True}):
+                try:
+                    orders = ex.fetch_open_orders(params=query)
+                except Exception:
+                    return {"ok": False, "orders": None}
+                if not isinstance(orders, (list, tuple)) or any(
+                    not isinstance(item, dict) for item in orders
+                ):
+                    return {"ok": False, "orders": None}
+                all_orders.extend(orders)
+                if len(all_orders) > 100:
+                    return {"ok": False, "orders": None}
+            return {"ok": True, "orders": all_orders}
+
+        def read_exact_order_snapshot(order_id, requested_symbol):
+            try:
+                order = ex.fetch_order(order_id, requested_symbol)
+            except Exception:
+                return {"ok": False, "order": None}
+            if not isinstance(order, dict):
+                return {"ok": False, "order": None}
+            return {"ok": True, "order": order}
+
+        entry_capacity = AccountEntryCapacityAttempt(
+            {
+                "client_order_id": exact_client_order_id,
+                "attempt_id": capacity_attempt_id,
+                "symbol": verification.get("symbol") or symbol,
+                "side": verification.get("side"),
+            },
+            max_open_positions=BROKER_REAL_PILOT_MAX_OPEN_POSITIONS,
+            position_snapshot_reader=read_positions_snapshot,
+            open_orders_snapshot_reader=read_open_orders_snapshot,
+            order_snapshot_reader=read_exact_order_snapshot,
+            data_dir=CENTRAL_DATA_DIR,
+            require_mount=True,
+        )
+        entry_capacity.__enter__()
+        entry_capacity_context_open = True
+        entry_capacity_result = dict(entry_capacity.result)
+        if not entry_capacity.allowed:
+            try:
+                entry_capacity.__exit__(None, None, None)
+            finally:
+                entry_capacity_context_open = False
+            reason = entry_capacity_result.get("status") or "ACCOUNT_ENTRY_CAPACITY_BLOCKED"
+            outcome_persistence = persist_attempt_outcome(
+                "PRE_SEND_FAILED_ATTEMPT_CONSUMED",
+                reason=reason,
+                failure_phase="ACCOUNT_ENTRY_CAPACITY",
+            )
+            return {
+                "ok": False,
+                "status": reason,
+                "sent": False,
+                "send_attempted": False,
+                "send_outcome_unknown": False,
+                "client_order_id": exact_client_order_id,
+                "client_order_id_reserved": True,
+                "client_order_id_unique": True,
+                "send_claimed": True,
+                "reservation_verification": verification,
+                "reservation_context": context_verification,
+                "send_claim": send_claim,
+                "entry_capacity": entry_capacity_result,
+                "attempt_outcome_persistent": outcome_persistence.get(
+                    "materially_persisted"
+                ) is True,
+                "attempt_outcome_persistence": outcome_persistence,
+                "reconciliation_required": True,
+            }
+
     send_state.update(
         {
             "phase": "SEND_CLAIMED_PRE_CREATE",
@@ -885,6 +993,7 @@ def _create_order_with_reserved_attempt(
         }
     )
     send_state["phase"] = "CREATE_ORDER_CALL"
+    create_call_started = False
     try:
         exchange_params = dict(params)
         if exchange_client_order_id_supported is False:
@@ -893,10 +1002,19 @@ def _create_order_with_reserved_attempt(
             exchange_params.pop("clientOrderId", None)
             exchange_params.pop("clientOrderID", None)
             exchange_params.pop("client_order_id", None)
+        create_call_started = True
         order = ex.create_order(
             symbol, order_type, side, amount, price, exchange_params
         )
     except Exception:
+        if entry_capacity is not None:
+            if create_call_started:
+                entry_capacity.mark_unknown()
+            else:
+                entry_capacity.release_pre_send()
+            if entry_capacity_context_open:
+                entry_capacity.__exit__(None, None, None)
+                entry_capacity_context_open = False
         outcome_persistence = persist_attempt_outcome(
             "CREATE_ORDER_OUTCOME_UNKNOWN"
         )
@@ -923,24 +1041,53 @@ def _create_order_with_reserved_attempt(
         }
     )
     returned_client_order_id = _broker_returned_client_order_id(order)
+    entry_capacity_acknowledged = None
+    if entry_capacity is not None:
+        returned_order_id = order.get("id") if isinstance(order, dict) else None
+        try:
+            entry_capacity_acknowledged = entry_capacity.acknowledge(
+                order_id=returned_order_id,
+                returned_identity_matches=(
+                    returned_client_order_id == exact_client_order_id
+                ),
+            )
+        except Exception:
+            entry_capacity.mark_unknown()
+            entry_capacity_acknowledged = False
+        entry_capacity_result = dict(entry_capacity.result)
+        if entry_capacity_context_open:
+            entry_capacity.__exit__(None, None, None)
+            entry_capacity_context_open = False
+        entry_capacity_result = dict(entry_capacity.result)
+    entry_capacity_persistence_degraded = bool(
+        entry_capacity is not None and entry_capacity_acknowledged is not True
+    )
     outcome_persistence = persist_attempt_outcome("ACKNOWLEDGED")
     outcome_persisted = bool(
         outcome_persistence.get("materially_persisted") is True
+    )
+    reconciliation_required = bool(
+        not outcome_persisted or entry_capacity_persistence_degraded
     )
     send_state.update(
         {
             "attempt_outcome_persistence": outcome_persistence,
             "attempt_outcome_persistent": outcome_persisted,
             "attempt_outcome_persistence_ok": outcome_persisted,
-            "reconciliation_required": not outcome_persisted,
+            "entry_capacity_persistence_degraded": (
+                entry_capacity_persistence_degraded
+            ),
+            "reconciliation_required": reconciliation_required,
         }
     )
     return {
         "ok": outcome_persisted,
         "status": (
-            "CREATE_ORDER_RETURNED"
-            if outcome_persisted
-            else "CREATE_ORDER_RETURNED_OUTCOME_PERSISTENCE_ERROR"
+            "CREATE_ORDER_RETURNED_OUTCOME_PERSISTENCE_ERROR"
+            if not outcome_persisted
+            else "CREATE_ORDER_RETURNED_CAPACITY_PERSISTENCE_ERROR"
+            if entry_capacity_persistence_degraded
+            else "CREATE_ORDER_RETURNED"
         ),
         "sent": True,
         "send_attempted": True,
@@ -952,11 +1099,16 @@ def _create_order_with_reserved_attempt(
         "send_claimed": True,
         "attempt_outcome_persistent": outcome_persisted,
         "attempt_outcome_persistence_ok": outcome_persisted,
-        "reconciliation_required": not outcome_persisted,
+        "reconciliation_required": reconciliation_required,
         "reservation_verification": verification,
         "reservation_context": context_verification,
         "send_claim": send_claim,
         "attempt_outcome_persistence": outcome_persistence,
+        "entry_capacity": entry_capacity_result,
+        "entry_capacity_acknowledged": entry_capacity_acknowledged,
+        "entry_capacity_persistence_degraded": (
+            entry_capacity_persistence_degraded
+        ),
         "returned_client_order_id": returned_client_order_id,
         "returned_client_order_id_matches": bool(
             returned_client_order_id == exact_client_order_id
@@ -2908,9 +3060,19 @@ def _broker_rpg_v1_norm_side(value):
     return side
 
 
-def _broker_rpg_v1_open_positions_count():
+def _broker_rpg_v1_open_positions_count(exchange_client=None):
     try:
-        positions = get_positions(strict=True)
+        if exchange_client is None:
+            positions = get_positions(strict=True)
+        else:
+            try:
+                positions = exchange_client.fetch_positions(None)
+            except TypeError:
+                positions = exchange_client.fetch_positions()
+            if not isinstance(positions, (list, tuple)) or any(
+                not isinstance(position, dict) for position in positions
+            ):
+                raise ValueError("broker positions response invalid")
     except Exception as exc:
         error = (
             "broker positions response invalid"
@@ -3850,6 +4012,9 @@ def place_market_order(
         entry_ack_persistence_degraded = bool(
             entry_acknowledged and not entry_outcome_persistence_ok
         )
+        entry_capacity_persistence_degraded = (
+            entry_create_result.get("entry_capacity_persistence_degraded") is True
+        )
         # A falha em persistir o ACK não desfaz o fato de que a entrada já
         # foi enviada.  Nesse caso, continuar exclusivamente para armar o
         # disaster stop; nunca repetir a entrada.  O resultado final permanece
@@ -4125,6 +4290,9 @@ def place_market_order(
                     "entry_ack_persistence_degraded": (
                         entry_ack_persistence_degraded
                     ),
+                    "entry_capacity_persistence_degraded": (
+                        entry_capacity_persistence_degraded
+                    ),
                     "reconciliation_required": True,
                     "preview": preview,
                     "disaster_stop": disaster_stop_result,
@@ -4136,9 +4304,22 @@ def place_market_order(
                 return result
 
         latency_ms = round((time.perf_counter() - started) * 1000, 2)
+        entry_state_persistence_degraded = bool(
+            entry_ack_persistence_degraded
+            or entry_capacity_persistence_degraded
+        )
         result = {
-            "ok": not entry_ack_persistence_degraded,
+            "ok": not entry_state_persistence_degraded,
             "status": (
+                "LIVE_SENT_PROTECTED_CAPACITY_RECONCILIATION_REQUIRED"
+                if entry_capacity_persistence_degraded
+                and not entry_ack_persistence_degraded
+                and isinstance(disaster_stop_result, dict)
+                and disaster_stop_result.get("stop_operationally_armed") is True
+                else "LIVE_SENT_CAPACITY_RECONCILIATION_REQUIRED"
+                if entry_capacity_persistence_degraded
+                and not entry_ack_persistence_degraded
+                else
                 "LIVE_SENT_PROTECTED_ENTRY_ACK_PERSISTENCE_ERROR"
                 if entry_ack_persistence_degraded
                 and isinstance(disaster_stop_result, dict)
@@ -4152,6 +4333,9 @@ def place_market_order(
             "send_outcome_unknown": False,
             "entry_acknowledged": entry_acknowledged,
             "entry_ack_persistence_degraded": entry_ack_persistence_degraded,
+            "entry_capacity_persistence_degraded": (
+                entry_capacity_persistence_degraded
+            ),
             "ts": agora_sp_str(),
             "latency_ms": latency_ms,
             "id": order.get("id"),
@@ -4188,6 +4372,7 @@ def place_market_order(
             ) is True,
             "reconciliation_required": bool(
                 entry_ack_persistence_degraded
+                or entry_capacity_persistence_degraded
                 or entry_create_result.get("reconciliation_required")
             ),
             "preview": preview,
