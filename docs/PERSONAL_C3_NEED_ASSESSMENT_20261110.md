@@ -970,3 +970,24 @@ reserva de capacidade documentada acima. Isso reforça a validação do candidat
 local; não prova comportamento da BingX, saúde do `/data`, reconciliação do
 histórico PAPER ou prontidão LIVE. Nenhum estado de produção foi consultado ou
 alterado nestas execuções.
+
+#### Identidade de sinais Falcon — falha fail-closed — 2026-12-03
+
+Revisão do caminho produtivo encontrou que `analyze_symbol_setup()` devolvia o
+sinal legado sem `signal_id`/proveniência se a construção da identidade v2
+falhasse. Como o consumidor posterior aceitava o ID legado, um novo sinal
+poderia avançar sem a identidade necessária para auditoria/reconciliação. A
+falha agora define somente o aviso sanitizado
+`FALCON_SIGNAL_IDENTITY_CONSTRUCTION_FAILED` e rejeita o sinal (`None`) antes
+do processamento. Nenhum registro histórico, latch ou arquivo PAPER foi
+alterado.
+
+Validação offline no código modificado: seleção focada
+`--falcon-signal-identity` (**17 passed**) e regressão ampla
+`--personal-lifecycle-completeness` (**925 passed, 1 skipped**, 614,29 s), mais
+`py_compile` e `git diff --check`; runner bloqueou rede, subprocessos e leitura
+de `.env`. O resultado é evidência local, não prova de release, integração com
+BingX, nem reconcilia o sinal histórico. A alteração ainda precisa ser
+registrada em commit local e, separadamente, validada/publicada antes de chegar
+ao Render; nenhum push/deploy ou acesso a estado/credenciais de produção foi
+feito nesta etapa.

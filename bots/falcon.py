@@ -2289,7 +2289,8 @@ def analyze_symbol_setup(symbol, setup_key, setup_cfg, closed):
             },
         )
     except FalconSignalIdentityConstructionError:
-        return signal
+        HEALTH["last_warning"] = "FALCON_SIGNAL_IDENTITY_CONSTRUCTION_FAILED"
+        return None
 
 
 def signal_message(sig):

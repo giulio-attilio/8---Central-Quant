@@ -1,7 +1,7 @@
 """Run the existing Falcon safety regressions without external access.
 
 Usage: python3 -I tests/run_falcon_pilot_minimal_offline.py
-       [--upstash-sdk-contract|--account-client-order-authority|--live-position-risk-gate|--position-snapshot-reuse|--paper-registry-source-preview|--paper-registry-source-capture|--falcon-telegram-command-auth|--telegram-command-auth|--central-telegram-command-auth|--history-memory-state-io|--history-render-rewrite-guard|--lifecycle-shadow-bridge-storage-guard|--central-runtime-lock-guard|--paper-main-storage-guard|--data-status-lock-guard|--arb-tail-storage-guard|--policy-storage-guard|--journal-learning-storage-guard|--memory-profiler-storage-guard|--paper-integrated-disk-guard-no-flask|--predator-daily-summary-storage-guard|--personal-lifecycle-completeness|--personal-lifecycle-no-ccxt]
+       [--upstash-sdk-contract|--account-client-order-authority|--live-position-risk-gate|--position-snapshot-reuse|--paper-registry-source-preview|--paper-registry-source-capture|--falcon-telegram-command-auth|--telegram-command-auth|--central-telegram-command-auth|--history-memory-state-io|--history-render-rewrite-guard|--lifecycle-shadow-bridge-storage-guard|--central-runtime-lock-guard|--paper-main-storage-guard|--data-status-lock-guard|--arb-tail-storage-guard|--policy-storage-guard|--journal-learning-storage-guard|--memory-profiler-storage-guard|--paper-integrated-disk-guard-no-flask|--predator-daily-summary-storage-guard|--personal-lifecycle-completeness|--personal-lifecycle-no-ccxt|--falcon-signal-identity]
 Some tests import main.py, so runtime auto-start is disabled before collection.
 Pytest is loaded only after network, subprocess and .env-file access are denied.
 """
@@ -345,6 +345,8 @@ if __name__ == "__main__":
         cases = ("test_predator_auto_closed_registry_sync.py",)
     elif sys.argv[1:] == ["--trading-mode-defaults"]:
         cases = ("test_trading_mode_defaults_fail_closed_v1.py",)
+    elif sys.argv[1:] == ["--falcon-signal-identity"]:
+        cases = ("test_falcon_signal_identity_v2_7a_1.py",)
     elif sys.argv[1:] == ["--personal-http-auth"]:
         cases = (
             "test_personal_http_auth_gate_v1.py",
@@ -536,6 +538,8 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["--predator-auto-closed-sync"]:
         filters = []
     elif sys.argv[1:] == ["--trading-mode-defaults"]:
+        filters = []
+    elif sys.argv[1:] == ["--falcon-signal-identity"]:
         filters = []
     elif sys.argv[1:] == ["--personal-http-auth"]:
         filters = []

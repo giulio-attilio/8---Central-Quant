@@ -147,7 +147,9 @@ class _Frame:
         self.iloc = _ILoc(row)
 
 
-def _productive_analyze(*, created_at, identity_attachment=attach_falcon_signal_identity):
+def _productive_analyze(
+    *, created_at, identity_attachment=attach_falcon_signal_identity, health=None
+):
     row = _Row(
         {
             "high": 102.0,
@@ -190,6 +192,7 @@ def _productive_analyze(*, created_at, identity_attachment=attach_falcon_signal_
         "BOT_NAME": "Falcon Strike ORB PRO",
         "TIMEFRAME": "15m",
         "data_hora_sp_str": lambda: created_at,
+        "HEALTH": health if isinstance(health, dict) else {},
         "attach_falcon_signal_identity": identity_attachment,
         "FalconSignalIdentityConstructionError": FalconSignalIdentityConstructionError,
     }
@@ -226,20 +229,23 @@ def test_productive_signal_birth_attaches_only_additive_identity_fields():
     }
 
 
-def test_identity_construction_failure_returns_the_exact_v1_signal_without_io():
+def test_identity_construction_failure_rejects_signal_before_execution():
     attachment_calls = []
 
     def reject_identity(signal, *, birth_facts):
         attachment_calls.append((dict(signal), dict(birth_facts)))
         raise FalconSignalIdentityConstructionError("closed candle facts unavailable")
 
+    health = {}
     failed = _productive_analyze(
         created_at="09/08/2026 10:01",
         identity_attachment=reject_identity,
+        health=health,
     )
     expected_v1 = _expected_v1_signal("09/08/2026 10:01")
 
-    assert failed == expected_v1
+    assert failed is None
+    assert health["last_warning"] == "FALCON_SIGNAL_IDENTITY_CONSTRUCTION_FAILED"
     assert attachment_calls == [
         (
             expected_v1,
@@ -256,16 +262,6 @@ def test_identity_construction_failure_returns_the_exact_v1_signal_without_io():
             },
         )
     ]
-    for field in (
-        "signal_id",
-        "signal_identity_version",
-        "signal_identity_provenance",
-        "execution_id",
-        "lifecycle_id",
-        "decision_request_id",
-        "decision_id",
-    ):
-        assert field not in failed
 
 
 def test_identity_seam_does_not_swallow_unrelated_programming_errors():
