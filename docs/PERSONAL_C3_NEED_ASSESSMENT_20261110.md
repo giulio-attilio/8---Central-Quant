@@ -934,9 +934,11 @@ presente mantém a reserva. A contagem usada para o limite é conservadora entre
 as duas fotografias. Isso não torna os snapshots atômicos e não coordena ações
 manuais/out-of-band.
 
-Validação offline após a alteração: `--account-entry-capacity-storage`, **17
-passed, 2 skipped**; integração isolada `--account-entry-capacity`, **10
-passed**. O runner bloqueou rede, subprocessos e leitura de `.env`; as
+Validação offline após a alteração: no Windows,
+`--account-entry-capacity-storage`, **17 passed, 2 skipped**; integração
+isolada `--account-entry-capacity`, **10 passed**. No WSL/Linux, a mesma suíte
+de armazenamento/concorrência terminou **19 passed**, incluindo `flock`
+entre processos. O runner bloqueou rede, subprocessos e leitura de `.env`; as
 dependências foram disponibilizadas somente por caminhos locais explícitos, sem
 alterar o ambiente compartilhado. Essa correção está commitada localmente no
 SHA `59a5ca51b80c5567571f719a711ef7b4f9658261`, na branch
