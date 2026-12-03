@@ -938,5 +938,7 @@ Validação offline após a alteração: `--account-entry-capacity-storage`, **1
 passed, 2 skipped**; integração isolada `--account-entry-capacity`, **10
 passed**. O runner bloqueou rede, subprocessos e leitura de `.env`; as
 dependências foram disponibilizadas somente por caminhos locais explícitos, sem
-alterar o ambiente compartilhado. Essa correção é uma alteração local ainda não
-commitada, sobre o HEAD `da47f82`; não está no SHA Live e não foi publicada.
+alterar o ambiente compartilhado. Essa correção está commitada localmente no
+SHA `59a5ca51b80c5567571f719a711ef7b4f9658261`, na branch
+`codex/personal-falcon-safe-release-20261203`; não está no SHA Live e não foi
+publicada.
