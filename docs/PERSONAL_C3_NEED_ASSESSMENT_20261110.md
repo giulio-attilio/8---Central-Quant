@@ -953,9 +953,10 @@ pelo próprio runner e dependências locais já existentes, sem instalação:
 
 - `--personal-execution-safety`: **520 passed** em 1059,56 s.
 - `--personal-lifecycle-completeness`: **925 passed, 1 skipped** em 693,98 s.
+- `--personal-http-auth`: **252 passed** em 85,25 s.
 
-As duas seleções foram concluídas com código de saída zero após a correção de
+As três seleções foram concluídas com código de saída zero após a correção de
 reserva de capacidade documentada acima. Isso reforça a validação do candidato
 local; não prova comportamento da BingX, saúde do `/data`, reconciliação do
 histórico PAPER ou prontidão LIVE. Nenhum estado de produção foi consultado ou
-alterado nesta execução.
+alterado nestas execuções.
