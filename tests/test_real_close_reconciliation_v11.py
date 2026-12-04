@@ -235,7 +235,7 @@ def test_fetch_order_rejects_conflicting_returned_identity(monkeypatch, order):
     assert result["matched_count"] == 0
 
 
-def test_fetch_order_trades_reads_all_documented_cursor_pages(monkeypatch):
+def test_fetch_order_trades_reads_all_documented_page_index_pages(monkeypatch):
     requests = []
     fills = [
         {
@@ -274,7 +274,6 @@ def test_fetch_order_trades_reads_all_documented_cursor_pages(monkeypatch):
             "symbol": "BTC-USDT",
             "startTs": 1_999_999_000_000,
             "endTs": 2_000_000_000_000,
-            "lastFillId": "0",
             "pageIndex": 1,
             "pageSize": 2,
         },
@@ -282,7 +281,6 @@ def test_fetch_order_trades_reads_all_documented_cursor_pages(monkeypatch):
             "symbol": "BTC-USDT",
             "startTs": 1_999_999_000_000,
             "endTs": 2_000_000_000_000,
-            "lastFillId": "2",
             "pageIndex": 2,
             "pageSize": 2,
         },

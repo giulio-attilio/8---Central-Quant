@@ -5463,7 +5463,7 @@ def fetch_order_by_id(symbol, order_id=None, client_order_id=None):
 
 
 def fetch_order_trades(symbol, order_id=None, client_order_id=None, since=None, limit=500):
-    """Consulta todos os fills da janela por cursor; CCXT é apenas diagnóstico."""
+    """Consulta fills paginados da janela; CCXT é apenas diagnóstico."""
     sym = normalize_symbol(symbol)
     since_ms = int(float(since) * 1000) if since and float(since) < 10_000_000_000 else (int(float(since)) if since else None)
     payload = fetch_recent_my_trades(symbol=sym, since=since_ms, limit=limit)
@@ -5493,7 +5493,6 @@ def fetch_order_trades(symbol, order_id=None, client_order_id=None, since=None, 
                     "symbol": bingx_api_symbol(sym),
                     "startTs": since_ms,
                     "endTs": end_ms,
-                    "lastFillId": cursor,
                     "pageIndex": page_index,
                     "pageSize": page_size,
                 }
