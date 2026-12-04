@@ -169,6 +169,7 @@ def _sync(
     commit=True,
     write_gate=False,
     include_after_snapshot=True,
+    include_position_snapshots=False,
     snapshot_calls=None,
 ):
     namespace = {
@@ -197,6 +198,7 @@ def _sync(
     return namespace["sync_trade_registry_from_open_positions"](
         commit=commit,
         include_after_snapshot=include_after_snapshot,
+        include_position_snapshots=include_position_snapshots,
     )
 
 
@@ -619,6 +621,57 @@ def test_sync_keeps_after_snapshot_by_default_for_commit_callers():
     assert snapshot_calls == [False]
 
 
+def test_successful_sync_can_return_request_local_position_snapshot_on_opt_in():
+    current_position = _position()
+    registry = _FakeTradeRegistry(_v1_trade(current_position))
+
+    result = _sync(
+        registry,
+        {"TURTLE": [current_position]},
+        include_position_snapshots=True,
+    )
+
+    assert result["ok"] is True
+    assert result["_position_snapshots_internal"] == {
+        "TURTLE": [current_position]
+    }
+
+
+def test_failed_sync_never_returns_partial_position_snapshot():
+    current_position = _position()
+    registry = _FakeTradeRegistry(_v1_trade(current_position))
+    namespace = {
+        "central_trade_registry": registry,
+        "TRADE_REGISTRY_IMPORT_ERROR": None,
+        "LOADED_BOTS": {
+            "TURTLE": _BotModule([current_position]),
+            "PREDATOR": _BotModule([], loader_error=OSError("offline fixture")),
+        },
+        "REGISTRY_V2_PAPER_WRITE_ENABLED": False,
+        "_TRADE_REGISTRY_V2_TURTLE_REGISTER_OCCURRENCE_PREFIX": (
+            "turtle-paper-register-occurrence:v1:"
+        ),
+        "is_v2_execution_id": is_v2_execution_id,
+        "json": __import__("json"),
+        "data_hora_sp_str": lambda: "2026-11-04T12:00:00-03:00",
+        "_position_runner_r": lambda _position: None,
+        "_position_runner_pct": lambda _position: None,
+        "central_trade_registry_snapshot": lambda include_trades=False: {},
+        "memory_profile_step": lambda _label: None,
+    }
+    _compile_sync_functions(namespace)
+
+    result = namespace["sync_trade_registry_from_open_positions"](
+        commit=True,
+        include_position_snapshots=True,
+    )
+
+    assert result["ok"] is False
+    assert "_position_snapshots_internal" not in result
+    assert registry.register_calls == []
+    assert registry.save_calls == []
+
+
 def test_autosync_skips_after_snapshot_only_for_can_open_hot_path():
     calls = []
 
@@ -656,6 +709,46 @@ def test_autosync_skips_after_snapshot_only_for_can_open_hot_path():
     assert namespace["TRADE_REGISTRY_AUTOSYNC_STATUS"]["last_result"][
         "after_snapshot_skipped"
     ] is False
+
+
+def test_autosync_keeps_internal_positions_out_of_global_status():
+    position_snapshot = {"TURTLE": [_position()]}
+    calls = []
+
+    def sync(*, commit, include_after_snapshot=True, **kwargs):
+        calls.append((commit, include_after_snapshot, kwargs))
+        return {
+            "ok": True,
+            "candidates_count": 0,
+            "imported_count": 0,
+            "skipped_count": 0,
+            "errors_count": 0,
+            "removed_count": 0,
+            "removed": [],
+            "missing_mark_result": None,
+            "after": None,
+            "after_snapshot_skipped": not include_after_snapshot,
+            "_position_snapshots_internal": position_snapshot,
+        }
+
+    namespace = {
+        "TRADE_REGISTRY_AUTOSYNC_STATUS": {},
+        "data_hora_sp_str": lambda: "2026-11-15T12:00:00-03:00",
+        "sync_trade_registry_from_open_positions": sync,
+    }
+    _compile_sync_functions(namespace)
+    namespace["sync_trade_registry_from_open_positions"] = sync
+
+    result = namespace["autosync_trade_registry"](
+        "can_open_trade",
+        include_position_snapshots=True,
+    )
+
+    assert result["_position_snapshots_internal"] is position_snapshot
+    assert calls == [(True, False, {"include_position_snapshots": True})]
+    assert "_position_snapshots_internal" not in repr(
+        namespace["TRADE_REGISTRY_AUTOSYNC_STATUS"]
+    )
 
 
 def test_autosync_status_surfaces_unsuccessful_sync_without_error_details():

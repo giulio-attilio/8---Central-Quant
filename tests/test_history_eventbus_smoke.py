@@ -343,14 +343,21 @@ class HistoryEventBusSmokeTest(unittest.TestCase):
         self.assertEqual(metrics["max_loss_streak"], 1)
 
     def test_can_open_trade_does_not_block_paper_by_default(self):
+        sync_result = {
+            "ok": True,
+            "_position_snapshots_internal": {"PAPERBOT": []},
+        }
+        sync = mock.Mock(return_value=sync_result)
+        position_snapshot_fallback = mock.Mock(return_value={})
         with mock.patch.object(central_main, "GLOBAL_RISK_MAX_POSITIONS", 50), \
              mock.patch.object(central_main, "GLOBAL_RISK_MAX_PAPER_POSITIONS", 100), \
              mock.patch.object(central_main, "GLOBAL_RISK_BLOCK_ON_PAPER_LIMIT", False), \
              mock.patch.object(central_main, "GLOBAL_RISK_MAX_SIDE_CONCENTRATION_PCT", 100), \
              mock.patch.object(central_main, "GLOBAL_RISK_MAX_SYMBOL_EXPOSURE", 3), \
              mock.patch.object(central_main, "GLOBAL_RISK_ALLOW_REDUCE_ONLY", False), \
-             mock.patch.object(central_main, "autosync_trade_registry", return_value={"ok": True}), \
-             mock.patch.object(central_main, "_bot_open_positions_snapshot", return_value={}), \
+             mock.patch.object(central_main, "autosync_trade_registry", sync), \
+             mock.patch.object(central_main, "LOADED_BOTS", {"PAPERBOT": object()}), \
+             mock.patch.object(central_main, "_bot_open_positions_snapshot", position_snapshot_fallback), \
              mock.patch.object(central_main, "ENABLE_REAL_TRADING", True), \
              mock.patch.object(central_main, "REAL_TRADING_ALLOWED_BOTS", {"FALCON"}), \
              mock.patch.object(central_main, "_all_open_positions_payload", return_value=[{"bot": "FALCON", "symbol": "BTCUSDT", "side": "LONG"}] * 101), \
@@ -364,6 +371,12 @@ class HistoryEventBusSmokeTest(unittest.TestCase):
         self.assertTrue(result["allowed"])
         self.assertIn("exposição PAPER alta", " ".join(result["warnings"]))
         self.assertNotIn("bloqueio PAPER ativo", " ".join(result["reasons"]))
+        sync.assert_called_once_with(
+            reason="can_open_trade",
+            include_position_snapshots=True,
+        )
+        position_snapshot_fallback.assert_not_called()
+        self.assertNotIn("_position_snapshots_internal", sync_result)
 
     def test_can_open_trade_denies_new_entry_when_registry_sync_fails(self):
         with mock.patch.object(central_main, "autosync_trade_registry", return_value={"ok": False}), \

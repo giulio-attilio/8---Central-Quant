@@ -24,6 +24,37 @@ SOURCE = ROOT / "main.py"
 _TREE = ast.parse(SOURCE.read_text(encoding="utf-8"), filename=str(SOURCE))
 
 
+def _main_app_route_inventory():
+    routes = {}
+    for node in _TREE.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for decorator in node.decorator_list:
+            if not (
+                isinstance(decorator, ast.Call)
+                and isinstance(decorator.func, ast.Attribute)
+                and isinstance(decorator.func.value, ast.Name)
+                and decorator.func.value.id == "app"
+                and decorator.func.attr == "route"
+                and decorator.args
+                and isinstance(decorator.args[0], ast.Constant)
+                and isinstance(decorator.args[0].value, str)
+            ):
+                continue
+            methods_node = next(
+                (keyword.value for keyword in decorator.keywords if keyword.arg == "methods"),
+                None,
+            )
+            if methods_node is None:
+                methods = {"GET"}
+            else:
+                assert isinstance(methods_node, (ast.List, ast.Tuple))
+                assert all(isinstance(item, ast.Constant) for item in methods_node.elts)
+                methods = {str(item.value).upper() for item in methods_node.elts}
+            routes.setdefault(decorator.args[0].value, set()).update(methods)
+    return routes
+
+
 def test_execution_preview_and_paper_update_docs_match_post_only_routes():
     source = SOURCE.read_text(encoding="utf-8")
 
@@ -2275,6 +2306,50 @@ def test_real_flask_dispatch_authenticates_sensitive_and_unknown_paths(monkeypat
     assert unknown.status_code == 401
     assert cross_site.status_code == 403
     assert b"cq-runtime" not in allowed.data
+
+
+def test_every_main_route_method_is_cut_off_before_handlers_without_credentials(monkeypatch):
+    monkeypatch.setenv("CENTRAL_PERSONAL_HTTP_USER", "local-operator")
+    monkeypatch.setenv("CENTRAL_PERSONAL_HTTP_PASSWORD", "synthetic-only-password")
+    app = _load_real_flask_auth_app()
+    routes = _main_app_route_inventory()
+    assert len(routes) >= 800
+    concrete_paths = {
+        path: re.sub(r"<[^<>]+>", "TEST", path)
+        for path in routes
+    }
+    assert all("<" not in path and ">" not in path for path in concrete_paths.values())
+
+    existing_methods = {}
+    for rule in app.url_map.iter_rules():
+        existing_methods.setdefault(rule.rule, set()).update(rule.methods or set())
+    handler_calls = []
+
+    def forbidden_handler():
+        handler_calls.append((flask_request.path, flask_request.method))
+        return {"ok": True, "handler_reached": True}
+
+    for index, (path, methods) in enumerate(sorted(routes.items())):
+        missing_methods = methods - existing_methods.get(path, set())
+        if missing_methods:
+            app.add_url_rule(
+                path,
+                endpoint=f"route_inventory_{index}",
+                view_func=forbidden_handler,
+                methods=sorted(missing_methods),
+            )
+
+    client = app.test_client()
+    checked = 0
+    for path, methods in routes.items():
+        for method in methods:
+            response = client.open(concrete_paths[path], method=method)
+            expected = 200 if (path, method) == ("/healthz", "GET") else 401
+            assert response.status_code == expected, (path, method, response.status_code)
+            checked += 1
+
+    assert checked >= 800
+    assert handler_calls == []
 
 
 def test_render_healthz_is_minimal_public_liveness_only(monkeypatch):

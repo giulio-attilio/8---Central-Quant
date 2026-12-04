@@ -1056,3 +1056,1812 @@ Reexecutei a seleção de armazenamento no Ubuntu WSL com o mesmo runner: **21
 passed**, incluindo os testes POSIX de `flock` e persistência temporária. A
 revalidação POSIX foi feita depois do patch de lógica; nenhum pacote foi
 instalado e não houve acesso à rede.
+
+#### Revalidação exata do Live e bloqueio de inicialização de nova época PAPER — 2026-12-03
+
+Nova leitura somente informativa do Render confirmou o serviço
+`central-robos-bingx` no workspace `Central Quant`: branch
+`codex/prod-wsgi-20261125`, `autoDeploy=off`, uma instância Standard, disco
+persistente de 4 GB em `/data` e start command Gunicorn com um worker. O último
+deploy Live continua no SHA `e697a6a146db72d0eb9e130964ec4208d2fe4a36`; o
+checkout local limpo está no SHA `1ac434a4e6f434a249392a1d43c67d2842668ca9`.
+Consultas públicas sem credenciais retornaram `/healthz=200` e
+`/livestatus=401`; isso comprova apenas disponibilidade do health probe e
+recusa anônima do endpoint.
+
+Exporte o commit Live para uma pasta temporária, sem alterar o checkout, e
+executei o runner isolado com o ambiente local já existente, sem instalação,
+rede, subprocessos ou leitura de `.env`: `--personal-execution-safety` passou
+**424 testes** e `--personal-http-auth` passou **252 testes**. No checkout
+candidato `1ac434a`, `--paper-integrated-disk-guard` passou **124 testes, 13
+skips e 15 subtestes**.
+
+Revisão do código confirma dois bloqueios distintos para retomar PAPER:
+(1) `falcon_paper_persistence_reconciliation_required()` trata qualquer latch
+válido presente como reconciliação pendente; não encontrei rotina de liberação
+ou recibo de mudança de época; e (2) `paper_integrated_health()` exige os
+arquivos de estado válidos, enquanto a entrada retorna
+`PAPER_STATE_UNINITIALIZED` se o ledger de posições está ausente, sem criá-lo.
+Os testes distinguem arquivo ausente de ledger vazio e verificam que não há
+inicialização nem log silencioso. Portanto não há procedimento de código
+suportado hoje para apenas “começar uma PAPER nova”; apagar o latch ou criar
+`[]`/`{}` manualmente contornaria as garantias existentes. O próximo avanço
+precisa de uma resolução explícita, aditiva e auditável que mantenha o histórico
+antigo intacto e segregado; não implementei nem executei essa transição.
+
+O escopo dessa transição não é somente Falcon: `paper_executor_integrated.py`,
+`paper_lifecycle.py` e `outcome_evaluator.py` compartilham o ledger
+`paper_integrated_positions.json`, e o executor integrado aceita registros de
+mais de um bot. Logo, um ledger novo vazio pode retirar do estado operacional
+PAPER registros legados de outros bots, mesmo se os arquivos locais estiverem
+ausentes. As capturas agregadas de Upstash/Registry existentes são snapshots
+históricos, não prova atual de posições PAPER abertas nem autorização para
+descartá-las da nova época. É necessário definir e testar uma quarentena que
+preserve o conteúdo antigo integralmente e explicite quais registros ficam fora
+do novo estado; não é seguro presumir “zerado” a partir de `/data` ausente ou
+da conta BingX sem posições LIVE.
+
+A busca global encontrou `/reset_paper` em `bots/turtle.py`, mas essa rota
+pertence ao Flask app próprio do módulo, apaga múltiplas chaves Redis do Turtle
+e não inicializa o ledger integrado. `central_wsgi.py` exporta somente
+`main.app`, e o carregador central importa o módulo sem registrar o Flask app
+do Turtle; portanto essa rota não é uma alternativa disponível no serviço
+Central observado. O endpoint também depende de `TURTLE_RESET_TOKEN` apenas se
+essa variável estiver configurada, então seria inseguro se o app standalone
+fosse exposto sem essa configuração; não o invoquei nem o alterei nesta etapa.
+
+Nenhum segredo, estado `/data`, Upstash ou conta BingX foi consultado nesta
+etapa. Não houve mudança de configuração, push ou deploy. O custo atual de
+pipeline não foi confirmado, e o resultado de `PAPER_STATE_FILES_MISSING`/
+latch reportado pelo operador continua sendo evidência anterior, não uma
+leitura atual do Render Shell.
+
+Como verificação complementar do release, repeti `--paper-integrated-disk-guard`
+na cópia temporária do SHA Live `e697a6a146db72d0eb9e130964ec4208d2fe4a36`:
+**124 passed, 13 skipped e 15 subtests passed** em 204,42 s. A execução foi
+offline, com o ambiente já existente, sem instalação ou acesso a dados de
+produção. O mesmo selector teve igual contagem no candidato local. Isso mostra
+que os testes de recusa de ledger ausente/latch do release Live estão presentes
+e passam; não prova o conteúdo atual de `/data` nem autoriza liberar o latch.
+
+Revalidação local em 2026-12-03 no HEAD `1ac434a4e6f434a249392a1d43c67d2842668ca9`:
+`tests/test_paper_executor_integrated_idempotency_v1.py`,
+`tests/test_paper_executor_data_dir_resolution_v1.py` e
+`tests/test_falcon_lifecycle_observation_projection.py` passaram **97 testes e
+15 subtestes em 24,47 s** usando Python 3.14.5/pytest 9.1.1 e diretórios
+temporários. O comando bloqueou `socket.connect`, `connect_ex` e
+`create_connection`. A validação confirma somente contratos locais de recusa,
+latch e armazenamento sob fixtures; não executa integração real, não prova o
+estado atual do Render e não remove a necessidade de uma política de quarentena.
+
+No mesmo HEAD local, com as conexões de socket bloqueadas, também passaram
+`tests/test_trade_lifecycle_manager_v3.py`,
+`tests/test_outcome_evaluator_closed_identity_v1.py`,
+`tests/test_registry_v2_paper_runtime_integration.py` e
+`tests/test_registry_v2_paper_runtime_adapter.py`: **212 passed, 2 skipped em
+9,88 s**. Esses testes exercitam por componentes lifecycle PAPER, fills,
+proteção/disaster stop, fechamento, outcome e projeção Registry sob fixtures.
+Não demonstram que o executor integrado, lifecycle, outcome e todos os bots
+completem juntos um ciclo ponta a ponta sobre um ledger persistente; o estado
+Live continua sem essa prova e sem arquivos PAPER válidos observados.
+
+Revalidação adicional da candidata `1ac434a4e6f434a249392a1d43c67d2842668ca9`
+com `tests/run_falcon_pilot_minimal_offline.py` em modo isolado: `--personal-http-auth`
+passou **252 testes em 115,05 s**; `--personal-execution-safety` passou **520
+testes em 902,25 s**. Ambas usam o runner que bloqueia rede, subprocessos e
+leitura de `.env`, e dados temporários. Uma primeira execução de execution
+safety com o venv local `ccxt 4.5.89` teve 518 aprovados e 2 falhas apenas nos
+contratos que exigem a versão exata `4.5.88`; confirmei ambas com o wheelhouse
+offline já existente da versão fixada e repeti a suíte inteira, sem instalar
+dependências. Os testes cobrem fixtures e contratos locais, não ordens nem a
+execução em produção.
+
+Nova captura fornecida pelo operador em 2026-12-03 mostra o Render
+`central-robos-bingx` Live no SHA curto `e697a6a`. O objeto completo desse commit
+está no repositório local. Comparação somente leitura com o HEAD candidato
+`1ac434a4e6f434a249392a1d43c67d2842668ca9` encontra diferenças em 13 caminhos
+(3.053 inserções e 51 remoções), incluindo a nova autoridade
+`account_entry_capacity.py` e alterações em `broker.py` e `bots/falcon.py`.
+Assim, os testes candidatos não certificam o release Live e a paridade do
+release ainda não foi obtida. Não fiz push/deploy: custo zero atual não foi
+comprovado e a execução deve aguardar evidência de Billing dentro do limite
+financeiro definido pelo operador.
+
+No mesmo HEAD candidato e com o runner isolado/sem rede, também passaram
+`--account-entry-capacity` (**10 testes**), `--c3-dormant-startup` (**24 testes,
+3 subtestes**), `--registry-writers` (**73 testes**) e
+`--registry-lock-audit` (**1 passou, 72 fora do filtro**). A evidência é
+compatível com manter C3 distribuído dormente para a topologia configurada de
+um worker; não cobre writers externos, múltiplos serviços não inventariados ou
+contenção real no Render. Com as seleções anteriores, fica validada localmente
+uma cobertura ampla da candidata (auth HTTP, execução, capacidade, ciclo PAPER
+por componentes, lifecycle, outcome e writers), mas continua faltando um teste
+integrado do executor PAPER até fechamento sobre um ledger persistente, além
+de provar runtime/dados da release exata.
+
+#### Leitura atual Render e ciclo PAPER integrado em fixtures — 2026-12-03
+
+Com o workspace `Central Quant` confirmado pela listagem do Render, a inspeção
+somente de leitura do serviço `central-robos-bingx` confirmou: branch
+`codex/prod-wsgi-20261125`, `autoDeploy=off`, `healthCheckPath=/healthz`,
+instância única Standard, disco de 4 GB em `/data` e comando
+`GUNICORN_CMD_ARGS='' gunicorn -c gunicorn.conf.py central_wsgi:app`. O deploy
+atual informado pelo Render é `dep-dc7ndoei0phs73dlvrq0`, Live no commit
+`e697a6a146db72d0eb9e130964ec4208d2fe4a36`, concluído em 2026-12-02 01:40:59
+UTC. O GET público de `/healthz` em 2026-12-03 retornou HTTP 200 e `ok=true`;
+os campos PAPER não vieram nessa resposta. Não consultei Shell, segredos, dados
+Upstash, conteúdo de `/data` nem conta da corretora. Isso confirma apenas
+disponibilidade do probe público, não estado PAPER ou de trading.
+No código exato Live, `main.py:907-919`, `/healthz` verifica draining do
+runtime e retorna `HTTP_LIVE`; o próprio comentário o define como probe de
+runtime, não de trading. Portanto o HTTP 200 é compatível com os ledgers PAPER
+ausentes/bloqueados e não os contradiz.
+
+Adicionei `test_integrated_paper_entry_stop_and_outcome_cycle_uses_only_temp_state`
+em `tests/test_paper_executor_integrated_idempotency_v1.py`. Com conexões
+`socket.connect`, `connect_ex`, `create_connection` e `urllib.request.urlopen`
+bloqueadas, a seleção isolada passou **1 teste**: entrada pelo executor PAPER,
+simulação de TP50 e breakeven, stop pelo lifecycle, avaliação do outcome e
+verificação dos três ledgers/logs temporários; nenhuma ordem de corretora é
+chamada. A seleção `--paper-integrated-disk-guard-no-flask` passou **124
+testes, 13 skips e 15 subtestes**. `git diff --check` passou. Isso reduz a
+lacuna de integração por código, mas o cenário é sintético e não prova fill
+real, disaster stop de corretora, operação de produção ou estado do disco
+Render.
+
+O checkout permanece em `codex/personal-falcon-safe-release-20261203`, HEAD
+`1ac434a4e6f434a249392a1d43c67d2842668ca9`; as únicas alterações locais são
+este relatório e o teste acima. Não houve push, deploy ou alteração externa.
+
+Na janela de métricas consultada em 2026-12-03, a instância reportou CPU de
+0,27–0,45 de 1 vCPU e memória de aproximadamente 0,80–0,95 GB de 2 GiB. A
+série de latência HTTP p95 teve pontos de 3–198 ms e um pico pontual de 930 ms;
+a série agregada de requisições retornou HTTP 200 e HTTP 401 (401 em zero nos
+pontos mostrados), sem série 5xx nesse recorte. São telemetria agregada e não
+substituem logs de erros sanitizados nem validam os endpoints PAPER.
+
+Reforcei a seleção integrada depois da primeira execução: o executor agora usa
+uma guarda temporária que só aceita paths dentro do root do fixture, e o teste
+verifica que um caminho irmão fora do root é recusado. A execução final isolada,
+com sockets e `urlopen` bloqueados, passou **1 teste, 39 fora do filtro** em
+0,74 s; `git diff --check` passou.
+
+Após esse endurecimento da guarda, repeti a seleção completa
+`--paper-integrated-disk-guard-no-flask` no HEAD `1ac434a4e6f434a249392a1d43c67d2842668ca9`:
+**124 passed, 13 skipped, 1 deselected e 15 subtests passed** em 233,92 s.
+
+Inspeção estática do Live `e697a6a` confirmou que `main.py:819` aplica
+autenticação HTTP pessoal antes das rotas; a única exceção é o GET body-free
+`/healthz` sem query string. A rota PAPER `/paper/integrated/health`
+(`main.py:14594`) está sob esse middleware. Portanto não existe endpoint PAPER
+público sem autenticação para obter a leitura sanitizada: o `/healthz` público
+não pode servir de substituto, e não tentei usar nem recuperar credenciais.
+
+#### Atualização sanitizada de latência e erros Render — 2026-12-03
+
+Nova leitura somente de observabilidade confirmou que o deploy
+`dep-dc7ndoei0phs73dlvrq0` / `e697a6a` continua Live. Entre 05:00 e 17:55 UTC
+em 03/12, os logs de request agregados por rota registraram `/healthz` com
+respostas 200 e máximo observado de 723 ms; `/can_open_trade` respondeu 200,
+mas a maior duração observada foi 13.784 ms. As páginas por janela horária
+mostraram p95s altos para `/can_open_trade`. A série p95 filtrada por rota,
+em milissegundos, marcou 2.412,95 às 05:00 UTC, 13.749,75 às 06:00, 10.834,50
+às 07:00, 9.144,90 às 13:00, 6.762 às 14:00, 3.918,80 às 15:00, 2.636 às
+16:00 e 6.831,75 às 17:00; não houve ponto em algumas horas do intervalo. A
+série agregada de todas as rotas chegou a 14,51 s. É uma anomalia operacional
+relevante para latência/resposta dos bots, mesmo sem 5xx nesse recorte de rota; não prova
+causa, bloqueio de event loop nem falha de decisão. CPU máxima observada foi
+0,55 vCPU, e memória máxima aproximadamente 0,97 GB, sem pressão aparente que
+explique isoladamente os picos.
+
+Na janela desde 02/12, a busca por logs de aplicação com nível error retornou
+zero linhas. Houve um request 502 GET `/` às 01:40:59.6 UTC em 02/12,
+praticamente no instante em que o deploy terminou às 01:40:59.3 UTC; a relação
+temporal sugere transição de deploy, mas não confirma causalidade. Nenhum IP,
+ID de request, payload ou dado bruto foi retido nesta anotação. O fetch do
+navegador não foi acessível, mas uma requisição HTTPS direta sem credenciais
+em 03/12 retornou `/healthz=200`, `ok=true`, `HTTP_LIVE`, e
+`/livestatus=401` e `/paper/integrated/health=401`. Isso confirma liveness e
+proteção sem autenticação, mas não o estado PAPER atual.
+
+O handler de `/can_open_trade` chama `can_open_trade_decision`; a cadeia Live
+inclui Risk Manager, guards e o Auto Real Execution Bridge mesmo quando o
+controle de execução permanece desarmado. Isso justifica investigação local
+da cadeia e medição por etapa antes de qualquer ajuste; não justifica reduzir
+gates, alterar controles ou executar ordens. C3 continua preservado/dormente.
+No fluxo-base do SHA Live, cada decisão chama `autosync_trade_registry` com
+`commit=True`; esse sync lê o Registry e consulta as posições de cada bot
+carregado antes de calcular candidatos/ausências. Em seguida, o Risk Manager
+obtém novamente o snapshot de exposição e o snapshot por bot, avalia memória e
+políticas, e grava o decision log. Esse caminho síncrono é um candidato
+concreto a custo de I/O/trabalho repetido para a latência observada, mas as
+telemetrias não medem a duração de cada fase e não provam que seja a causa.
+Não alterei a sequência nem relaxei o sync fail-closed. O worker gthread também
+significa espera de uma request ocupando uma thread, não evidência de bloqueio
+de event loop.
+No `gunicorn.conf.py` do SHA Live, a configuração fixa `workers=1`,
+`worker_class=gthread`, `threads=16` e `preload_app=False`; `on_starting`
+recusa mais de um worker e `post_worker_init` inicia o runtime em thread
+dedicada. Portanto há concorrência de requests dentro de um processo, mas a
+topologia Render não mostra um segundo processo/instância escrevendo o mesmo
+Registry. Isso mantém necessárias as travas locais já auditadas; não comprova
+necessidade de signer/lease distribuído.
+Não houve deploy, restart, mudança de configuração, leitura de secret, nem
+alteração de `/data`. Permanecem pendentes diagnóstico sanitizado da latência e
+uma atualização manual de Shell sobre saúde PAPER/latch.
+
+#### Suíte offline de completude do ciclo pessoal — 2026-12-03
+
+No mesmo checkout e HEAD, executei `tests/run_falcon_pilot_minimal_offline.py
+--personal-lifecycle-completeness` no ambiente virtual existente. Resultado:
+**925 passed, 1 skipped em 626,54 s**. O runner aplica isolamento antes do
+pytest, bloqueando rede, subprocessos e leitura de `.env`; não houve instalação
+de dependências. A seleção inclui testes locais de segurança de execução e
+contratos de ciclo, incluindo entrada/fill/stop, lifecycle, fechamento,
+reconciliação e autenticação. A integração PAPER em armazenamento temporário
+foi validada separadamente nas execuções registradas acima. Isso aumenta a
+evidência de regressão da candidata, mas não é um ciclo ponta a ponta contra
+BingX nem valida a posição/ordens atuais, os arquivos PAPER de `/data`, o latch
+ou o comportamento do deploy Live. O deploy continua no SHA
+`e697a6a146db72d0eb9e130964ec4208d2fe4a36`, diferente do HEAD candidato
+`1ac434a4e6f434a249392a1d43c67d2842668ca9`; não houve push ou deploy.
+Em uma requisição pública sem credenciais repetida nesta verificação, os
+códigos foram `/healthz=200`, `/livestatus=401` e
+`/paper/integrated/health=401`; isso confirma liveness e a barreira anônima,
+mas não autenticação válida nem estado PAPER.
+
+Repeti no mesmo HEAD os seletores isolados de inventário de Registry e C3:
+`--registry-writers`: **73 passed**; `--registry-lock-audit`: **1 passed, 72
+deselected**; `--c3-dormant-startup`: **24 passed, 3 subtests passed**. Em
+conjunto com a configuração observada de uma instância, um worker e 16 threads,
+isso sustenta manter C3 distribuído fora do caminho crítico: existe
+simultaneidade de requests e os locks locais continuam necessários, mas não há
+evidência concreta atual de um segundo processo/serviço escrevendo o mesmo
+estado. Esta conclusão é específica à topologia observada e não cobre writers
+externos não inventariados nem uma futura escala horizontal.
+
+#### Rastreamento estático focado de I/O PAPER — 2026-12-03
+
+No HEAD atual, busquei os nomes dos arquivos PAPER integrados e os callsites de
+`open`, `read_text`, `write_text` e `os.replace`. Os consumidores do ledger e
+logs integrados encontrados são `paper_executor_integrated.py`,
+`paper_lifecycle.py`, `outcome_evaluator.py` e `executive_policy_learning.py`;
+as três primeiras passam por `paper_state_storage` para validar o mount/arquivo
+e ler ou persistir, enquanto a última usa `paper_data_mount_verified`,
+`open_paper_text`/`open_paper_binary` e `write_json_atomically`. As rotas
+`main.py` de posições e logs delegam aos leitores desses módulos. Em
+`execution_pipeline_status.py`, o nome `PAPER_POSITIONS_FILE` é apenas
+declarado; não há leitura direta pelo módulo. No ramo POSIX de `/data`, a
+escrita atômica cria temporário exclusivo no diretório-alvo e faz `os.replace`
+com os mesmos descritores de diretório, depois de `fsync`; os testes de guarda
+registrados anteriormente exercitam rejeição de caminhos e persistência.
+Esta é uma busca focada por nomes/callsites e leitura dos consumidores
+identificados, não uma prova formal para caminhos montados dinamicamente,
+código futuro ou writers externos ao repositório.
+
+#### Confirmação POSIX de symlink, mount e atomicidade — 2026-12-03
+
+Executei a mesma seleção `--paper-integrated-disk-guard-no-flask` em Ubuntu
+WSL sobre este HEAD, usando o runner isolado com rede/subprocessos/.env
+bloqueados e estado temporário: **137 passed, 1 deselected, 15 subtests passed
+em 39,26 s**, sem skips POSIX. A seleção executou os casos de `/data` como
+symlink, alvo ausente sob symlink intermediário, symlink absoluto e relativo,
+troca de diretório após validação com descritor ancorado, mount aninhado e
+bind-mount simulado de mesmo `st_dev` com mount ID diferente, e `os.replace`
+no mesmo diretório verificado sem seguir symlink do arquivo alvo. Isso valida a
+implementação local e seus fixtures POSIX, não mudanças hostis no disco Render
+real nem toda condição de kernel/FS possível.
+
+#### Revalidação da reserva de capacidade de entrada — 2026-12-03
+
+No mesmo HEAD, o runner isolado passou `--account-entry-capacity` (**10
+passed**) e `--broker-account-entry-capacity` (**10 passed**). O teste do
+commit `eea7862` cobre a contradição em que uma ordem de entrada correlacionada
+à reserva persistida aparece na corretora com `reduceOnly=true`: a tentativa
+continua consumindo capacidade e bloqueia nova exposição, tanto quando há uma
+posição correspondente quanto quando a posição ainda não aparece. Os testes
+usam leitores e ordens simulados, sem rede ou ordens reais; a confirmação não
+substitui verificação em conta.
+
+O Live SHA `e697a6a146db72d0eb9e130964ec4208d2fe4a36` é ancestral do candidato
+`1ac434a4e6f434a249392a1d43c67d2842668ca9`. A referência local mais recente de
+`origin/codex/prod-wsgi-20261125` está 16 commits atrás, sem commits à frente;
+não fiz `fetch`, então isso não comprova o estado remoto atual. O checkout
+segue sem upstream configurado e com apenas o relatório e o teste PAPER
+integrado modificados; não houve push/deploy.
+
+#### Latência atual de `/can_open_trade` — 2026-12-03
+
+Consulta somente de leitura ao Render, janela UTC de 00:00 a 22:57: os 116
+request logs disponíveis para `/can_open_trade` foram HTTP 200. A distribuição
+de `responseTimeMS` desses registros foi p50 3.027 ms, p90 7.354 ms, p95
+9.486 ms e máximo 13.784 ms (mínimo 1.407 ms). A busca de logs de aplicação
+com severidade de erro e de requests não-2xx nesse dia não retornou entradas.
+As métricas horárias de p95 também mostraram picos, mas a amostra foi pequena
+em algumas horas; uso a distribuição dos 116 requests como resumo principal.
+CPU ficou abaixo de 0,56 vCPU na série consultada e memória abaixo de 1 GB;
+não há evidência de saturação clara, mas isso não identifica a causa da latência
+nem prova que o endpoint esteja pronto para uso contínuo.
+
+O metadado atual do serviço continua mostrando uma instância Standard, disco
+persistente de 4 GB em `/data`, health check `/healthz`, allowlist pública
+`0.0.0.0/0` e Auto-Deploy desligado. A captura fornecida pelo operador mostra
+Live em `e697a6a`; confirmei por hash que o `main.py` local no HEAD
+`1ac434a4e6f434a249392a1d43c67d2842668ca9` é idêntico ao arquivo desse SHA,
+mas isso não demonstra que os demais arquivos/configuração do candidato estejam
+publicados. Nenhum deploy ou alteração de configuração foi feito.
+
+Análise estática do caminho candidato/live: a decisão chama
+`autosync_trade_registry(reason="can_open_trade")`, cuja sincronização carrega
+e normaliza o Registry e lê os snapshots dos bots; depois
+`central_exposure_snapshot()` volta a carregar o Registry, e
+`_bot_open_positions_snapshot()` lê os bots novamente. `_normalize_registry`
+normaliza todos os registros fechados em cada carga. Isso oferece uma hipótese
+concreta de trabalho repetido, não uma atribuição causal. Um microbenchmark
+offline/in-memory com 4.876 registros sintéticos mediu mediana de 33,49 ms
+(máximo 36,22 ms) para essa normalização, portanto não explica sozinho os
+segundos observados. Não alterei o caminho de risco sem perfilamento end-to-end
+e prova de preservação das garantias sob concorrência.
+
+Validações locais desta rodada, no mesmo checkout e runner offline: `--can-open-risk`
+terminou **10 passed, 67 deselected**; `--position-snapshot-reuse` terminou
+**3 passed**. São fixtures locais e não validam o runtime Render. O health PAPER
+e o latch atuais ainda precisam ser lidos manualmente no Render Shell; a
+tentativa de automação da janela falhou na inicialização do runtime e o
+conector Render disponível não expõe Shell. A evidência sanitizada de Shell
+mais recente fornecida anteriormente continua apontando ledgers ausentes e
+reconciliação exigida; nenhuma ação de inicialização/importação é autorizada
+por estes resultados.
+
+Rechecagem do painel às 23:18 UTC: serviço `central-robos-bingx` e deploy
+`dep-dc7ndoei0phs73dlvrq0` seguem `live` no SHA completo
+`e697a6a146db72d0eb9e130964ec4208d2fe4a36`; Auto-Deploy permanece desligado.
+As métricas horárias de `/can_open_trade` continuam com p95 acima de 2 s em
+vários intervalos e máximo horário observado de 13,75 s; a contagem dos buckets
+horários consultados soma 116 requisições. CPU chegou a 0,552 vCPU e memória a
+966 MB. A chamada atual de logs de erro falhou com HTTP 503 do serviço Loki,
+portanto não foi possível confirmar a ausência de erros nesta rechecagem. Não
+houve mudança no serviço. O envio de feedback ao Render também foi recusado por
+limite temporário de feedback; não foi repetido.
+
+Confirmei também a branch remota no GitHub, somente leitura: `codex/prod-wsgi-20261125`
+aponta para o mesmo SHA Live `e697a6a146db72d0eb9e130964ec4208d2fe4a36`.
+Os arquivos `gunicorn.conf.py` e `central_wsgi.py` desse SHA configuram um
+worker `gthread`, 16 threads, `preload_app=False`, e recusam startup se o
+número de workers não for um; o Render informa uma instância e a listagem
+somente leitura do workspace trouxe apenas o serviço `central-robos-bingx`.
+Há concorrência intra-processo, mas nenhuma evidência observada de segundo
+worker/instância ou serviço writer nesse workspace. Portanto os locks locais
+seguem relevantes e C3 distribuído permanece sem necessidade demonstrada nesta
+topologia; isso não prova ausência de processos externos não observados.
+
+#### Reexecução do ciclo PAPER integrado em temporários — 2026-12-03
+
+Reexecutei `tests/run_falcon_pilot_minimal_offline.py
+--paper-integrated-disk-guard-no-flask` no HEAD `1ac434a4e6f434a249392a1d43c67d2842668ca9`,
+incluindo a alteração local preexistente em
+`tests/test_paper_executor_integrated_idempotency_v1.py`. Resultado no Windows:
+**124 passed, 13 skipped, 1 deselected, 15 subtests passed** em 225,30 s. O
+novo caso `test_integrated_paper_entry_stop_and_outcome_cycle_uses_only_temp_state`
+passou: abre papel em arquivos temporários, aplica TP50/breakeven, fecha por
+stop e avalia outcome, mantendo `exchange_executor_called=False`. Os testes de
+symlink POSIX que não se aplicam ao host foram ignorados; a validação Linux/WSL
+registrada acima cobre esses casos separadamente. Isto comprova o fluxo local
+mockado e não estado no `/data` do Render, reconciliação histórica ou ordens na
+corretora. A modificação do teste foi preservada sem edição.
+
+#### Reexecução da suíte HTTP pessoal — 2026-12-03
+
+No mesmo HEAD, o runner isolado `--personal-http-auth` passou **252 testes**
+em 83,08 s. O conjunto cobre o gate HTTP pessoal e reconciliações/diagnósticos
+Falcon selecionados pelo runner; não substitui teste autenticado em produção,
+auditoria exaustiva de todas as rotas públicas ou confirmação das variáveis
+efetivas do serviço. Nenhuma credencial foi lida ou enviada.
+
+#### Candidato adicional de I/O síncrono no caminho HTTP — 2026-12-03
+
+Comparei os blobs locais de `main.py` e `gunicorn.conf.py` com o SHA Live
+`e697a6a146db72d0eb9e130964ec4208d2fe4a36`; ambos são idênticos. A rota
+`/can_open_trade` passa pelo Risk Manager e pelo wrapper do Auto Real Execution
+Bridge mesmo desarmado (`execute=false`, `dry_run=true`). Para FALCON, tanto o
+contrato single-path inválido quanto a supressão explícita do bridge levam a
+`_arb_v1_append_event`; esse helper acrescenta o JSONL de eventos e substitui o
+arquivo JSON mais recente sob `/data`. O writer PAPER faz flush/fsync e a
+substituição é atômica, portanto essa rota pode executar I/O durável síncrono
+além da sincronização/leituras de Registry já descritas. É uma hipótese
+testável de latência variável, não atribuição causal dos picos de 9–14 s; os
+logs estão indisponíveis nesta rechecagem e métricas não têm tempos por fase.
+Não removi auditoria nem alterei persistência. Para distinguir esse custo de
+Registry, policy ou outras esperas, falta perfilamento por etapa em ambiente
+controlado, com writers e arquivos temporários; qualquer instrumentação/deploy
+em produção permanece suspensa até custo zero ser confirmado.
+
+Na mesma revalidação, `--can-open-risk` passou **10 testes**, com 67
+desmarcados, em 131,67 s pelo mesmo runner offline. A seleção cobre o bloqueio
+do Auto Bridge para contrato Falcon inválido e os controles runtime; usa
+fixtures e não mede a latência do disco do Render nem executa uma ordem.
+
+#### Reexecução de gates PAPER, HTTP e C3 — 2026-12-03
+
+No HEAD `1ac434a4e6f434a249392a1d43c67d2842668ca9`, reexecutei os seletores do
+runner offline, sem alterações de código nesta rodada:
+
+- `--personal-http-auth`: **252 passed** em 90,85 s.
+- `--paper-integrated-disk-guard-no-flask` em WSL/Linux: **137 passed, 1
+  deselected, 15 subtests passed** em 32,83 s.
+- `--registry-writers`: **73 passed** em 134,66 s.
+- `--registry-lock-audit`: **1 passed, 72 deselected** em 61,30 s.
+- `--c3-dormant-startup`: **24 passed, 3 subtests passed** em 426,16 s.
+
+Esses resultados reforçam os contratos locais de autenticação, guarda POSIX de
+persistência, inventário/lock dos writers e startup dormente do C3. Continuam
+sendo testes isolados com fixtures e armazenamento temporário: não validam o
+estado atual de `/data` no Render, credenciais válidas em produção, trades na
+BingX, latência real por etapa, nem ausência de writers externos à topologia
+observada. Nenhum segredo foi lido; não houve escrita externa, deploy ou ordem.
+O teste local PAPER integrado que já estava modificado pelo usuário foi
+preservado sem edição nesta rodada.
+
+#### Revalidação offline de capacidade e fluxos de execução — 2026-12-03
+
+No mesmo HEAD `1ac434a4e6f434a249392a1d43c67d2842668ca9`, o runner isolado
+passou os seletores adicionais:
+
+- `--account-entry-capacity`: **10 passed**.
+- `--broker-account-entry-capacity`: **10 passed**.
+- `--entry-fill-stop`: **39 passed**.
+- `--close-reconciliation`: **115 passed**.
+- `--stop-readback`: **12 passed**.
+- `--preflight-storage-readiness`: **3 passed, 53 deselected**.
+- `--personal-safety-no-ccxt`: **380 passed** em 829,10 s.
+
+O grupo combinado cobre, em fixtures offline, contenção de falha na proteção
+inicial, verificação de stop, limites de capacidade, reconciliação de posição,
+gate de preflight e defaults fail-closed. Não exercita uma entrada/fill real na
+BingX, confirma ordens/posições atuais, valida integração de disaster-stop em
+produção ou prova recuperação após incidente real. Os seletores não realizaram
+rede nem enviaram ordens; os controles Live não foram alterados.
+
+#### Rechecagem de Live e lock de capacidade entre processos — 2026-12-03
+
+Consulta somente de leitura ao workspace Render Central confirmou novamente
+`central-robos-bingx` Live no SHA
+`e697a6a146db72d0eb9e130964ec4208d2fe4a36`, branch
+`codex/prod-wsgi-20261125`; Auto-Deploy está `off`, há uma instância Standard,
+disco persistente de 4 GB em `/data` e health check `/healthz`. O candidato
+validado local permanece no HEAD
+`1ac434a4e6f434a249392a1d43c67d2842668ca9` e não foi publicado. Não houve
+build, reinício, alteração de configuração ou escrita em produção. O conector
+Render não expõe Billing nesta sessão, então custo zero de um futuro build não
+está confirmado; nenhuma publicação foi iniciada.
+
+No mesmo HEAD, reexecutei em WSL/Linux `--account-entry-capacity`: **21
+passed** em 2,41 s. Ao contrário do seletor Windows, esta execução inclui os
+testes POSIX de `flock`, inclusive serialização de duas tentativas distintas
+entre processos. O teste usa processos e estado temporário local; não valida
+lock no filesystem Render, outro serviço writer ou execução simultânea em
+produção. Os testes de broker isolados passaram separadamente no runner Windows
+(**10 passed**); não houve acesso à BingX.
+
+#### Revalidação da identidade e do ciclo pessoal — 2026-12-03
+
+No mesmo HEAD, `--falcon-signal-identity` passou **17 testes** em 3,03 s.
+`--personal-lifecycle-no-ccxt` passou **777 testes**, com **1 skipped**, em
+658,98 s no runner offline Windows; a seleção é parcial e não substitui os
+casos de broker nem os módulos Flask excluídos. Tentei também
+`--personal-lifecycle-completeness` no Python Windows e no WSL, mas ambas as
+coletas pararam porque esses ambientes não têm `ccxt`; no WSL também falta
+`flask`. Não instalei dependências nem abri rede para contornar isso. A execução
+parcial não prova prontidão operacional, entradas/fills na BingX, ou
+reconciliação de `/data` no Render.
+
+O usuário informou que o Dashboard Render estava aberto em aba incógnita. A
+inicialização da automação de interface falhou (`failed to write kernel assets`,
+OS error 3), então não houve cliques nem alterações via navegador. A imagem
+fornecida mostra `central-robos-bingx` Live no SHA curto `e697a6a`; a consulta
+Render somente leitura registrada acima também confirma esse release. O
+candidato local continua sem publicação; custo de build não confirmado e
+nenhum deploy, reinício, operação de trading ou alteração de `/data` ocorreu.
+
+#### Suíte completa de lifecycle com dependências locais — 2026-12-03
+
+Localizei e reutilizei a venv já existente
+`.venv-centralquant-ccxt-20261023` (ccxt 4.5.89, Flask 3.1.3); não instalei
+pacotes. No HEAD `1ac434a4e6f434a249392a1d43c67d2842668ca9`, o runner isolado
+`--personal-lifecycle-completeness` passou **925 testes, 1 skipped**, em
+675,91 s. A primeira tentativa com o Python padrão e a tentativa WSL anteriores
+falharam somente na coleta por falta de dependências; esta execução substitui
+essas tentativas para o resultado da suíte completa. O runner bloqueia rede,
+subprocessos e leitura de `.env`, usando fixtures e mocks; portanto o resultado
+não demonstra execução em conta, integração real de ordens/fills/disaster stop,
+estado atual ou reconciliação do `/data` do Render. O SHA Live continua sendo
+`e697a6a`, não este candidato local.
+
+#### Rechecagem de latência e tráfego do endpoint — 2026-12-04 UTC
+
+O Render MCP read-only confirmou `central-robos-bingx` no deploy Live
+`e697a6a146db72d0eb9e130964ec4208d2fe4a36`, branch
+`codex/prod-wsgi-20261125`, uma instância Standard, `/data` de 4 GB, health
+check `/healthz` e Auto-Deploy desligado. No intervalo 2–4/dez UTC, os logs de
+request filtrados pelo endpoint `/can_open_trade` retornaram **175 POST, todos
+HTTP 200**. Em 3/dez 05:40–06:00 UTC, os dois requests observados também foram
+200; a consulta de application logs `error` no bucket 05:30–06:30 UTC retornou
+zero linhas. Isso não identifica a causa de latência nem exclui erro sem log.
+
+A série p95 filtrada por `/can_open_trade` teve 72 pontos, valor máximo bruto
+13.749,75 e p95 entre os pontos 9.831; para `/healthz`, 587 pontos, máximo
+bruto 930 e p95 230. O Render MCP omitiu a unidade nessas séries filtradas, por
+isso estes números não são convertidos nem afirmados como segundos. Os valores
+confirmam picos que exigem investigação, mas os logs de request não expõem o
+tempo individual e não há traceback correlacionado disponível. Não atribuo
+causalidade ao I/O síncrono previamente identificado. Nenhum payload foi
+registrado neste relatório. A consulta não alterou serviço ou dados; Billing
+continua indisponível no conector e custo de novo build/deploy permanece
+desconhecido.
+
+#### Execução da suíte no snapshot exato do Live — 2026-12-04 UTC
+
+Extraí o commit Git Live
+`e697a6a146db72d0eb9e130964ec4208d2fe4a36` para uma pasta temporária fora do
+checkout; o HEAD local e arquivos sujos permaneceram intocados. Com a mesma venv
+local e o mesmo runner offline `--personal-lifecycle-completeness`, o snapshot
+Live passou **908 testes, 1 skipped**, em 733,56 s. No candidato
+`1ac434a4e6f434a249392a1d43c67d2842668ca9`, a mesma seleção passou **925 testes,
+1 skipped**, em 675,91 s. Ambos passaram; a seleção contém contagens diferentes
+porque a árvore candidata inclui testes/código adicionais. Esses números não
+provam equivalência funcional, prontidão do ambiente, integração real de ordens
+ou operação Live. A pasta temporária `C:\Users\giuli\AppData\Local\Temp\cq-live-e697a6a-20261204`
+foi criada para esse snapshot; a tentativa de removê-la foi rejeitada pela
+política do executor, então permanece fora do repositório.
+
+No mesmo HEAD candidato, a reexecução Windows dos seletores offline específicos
+de capacidade passou `--account-entry-capacity` (**10 passed**) e
+`--broker-account-entry-capacity` (**10 passed**). O seletor Windows omite a
+cobertura POSIX de concorrência entre processos; essa cobertura permanece como
+evidência separada de WSL/Linux (**21 passed** em execução anterior). Nenhum
+teste contatou a BingX ou escreveu em dados de produção.
+
+Na continuação seguinte, sem alterações no HEAD, repeti no WSL o seletor
+`--account-entry-capacity`: **21 passed** em 2,25 s, incluindo o teste de
+serialização entre processos POSIX; no Windows, `--account-entry-capacity`
+passou **10 testes** e `--broker-account-entry-capacity` passou **10 testes**;
+`--account-entry-capacity-storage` passou **19**, com **2 skipped**. Essas
+execuções usam armazenamento temporário/mockado e não demonstram que outro
+serviço ou processo fora deste broker obedeça ao lock, nem testam o filesystem
+ou as ordens da conta em produção. O HEAD candidato e as duas alterações já
+existentes no worktree foram preservados.
+
+#### Revalidação read-only do serviço Central — 2026-12-04 01:24 UTC
+
+No workspace `Central Quant` (`tea-d8gnnuojo6nc73ep3lg0`), `central-robos-bingx`
+continua no deploy Live `e697a6a146db72d0eb9e130964ec4208d2fe4a36`, branch
+`codex/prod-wsgi-20261125`; Auto-Deploy está desligado, há uma instância
+Standard e disco de 4 GB em `/data`. O start command configurado é
+`GUNICORN_CMD_ARGS='' gunicorn -c gunicorn.conf.py central_wsgi:app` e o
+health-check path é `/healthz`. GET público de `/healthz` retornou HTTP 200 e
+GET sem autenticação de `/livestatus` retornou HTTP 401. Não enviei credenciais;
+portanto a resposta autenticada de `/livestatus` não foi revalidada.
+
+Nas últimas 24 horas consultadas, os filtros Render MCP de logs de aplicação
+`error` e de request HTTP 500/502/503 retornaram zero entradas. Na série
+`http_latency` (unidade retornada: milissegundos), filtrada por rota e quantil
+0,95, `/can_open_trade` teve 96 buckets: máximo **13.784 ms** às 05:43 UTC e
+p95 dos valores de bucket **9.509 ms**; o último ponto disponível foi 3.681 ms
+às 00:10 UTC. `/healthz` teve 302 buckets: máximo **930 ms** às 20:56 UTC,
+p95 dos valores de bucket **273 ms** e último ponto 4 ms às 01:21 UTC. Esses
+valores são métricas agregadas por bucket, não latências individuais. Os
+dois requests de `/can_open_trade` no intervalo 05:35–05:50 UTC foram `POST`
+com HTTP 200; o log não fornece duração individual nem traceback associado.
+Uma busca por mensagens de aplicação `CAN_OPEN_TRADE` nesse intervalo retornou
+zero entradas. Portanto a telemetria atual não explica os picos.
+
+Inspeção do código `main.py` (igual entre o Live e o candidato para este
+arquivo) mostra que cada decisão chama `autosync_trade_registry(reason="can_open_trade")`
+com `commit=True`, lê o Registry e as posições de cada bot, calcula os
+snapshots de exposição/memória e persiste decisão e evento de timeline por
+escritas síncronas protegidas. Isso é uma hipótese concreta para profiling,
+não prova causalidade: a telemetria não mede estágios do handler e não
+correlaciona duração individual. Não alterei esse caminho por inferência.
+O resultado também não comprova health do PAPER, estado recente das posições
+ou prontidão de trading. Nenhum log bruto foi copiado para este relatório; as
+consultas foram read-only e não alteraram deploy, configuração, disco ou
+controles de trading.
+
+#### Reexecução offline de writers e startup dormente C3 — 2026-12-04 01:44 UTC
+
+No HEAD `1ac434a4e6f434a249392a1d43c67d2842668ca9`, repeti em paralelo os
+seletores isolados do runner offline: `--registry-writers` (**73 passed**),
+`--registry-lock-audit` (**1 passed, 72 deselected**) e
+`--c3-dormant-startup` (**24 passed, 3 subtests passed**). Os três processos
+terminaram com código zero. A execução não consultou corretora nem alterou
+serviço ou `/data`; confirma apenas os contratos locais de writers/lock e o
+startup dormente coberto pelos testes. Não demonstra ausência de writers
+externos nem necessidade de signer distribuído.
+
+#### Reexecução do gate HTTP pessoal — 2026-12-04 01:44 UTC
+
+No mesmo HEAD candidato, `--personal-http-auth` passou **252 testes** em
+88,61 s pelo runner offline. A inspeção estática confirma hook global anterior
+às rotas, comparação constante de credenciais Basic, falha fechada sem
+credenciais, bloqueio de mutações GET/HEAD e exceção pública restrita ao GET
+`/healthz` sem query. O teste de rota autenticada com credenciais reais não foi
+feito e não li secrets; o deploy Live permanece separado do candidato local.
+
+#### Amostra recente de latência por request — 2026-12-04 01:49 UTC
+
+Na janela móvel consultada para `POST /can_open_trade`, os logs de request
+Render continham 115 chamadas únicas e todas retornaram HTTP 200. A duração
+individual extraída de `responseTimeMS` foi: p50 **3.183 ms**, p90 **7.354 ms**,
+p95 **9.486 ms**, máximo **13.784 ms**; 81 excederam 2 s, 38 excederam 5 s e
+3 excederam 10 s. A métrica confirma lentidão operacional mesmo sem 5xx. Os
+logs não fornecem spans nem associação a etapas internas; não atribuo causa a
+I/O, locks ou rede. Nenhum corpo de request ou identificador foi registrado.
+
+Na inspeção sanitizada de application logs entre 11:45 e 14:15 UTC, as quatro
+mensagens que continham `timeout` eram do fluxo de Telegram e nenhuma mencionava
+`/can_open_trade`, Registry, lock ou exchange. No minuto do bucket lento de
+13:31 UTC, os request logs próximos mostraram dois POSTs para a rota, ambos
+HTTP 200, com 6.240 ms e 3.983 ms; não há trace ID comum nem duração por etapa
+para associá-los às mensagens de aplicação. Portanto, os timeouts observados
+não identificam a origem da latência do handler.
+
+#### Refinamento estático do caminho de `/can_open_trade` — 2026-12-04 02:00 UTC
+
+No HEAD candidato `1ac434a4e6f434a249392a1d43c67d2842668ca9`, segui as
+implementações efetivamente referenciadas pelo endpoint POST. Antes da decisão,
+`autosync_trade_registry(reason="can_open_trade")` chama
+`sync_trade_registry_from_open_positions(commit=True,
+include_after_snapshot=False)`: lê o Registry e percorre sequencialmente cada
+módulo em `LOADED_BOTS`, carregando seu snapshot de posições. A função só tenta
+escrever quando encontra candidato ausente no Registry ou posição antiga a
+marcar como ausente; leitura normal sem diferenças não implica, por si só,
+gravação do Registry. Uma falha de leitura bloqueia a decisão/sincronização.
+
+Depois, o provedor V1 da decisão calcula exposição (uma leitura do Registry,
+com fallback para fontes dos bots se não houver trades abertos) e obtém outro
+snapshot de posições por bot. Para os módulos, os loaders chamam Redis GET;
+em PAPER os `:positions` podem usar cache local de 15 s, enquanto o wrapper de
+GET impõe timeout de inatividade de 7,5 s por cliente. Isso reduz a hipótese a
+uma cadeia verificável: ao menos um GET por módulo na sincronização, mais
+leituras locais/possíveis cache hits no cálculo de risco. Uma falha lenta de
+Upstash ou cache miss pode contribuir para latência, mas o timeout é por GET,
+não um orçamento total da rota, e não existe evidência que atribua os picos
+observados a esse caminho. Não alterei a lógica nem relaxei a política de
+frescor/fail-closed.
+
+Nova consulta read-only de métricas para 03/dez 02:00–04/dez 02:00 UTC: o
+filtro conjunto de `/can_open_trade` e host retornou série vazia. Sem filtro de
+rota, a série de latência p95 em buckets horários inclui valores de até 14,513 s
+às 06:00 UTC e 6,820 s às 17:00 UTC, mas esses buckets agregam todas as rotas e
+não identificam qual handler gerou a demora. Assim, esta consulta não atualiza
+a atribuição nem fornece diagnóstico por etapa. A ação segura é obter profiling
+sanitizado por etapa (sem payloads/credenciais) em um ambiente controlado antes
+de mudar o caminho de decisão; uma instrumentação em produção exigiria release
+e custo de build, que segue não confirmado.
+
+#### Revalidação de capacidade e telemetria da rota — 2026-12-04 02:05 UTC
+
+Reconfirmei read-only o deploy `e697a6a146db72d0eb9e130964ec4208d2fe4a36`,
+branch `codex/prod-wsgi-20261125`, ainda Live; serviço Standard, uma instância,
+disco `/data` de 4 GB, health-check `/healthz` e Auto-Deploy off. Na janela
+03/dez 02:05–04/dez 02:05 UTC, as métricas horárias indicaram CPU entre 0,308
+e 0,552 de 1 vCPU, memória entre 858 MB e 966 MB de um limite reportado de
+2.147 MB e contagem de instâncias igual a 1. São agregados horários: não
+capturam necessariamente um pico transitório, mas não mostram saturação
+sustentada de CPU ou memória nesse intervalo.
+
+Na mesma janela, o filtro de métricas por `httpPath=/can_open_trade` (sem
+combinar o filtro de host, que havia resultado vazio) retornou 20 pontos p95
+em milissegundos, entre 1.684 e 13.749,75; último ponto disponível: 3.681 ms
+às 00:15 UTC. A paginação sanitizada dos logs de request encontrou 115 POSTs
+únicos para a rota, todos HTTP 200: p50 3.183 ms, p90 7.187 ms, p95 9.115 ms,
+máximo 13.784 ms; 81 passaram de 2 s, 38 de 5 s e 3 de 10 s. Os logs de
+aplicação em nível error na janela retornaram zero entradas. Isso confirma
+latência alta sem erro HTTP observado; por ser métrica de rota e resposta, não
+identifica a etapa interna. Com CPU/memória sem saturação sustentada, espera
+em rede/I/O síncrono permanece uma hipótese mais compatível que falta de CPU,
+mas não foi comprovada. Nenhuma configuração, deploy, segredo ou dado de estado
+foi lido ou alterado.
+
+#### Testes offline de cache e snapshot de risco — 2026-12-04 UTC
+
+No mesmo HEAD `1ac434a4e6f434a249392a1d43c67d2842668ca9`, o runner offline
+`tests/run_falcon_pilot_minimal_offline.py --position-snapshot-reuse` passou
+**3 testes em 39,95 s**. Esse seletor confirma que as visões de exposição e
+Live do Risk Manager reutilizam um único snapshot de bots dentro da etapa de
+decisão; não cobre a reutilização do snapshot anterior feito pelo autosync.
+Também rodei `tests/test_redis_bandwidth_diet_v2.py` com criação/conexões de
+socket e `urlopen` bloqueados e autoload de plugins pytest desativado: **22
+passed em 79,84 s**. Os testes confirmam cache local de 15 s para posições PAPER
+e leitura sem cache para posições LIVE. Eles não simulam latência real do
+Upstash nem atribuem os picos de produção.
+
+Com isso, a duplicação entre autosync e cálculo de risco não prova duas
+consultas de rede: a segunda leitura da mesma chave pode ser atendida pelo
+cache PAPER no mesmo request; porém o primeiro cache miss continua fazendo um
+GET por bot em sequência. Não alterei esse fluxo, pois ainda faltam tempos
+individuais por GET/etapa, e paralelizar essas leituras poderia elevar
+concorrência sem confirmar o benefício.
+
+#### Rechecagem de telemetria recente — 2026-12-04 02:15 UTC
+
+O deploy permaneceu Live no mesmo SHA `e697a6a146db72d0eb9e130964ec4208d2fe4a36`;
+Auto-Deploy off, uma instância e `/data` de 4 GB. Entre 00:00 e 02:15 UTC, as
+métricas disponíveis mostram 5 pontos horários de CPU (0,304–0,428 de 1 vCPU),
+5 de memória (867–946 MB de 2.147 MB) e uma instância. Para p95 de
+`/can_open_trade`, só havia um ponto na janela: 3.681 ms às 00:30 UTC, sem
+pontos posteriores disponíveis. É evidência recente de latência ainda acima
+do aceitável, porém esparsa; não significa que todos os requests do período
+tenham essa duração nem que não tenha havido requests sem bucket emitido. Não
+houve alteração externa.
+
+#### Delta entre Live e candidato validado — 2026-12-04 UTC
+
+O checkout permanece no HEAD local `1ac434a4e6f434a249392a1d43c67d2842668ca9`;
+Render continua no SHA `e697a6a146db72d0eb9e130964ec4208d2fe4a36`. O candidato
+tem 16 commits à frente do Live e o diff commitado cobre 13 arquivos, com
+3.053 inserções e 51 remoções, incluindo `account_entry_capacity.py` e mudanças
+em `bots/falcon.py` e `broker.py`. Portanto, testes verdes do candidato não
+significam que esse código esteja ativo no serviço.
+
+O candidato foi submetido às suítes offline registradas acima; não fiz push ou
+deploy. Procurei saldo atual de pipeline pelo Render MCP, que não expõe Billing,
+e a automação do navegador falhou ao inicializar o kernel. O screenshot antigo
+de Billing não confirma uso/disponibilidade atual nem custo marginal. Assim,
+permanecem não verificados custo de build e elegibilidade financeira; a etapa
+de publicação segue parada, sem efeito em produção.
+
+#### Rechecagem de topologia Gunicorn e estado Live — 2026-12-04 02:20 UTC
+
+O painel foi aberto pelo usuário, mas o helper de automação do navegador falhou
+ao inicializar. A leitura alternativa via Render MCP confirmou a mesma
+identidade de serviço/workspace: `central-robos-bingx`, branch
+`codex/prod-wsgi-20261125`, deploy `e697a6a146db72d0eb9e130964ec4208d2fe4a36`
+Live, uma instância, plano Standard, `/data` de 4 GB e Auto-Deploy off. Não
+houve clique de Deploy, alteração ou restart.
+
+No candidato local `1ac434a4e6f434a249392a1d43c67d2842668ca9`,
+`gunicorn.conf.py` fixa `workers=1`, `worker_class=gthread`, `threads=16` e
+`preload_app=False`; `on_starting` falha fechado se workers não for 1 ou
+preload for ligado. O lock de PAPER é um `threading.RLock` compartilhado pelo
+executor e lifecycle, portanto serializa as operações read/modify/write dessas
+threads no processo, mas não oferece coordenação entre processos. A configuração
+Live observada também é uma instância e um worker Gunicorn. Isso sustenta manter
+C3 distribuído fora do caminho crítico para a topologia atual de operador único;
+não prova ausência de qualquer writer externo/manual nem substitui auditoria de
+uma topologia futura. A leitura direta em `bots/falcon.py:920` é para watchlist,
+não para ledger PAPER; os writers de ledger encontrados usam a storage layer
+com lock comum.
+
+Executei, sem rede e sem escrever em `/data`,
+`python -m pytest -q -p no:cacheprovider tests/test_gunicorn_runtime_bootstrap_v1.py tests/test_paper_state_storage_render_paths_v1.py tests/test_main_runtime_drain_contract_v1.py`:
+**40 passed, 9 skipped em 186,05 s**. `gunicorn.conf.py` e esses testes
+certificam o contrato local, não o processo realmente iniciado em Render.
+
+Nova leitura read-only de 24 h até 04/dez 02:20 UTC encontrou instância única,
+CPU horária entre 0,308 e 0,552 vCPU e memória entre 866 MB e 1.046 MB; logs
+de aplicação em nível error retornaram zero. A série p95 de HTTP continha
+13 pontos, variando de 1,442 s a 13,750 s, com último ponto às 01:00 UTC de
+3,681 s. O filtro foi solicitado para `/can_open_trade`, mas a resposta só
+rotulou host, sem dimensão de caminho; por isso não trato esses números como
+prova isolada de latência dessa rota. A evidência mostra p95 HTTP elevado e
+telemetria esparsa, sem saturação horária sustentada nem erros registrados.
+Continua faltando profiling sanitizado por estágio para atribuir a causa.
+
+#### Reauditoria AST do inventário de writers C3 — 2026-12-04 02:38 UTC
+
+Fiz uma verificação AST independente, sem importar `main.py` nem executar
+writers, contra os 19 IDs do inventário canônico: **8 funções de
+`trade_registry.py` e 11 de `main.py`**. Em todas, o par atual de contextos
+contém o guard C3 identificado pelo writer ID seguido do lock local do Registry
+(`_lock` ou `registry_lock`): 8/8 e 11/11. O lock local é o `threading.RLock`
+do módulo `trade_registry`, compartilhado no processo. Como o deploy observado
+tem uma instância e a configuração local fixa um worker Gunicorn, isso atende à
+concorrência ordinária entre threads do serviço; não é um lock interprocesso.
+Não há evidência observada de um segundo serviço/processo escrevendo o mesmo
+Registry em operação normal. Um comando manual de manutenção que escrevesse em
+processo separado ainda exigiria parar/serializar a manutenção; isso não
+justifica signer/C3 distribuído no caminho contínuo sem um writer concorrente
+concreto.
+
+Também rodei, offline, três testes C3 de source-anchor/dormancy. Resultado:
+**4 failed, 22 passed, 19 errors em 333,91 s**. Os contratos de source-anchor
+guardam spans de linhas antigos (por exemplo, o writer `MAIN_SYNC_MANUAL`
+espera início na linha 4.488, mas a função atual começa na 4.901), fazendo a
+verificação por posição fixa rejeitar os anchors; além disso, 19 setups falham
+porque o harness anterior depende de uma projeção sintética que agora levanta
+`AssertionError`. A checagem AST independente acima confirma o par guard/lock
+atual, mas não torna essa suíte contratual verde nem valida a cadeia sintética
+completa. Não alterei esses contratos nem qualquer writer: C3 permanece
+default-off/dormente e sem lock distribuído ativo.
+
+#### Revalidação externa e autenticação HTTP offline — 2026-12-04 02:42 UTC
+
+Nova leitura Render somente-leitura confirmou que esta workspace lista apenas
+o serviço `central-robos-bingx`; segue no deploy Live
+`e697a6a146db72d0eb9e130964ec4208d2fe4a36`, Auto-Deploy off, uma instância,
+disco persistente `/data` de 4 GB e health check `/healthz`. Não houve novo
+deploy, restart ou alteração. A configuração `gunicorn.conf.py` do candidato
+é idêntica à do SHA Live.
+
+Na série horária de 24 h, CPU ficou entre 0,308 e 0,552 vCPU, memória entre
+835 MB e 1.024 MB (unidades decimais) e instâncias sempre em 1. A consulta de
+latência p95 retornou os mesmos 13 pontos de antes, entre 1,442 s e 13,750 s,
+último às 01:00 UTC; embora solicitado `httpPath=/can_open_trade`, a resposta
+rotula apenas host e não permite provar a dimensão de rota. Logs de aplicação
+em nível error seguem vazios. Persistem latência p95 elevada e falta de
+profiling por etapa.
+
+Executei `python -m pytest -q -p no:cacheprovider
+tests/test_personal_http_auth_gate_v1.py`: **170 passed em 25,43 s** no
+checkout. Isso valida a lógica testada localmente, não a resposta autenticada
+do deploy Live `e697a6a`. A última evidência operacional disponível de
+`/healthz`, `/livestatus` sem autenticação e `/livestatus` autenticado é mais
+antiga; falta atualização sanitizada no Shell. O último estado PAPER informado
+também permanece o de 02/dez (`PAPER_STATE_FILES_MISSING` e latch exigindo
+reconciliação); ledgers e latch não foram tocados.
+
+#### Atualização read-only do Render e bateria de ciclo pessoal — 2026-12-04 03:00 UTC
+
+A workspace Central Quant foi confirmada por leitura. O serviço único
+`central-robos-bingx` permanece Live no SHA
+`e697a6a146db72d0eb9e130964ec4208d2fe4a36`, branch
+`codex/prod-wsgi-20261125`, Auto-Deploy off, uma instância Standard e disco
+`/data` de 4 GB. Não houve deploy, restart, alteração de configuração ou
+acesso a secrets. Sondas públicas sem conteúdo: `/healthz` retornou HTTP 200 e
+`/livestatus` sem autenticação retornou HTTP 401.
+
+Em nova janela read-only de 24 h (03/dez 03:00 a 04/dez 03:00 UTC), os logs
+consultados não retornaram registros de erro de aplicação nem HTTP 5xx. CPU
+horária variou de 0,308 a 0,552 vCPU; memória de aproximadamente 858 a 966 MB;
+instâncias permaneceram em 1. A consulta p95 filtrada por `/can_open_trade`
+retornou pontos entre 1,806 e 13,750 s (último 3,681 s às 01:00 UTC); a
+consulta filtrada por `/healthz` ficou entre 5 e 596 ms (último 228 ms às
+03:00 UTC). As respostas omitem o rótulo do caminho, mas as consultas
+separadas de contagem retornaram 115 requisições filtradas por
+`/can_open_trade` em 12 buckets horários e 312 filtradas por `/healthz` em 25
+buckets, compatíveis com filtros de rota distintos. Portanto considero o p95
+como filtrado por caminho, embora falte decomposição por requisição para
+identificar qual etapa causa a latência do endpoint de decisão.
+
+Nova bateria offline, com `socket.connect`, `socket.connect_ex` e
+`socket.create_connection` bloqueados no processo pytest, cobriu contratos de
+fill/stop inicial, cancelamento de entrada parcial, timeout de fechamento,
+disaster stop, reconciliação manual, gate de posição, preview/capture PAPER e
+autenticação HTTP: **565 passed em 786,23 s**. É evidência de testes locais
+simulados, não execução real na corretora, backup restaurado, nem preflight de
+LIVE. O health PAPER e o latch ainda não foram atualizados via Shell nesta
+leitura: a última evidência fornecida pelo operador (02/dez) era
+`PAPER_STATE_FILES_MISSING` e `reconciliation_required=true`. Nenhum ledger ou
+latch foi modificado.
+
+#### Suites adicionais das mudanças do candidato — 2026-12-04 03:08 UTC
+
+Como o checkout está 16 commits à frente do Live e altera Falcon, broker e
+capacidade por conta, executei ainda, com conexões de rede bloqueadas no
+processo pytest, as suites de `account_entry_capacity`, integração de
+capacidade do broker, fronteira de client order ID, safety management de
+Falcon, projeção de lifecycle, identidade de sinal, guarda de espaço em disco,
+preflight do piloto e ownership/leitura de posições. Resultado:
+**357 passed, 2 skipped em 210,73 s**, sem falhas. Essas suites testam contratos
+offline e não constituem preflight da exchange nem autorização para trading
+LIVE.
+
+#### Leitura estática de latência e correção local do gate — 2026-12-04 03:43 UTC
+
+O código `main.py` do Live `e697a6a` é idêntico ao do checkout nesta rota. No
+wrapper final, após qualquer decisão Falcon, `setdefault` avaliava eagermente
+`falcon_live_execution_audit_guard_v1_status`, mesmo para PAPER. Essa função
+chama `_fleag_v1_divergence_payload`, que faz `_broker_open_positions()` e,
+por `_broker_call("get_positions")`, leitura síncrona de posições da
+corretora. Para uma decisão LIVE, o gate já obtinha essa auditoria antes da
+decisão e o `setdefault` causava uma segunda leitura ao anexar metadados. É um
+trabalho externo síncrono confirmado no caminho de código; pode contribuir
+para o p95 de vários segundos, mas a causa exata de cada requisição requer
+profiling do runtime.
+
+No checkout local, removi a leitura informativa em modo não-LIVE e reutilizei
+uma única auditoria já capturada para o gate LIVE; ausência/falha de auditoria
+continua negando a entrada LIVE. Adicionei três testes de regressão: PAPER não
+faz leitura LIVE, LIVE válido consulta uma vez e LIVE com auditoria inválida
+continua em DENY. A suite completa
+`tests/test_live_position_reconciliation_risk_gate_v1.py` passou: **34
+passed em 448,63 s**, com sockets de saída bloqueados no processo. `git
+diff --check` passou. A mudança está somente no checkout; não foi commitada,
+enviada ao GitHub nem implantada. Portanto o Live `e697a6a` ainda conserva o
+caminho síncrono anterior.
+
+Na revalidação seguinte do checkout, a seleção dos três testes novos passou
+novamente (**3 passed, 31 deselected em 59,78 s**) e a suíte de autenticação
+HTTP passou após a mudança (**170 passed em 22,16 s**), ambas com sockets de
+saída bloqueados no processo pytest.
+
+#### Atualização da leitura externa e regressões focadas — 2026-12-04 04:00 UTC
+
+Confirmei novamente por leitura que a workspace é Central Quant. O serviço
+continua no deploy Live `e697a6a146db72d0eb9e130964ec4208d2fe4a36`, branch
+`codex/prod-wsgi-20261125`, Auto-Deploy off, uma instância Standard, disco
+`/data` 4 GB e health check `/healthz`. Sem credenciais e sem ler conteúdo,
+GET público retornou `/healthz` HTTP 200 e `/livestatus` HTTP 401. Não houve
+deploy, restart, mudança de configuração ou acesso a secrets.
+
+Métricas horárias recentes retornaram CPU de 0,345–0,358 vCPU, memória de
+aproximadamente 909–936 MB e uma instância; HTTP p95 geral foi 142–182 ms nos
+dois pontos retornados. Isso é uma amostra curta e não substitui o histórico
+nem profiling do endpoint de decisão. A consulta atual de logs falhou com
+HTTP 503 (`log retrieval is currently unavailable`), então não é válido
+interpretar essa consulta como ausência de erros. A ferramenta recusou novo
+feedback por limite atingido; não houve repetição.
+
+Reexecutei os três testes de regressão do gate Falcon no checkout, com
+`socket.connect`, `connect_ex`, `sendto` e `create_connection` bloqueados:
+**3 passed em 60,12 s**. A correção continua local e não publicada. A leitura
+mais recente da saúde PAPER ainda depende do operador no Render Shell; o
+último resultado informado em 02/dez tinha ledgers ausentes e latch exigindo
+reconciliação. Não criar ledgers vazios, importar registros nem remover o
+latch. Também não foi conferido o saldo atual de minutos/custo de pipeline;
+sem confirmação de custo zero, nenhum push ou deploy será iniciado.
+
+#### Auditoria estática da superfície HTTP autenticada — 2026-12-04
+
+No checkout, `main.py` cria uma única aplicação Flask e registra três hooks
+globais `before_request` antes das rotas: autenticação pessoal, bloqueio de
+mutação por GET e readiness do runtime. A varredura AST encontrou 838
+decoradores `@app.route` (contando aliases) e 180 declarações que incluem
+métodos mutáveis; não encontrou `add_url_rule` nem blueprints no aplicativo
+central. Os outros objetos Flask estão nos módulos de bots como servidores
+standalone, não são registrados no WSGI central. Assim, a proteção central é
+aplicada também a aliases e caminhos desconhecidos; `/healthz` é a exceção
+pública de GET estritamente sem query, e o bloqueio de GET segue como hook
+independente.
+
+Reexecutei `tests/test_personal_http_auth_gate_v1.py` integralmente no checkout:
+**171 passed em 26,82 s**. Também acrescentei um teste que inventaria, via AST,
+os caminhos e métodos literais declarados, materializa templates com valores
+sintéticos e os despacha sem credenciais: todas as requisições protegidas
+retornaram 401 antes do handler; somente `GET /healthz` retornou 200. Esse
+teste passou isoladamente (**1 passed**) e não alcança a instância Render.
+`py_compile` e `git diff --check` também passaram. A evidência comprova o gate
+local para as rotas declaradas no checkout, não a resposta autenticada do
+deploy Live atual. A auditoria local pode divergir do deploy até publicação e
+verificação do SHA.
+
+A mesma suíte foi executada pelo runner `tests/run_falcon_pilot_minimal_offline.py
+--personal-http-auth`, que bloqueia rede antes de importar o projeto: **253
+passed em 96,13 s**, zero falhas. Este resultado é a evidência offline/rede
+bloqueada da validação.
+
+#### Atualização da consulta de logs Render — 2026-12-04
+
+Após a consulta anterior retornar 503, a repetição read-only foi concluída e
+retornou um erro HTTP: GET `/` com status 502 em 2026-12-02 01:40:59.602 UTC.
+O deploy Live terminou às 01:40:59.347 UTC, cerca de 255 ms antes. A
+proximidade temporal sugere verificar a transição do deploy, mas não prova a
+causa nem o impacto; não inferi ausência geral de erros. A consulta não
+retornou outros registros na página disponível.
+
+#### Bateria offline completa após a correção do gate — 2026-12-04
+
+Para validar a mudança local de `main.py` junto ao conjunto completo de
+contratos de prontidão pessoal, executei
+`tests/run_falcon_pilot_minimal_offline.py --personal-lifecycle-completeness`
+no HEAD candidato `1ac434a4e6f434a249392a1d43c67d2842668ca9`. O runner bloqueia
+rede, subprocessos e leitura de `.env`. Resultado: **928 passed, 1 skipped,
+zero falhas em 735,82 s**. É uma validação offline/simulada; não comprova
+preflight da BingX, restore de backup, estado atual `/data`, nem execução real.
+A correção permanece local e o custo de pipeline atual segue sem confirmação;
+nenhum commit, push ou deploy ocorreu.
+
+#### Rechecagem Render de 24 horas — 2026-12-04 04:15 UTC
+
+Com workspace Central Quant confirmada, consultei 2026-12-03 04:00 até
+2026-12-04 04:15 UTC. A listagem de logs `level=error` retornou vazia; a série
+horária de contagem HTTP agrupada por status apresentou apenas 200 e 401,
+sem classe 5xx. Os GETs públicos atuais retornaram `/` 401, `/healthz` 200 e
+`/livestatus` sem credenciais 401. O endpoint raiz, portanto, não reproduziu
+o 502 observado 255 ms após a conclusão do deploy em 02/dez. A ausência de
+erros em 24 h e os probes atuais não explicam retrospectivamente aquele 502
+nem certificam rotas autenticadas ou readiness PAPER. Live continua no mesmo
+SHA `e697a6a146db72d0eb9e130964ec4208d2fe4a36`; não houve mudança externa.
+
+#### Reuso do snapshot de posições na decisão de risco — 2026-12-04
+
+Auditoria estática do fluxo `can_open_trade` encontrou uma segunda varredura
+dos módulos em memória: `sync_trade_registry_from_open_positions` já lê as
+posições de cada bot para sincronizar o Registry; depois a decisão chamava
+`_bot_open_positions_snapshot` e relia o conjunto para montar as visões de
+risco. A exposição agregada continua vindo do Registry. Isso prova I/O local
+duplicado no fluxo, mas não identifica por si só a causa do p95 do Render.
+
+No checkout local, a sincronização passou a oferecer, por opt-in interno, o
+snapshot completo somente quando o resultado é válido. `can_open_trade`
+reutiliza-o para suas visões de posições, sem alterar a fonte Registry da
+exposição. Falha, snapshot parcial ou conjunto de bots divergente mantém o
+fallback original; o campo interno é removido antes do resultado seguir e não
+entra no status global do autosync. Testes cobrem o opt-in, a não exposição no
+status, a ausência de snapshot em falha e o não uso da segunda leitura após
+sync bem-sucedido.
+
+Os módulos focados de sync, reuse e eventbus passaram: **60 testes**. A suíte
+offline `--personal-lifecycle-completeness` passou novamente: **928 passed,
+1 skipped, zero falhas em 750,29 s**, com rede bloqueada e venv já existente;
+`py_compile` e `git diff --check` também passaram. Nenhuma dependência foi
+instalada. A tentativa inicial com o Python padrão parou na coleta por falta
+de `ccxt` e não conta como falha funcional.
+
+O patch segue apenas local, no worktree sujo. Render ainda executa o SHA
+`e697a6a`; nenhum deploy ou mudança em `/data` ocorreu. A equivalência do
+release, custo do pipeline, estado PAPER/latch atual e preflight autenticado
+continuam pendentes de evidência recente.
+
+#### Revalidação read-only do serviço após otimização local — 2026-12-04
+
+No workspace Central Quant, o serviço `central-robos-bingx` continua na
+branch `codex/prod-wsgi-20261125`, Auto-Deploy desligado, uma instância
+Standard e disco persistente de 4 GB em `/data`; o deploy mais recente continua
+Live no SHA `e697a6a146db72d0eb9e130964ec4208d2fe4a36` (deploy
+`dep-dc7ndoei0phs73dlvrq0`, concluído em 02/dez). GETs públicos sem conteúdo
+retornado: `/` 401, `/healthz` 200, `/livestatus` sem autenticação 401. Isso
+confirma serviço e bloqueio anônimo, não o estado PAPER atual nem autenticação
+válida de `/livestatus`. O checkout candidato permanece distinto do release;
+nenhuma alteração externa foi feita.
+
+#### Revalidação de produção e comparação com release — 2026-12-04
+
+O workspace Central Quant foi listado e identificado como `tea-d8gnnuojo6nc73ep3lg0`;
+o serviço consultado foi `srv-d8rtuv9o3t8c73ehav5g`. O serviço segue público,
+Standard, uma instância, `/data` persistente de 4 GB, `healthCheckPath=/healthz`,
+Auto-Deploy desligado e start command
+`GUNICORN_CMD_ARGS='' gunicorn -c gunicorn.conf.py central_wsgi:app`.
+O `gunicorn.conf.py` do checkout configura um worker, 16 threads, sem preload
+e rejeita startup se a configuração divergir. Isso é evidência de uma instância
+Gunicorn na configuração consultada; não exclui processos auxiliares ou sessões
+Shell.
+
+O deploy `dep-dc7ndoei0phs73dlvrq0` continua Live em
+`e697a6a146db72d0eb9e130964ec4208d2fe4a36`; a branch remota
+`codex/prod-wsgi-20261125` aponta ao mesmo SHA. O HEAD local candidato é
+`1ac434a4e6f434a249392a1d43c67d2842668ca9`, diferente do Live. GETs sem corpo
+retornado: `/healthz` 200, `/` 401 e `/livestatus` anônimo 401. A autenticação
+válida de `/livestatus` não foi testada nesta verificação. Métricas horárias
+recentes retornaram uma instância, CPU 35,8–37,4%, memória ~905 MB e p95 de
+respostas 200 de 157–180 ms; são apenas duas amostras, não uma série suficiente
+para caracterizar tendência. A lista de erros trouxe um GET `/` 502 em
+02/dez às 01:40:59.602 UTC, cerca de 255 ms após o deploy tornar-se Live; não
+determina causa nem prova recorrência.
+
+O runner de autenticação offline terminou com **253 passed em 96,13 s**. Nada
+foi publicado, reiniciado ou alterado no serviço/disco. Para o próximo passo
+operacional falta uma execução pelo Render Shell que retorne apenas status HTTP
+autenticado e health/latch sanitizados; a ferramenta MCP disponível não oferece
+Shell. O Billing atual também não foi consultado, então o custo de pipeline para
+qualquer deploy segue desconhecido e impede publicação sob a regra de custo
+zero comprovado.
+
+#### Revalidação da necessidade de C3 — 2026-12-04
+
+No HEAD local `1ac434a4e6f434a249392a1d43c67d2842668ca9`, a suíte offline de
+writers do Registry passou **73 testes**; a suíte de startup C3 dormente passou
+**24 testes e 3 subtestes**. A configuração consultada do serviço é uma
+instância, e `gunicorn.conf.py` fixa `workers=1` e recusa configuração com mais
+de um worker ou preload. O Registry mantém `threading.RLock`; os locks `flock`
+locais de `main.py` elegem/serializam rotinas, não constituem signer/lease
+distribuído para cada mutação.
+
+O teste `--registry-lock-audit` também passou (**1 passed, 72 deselected**),
+com a verificação de todos os callsites diretos de `save_registry` sob o lock
+compartilhado local.
+
+Isso apoia a alternativa simples de um processo do serviço para uma conta e
+um operador. Os 19 callsites inventariados são writers/caminhos no código, não
+19 instâncias concorrentes. Não surgiu evidência de segundo serviço, backend
+compartilhado ou processo writer separado. Como o Shell de produção não é
+exposto pelo MCP e não foi inspecionado nesta verificação, não posso excluir
+processos manuais/auxiliares. Decisão atual: preservar implementação e testes
+C3, manter o coordenador desligado, e reavaliar se for constatado outro writer
+ativo ou compartilhamento de Registry.
+
+Há, porém, uma limitação independente: executei
+`tests/test_c3_main_writer_source_anchors_offline.py` no mesmo HEAD, com rede
+bloqueada. **Os 3 testes falharam** porque o contrato contém spans/linhas
+canônicos antigos (`FUNCTION_LINE_SHIFT_DENIED`); por isso a inspeção não
+confirma o escopo C3 dos 11 writers de `main.py`, e o controle negativo também
+falha antes de chegar ao código de drift esperado. Isso não prova ausência do
+lock local nem justifica rebaselinar o contrato para habilitar C3. Mantém-se o
+uso de locks locais para o caminho pessoal, mas qualquer futura ativação C3
+fica bloqueada até uma reauditoria de placements e âncoras sem alterar
+histórico/escopo do Registry.
+
+Os testes são fixtures offline e não satisfazem os pré-requisitos de ativação
+C3 (backup restaurado fora de produção, âncora/hash verificáveis, autorização,
+checkpoint, replay, interlocks, kill switch e preflight). Portanto não há
+autorização técnica para ativá-lo nem evidência que o torne necessário agora.
+
+#### Reserva de capacidade de entradas — validação atual — 2026-12-04
+
+No HEAD `1ac434a4e6f434a249392a1d43c67d2842668ca9`, a seleção offline de
+armazenamento no Windows passou **19 testes e pulou 2 casos específicos de
+outra plataforma**; a integração do broker passou **10 testes** usando a
+dependência `ccxt` já instalada. Em WSL Ubuntu/Python 3.14.4, o runner do
+projeto, que bloqueia rede, passou **21 testes** de armazenamento POSIX.
+Não instalei dependências nem chamei a BingX. Isso dá evidência recente de
+serialização e concorrência sintética para entradas simultâneas na mesma
+conta; não comprova leitura operacional atual da corretora nem fill de ordem
+real.
+
+Também passaram `--trading-mode-defaults` (**9 testes**) e
+`--preflight-storage-readiness` (**3 passaram, 53 fora do filtro**) sob o runner
+offline. Isso valida defaults/gates fail-closed do código candidato; não lê os
+valores atuais do ambiente Render nem substitui o preflight no serviço.
+
+#### Bateria offline de segurança de execução — 2026-12-04
+
+No HEAD `1ac434a4e6f434a249392a1d43c67d2842668ca9`, executei
+`tests/run_falcon_pilot_minimal_offline.py --personal-execution-safety` com a
+venv existente. O runner bloqueia rede; resultado: **523 passed, zero falhas,
+exit code 0 em 866,19 s**. A seleção cobre 14 módulos relacionados a preflight,
+entrada/cancelamento/fill, stops, leituras de posição, risco, fechamento,
+reconciliação e autenticação de rotas de segurança. São testes offline com
+fixtures/mocks: não demonstram execução, fill ou proteção na conta BingX.
+
+Na mesma data, leitura somente de estado confirmou que o serviço Render
+`central-robos-bingx` continua Live no SHA
+`e697a6a146db72d0eb9e130964ec4208d2fe4a36`, branch
+`codex/prod-wsgi-20261125`, Auto-Deploy desligado, uma instância e disco
+persistente de 4 GB em `/data`; nenhuma alteração foi enviada ou implantada.
+O candidato local continua diferente do release.
+
+A interface de Billing não pôde ser consultada: o helper de automação do
+navegador falhou duas vezes antes de abrir o estado da janela. O Render MCP não
+expõe saldo de minutos de pipeline; foi enviado feedback de solicitação de
+capacidade somente-leitura, sem dados do serviço ou segredos. Assim, custo zero
+de um deploy continua não comprovado e nenhuma publicação pode avançar sob o
+gate atual.
+
+Permanecem sem evidência atual do Shell o health/latch PAPER, o `/livestatus`
+com autenticação válida e os valores atuais dos controles PAPER/REAL. O último
+resultado operacional conhecido continua `PAPER_STATE_FILES_MISSING` com
+`reconciliation_required=true`; não inicializei arquivos, não alterei `/data`
+e não reconciliei nem descartei o sinal histórico.
+
+#### Auditoria estática de recuperação do latch — 2026-12-04
+
+Reexaminei os caminhos de leitura/gravação em `bots/falcon.py`, o gate
+`_falcon_paper_reconciliation_gate()` do executor integrado e as referências
+ao latch nas rotas e testes. O código atual só lê/valida e persiste o latch; não
+há função/rota suportada que registre uma resolução autenticada ou libere o
+bloqueio. Payload inválido, erro de leitura, latch válido e flag em memória
+falham fechados.
+
+O escritor salva apenas versão, `reconciliation_required`, categoria
+sanitizada (`reason`) e horário. Ele não salva `signal_id`, referência, candle,
+ORB nem identidade de lifecycle. A identidade V2.7A.1 exige os fatos de
+nascimento (candle fechado e limites/horários do ORB) e declara
+`legacy_signal_id_equivalence=NOT_ASSUMED`. Portanto, horário/ativo/direção e
+uma referência legível numa captura do Telegram podem apoiar revisão humana,
+mas não recriam o digest canônico nem provam equivalência para importação.
+
+Há ainda dois bloqueios distintos: mesmo uma futura resolução auditada do
+latch Falcon não inicializa os ledgers PAPER integrados ausentes; e o gate do
+executor integrado consulta o latch separadamente. Para avançar com segurança
+são necessários fatos de origem verificáveis e um fluxo de resolução explícito
+que produza recibo durável, mantenha o sinal histórico em quarentena (sem
+importação) e tenha testes de replay/falha antes de qualquer gravação em
+produção. Até isso existir e ser revisado, não remover/editar o latch nem criar
+arquivos PAPER vazios.
+
+#### Revalidação POSIX do guard de armazenamento PAPER — 2026-12-04
+
+No mesmo HEAD candidato `1ac434a4e6f434a249392a1d43c67d2842668ca9`, executei
+em WSL o runner `tests/run_falcon_pilot_minimal_offline.py
+--paper-integrated-disk-guard-no-flask`: **137 passed, 1 deselected, 15
+subtests passed, exit code 0 em 32,18 s**. O runner desativa rede; a seleção
+cobre os caminhos do storage guard, resolução do diretório e integração do
+executor PAPER no ambiente POSIX. Isso valida fixtures de filesystem no Linux,
+não o mount ou os arquivos atuais do `/data` Render. Nenhum dado de produção
+foi lido ou alterado.
+
+#### Delta exato entre Live e candidato — 2026-12-04
+
+No repositório local, o Live confirmado `e697a6a146db72d0eb9e130964ec4208d2fe4a36`
+é ancestral direto do HEAD `1ac434a4e6f434a249392a1d43c67d2842668ca9`; a contagem
+`git rev-list --left-right --count LIVE...HEAD` retornou `0 16`. Não há commits
+locais divergentes antes do Live. Os commits de código adicionam identidade
+forte de sinal Falcon, reserva de capacidade por conta e gates fail-closed para
+posições/ordens ambíguas; os diffs do intervalo passaram `git diff --check`.
+
+O worktree, porém, ainda tem 7 paths modificados além do HEAD: o relatório,
+`main.py` e 5 módulos de teste. Essas alterações foram preservadas; o runner
+de segurança e as verificações locais recentes foram executados sobre o estado
+de trabalho com essas mudanças, não apenas sobre o commit `1ac434a`. Portanto
+uma futura publicação precisa primeiro validar e compor exatamente esse estado
+sem sobrescrever as mudanças existentes. O custo atual do pipeline continua
+desconhecido; nenhum push ou deploy ocorreu.
+
+#### Revalidação do gate C3 dormente e do contrato de âncoras — 2026-12-04
+
+No mesmo checkout e sem rede, `tests/run_falcon_pilot_minimal_offline.py
+--registry-lock-audit` passou **1 teste** (72 casos fora do filtro). A seleção
+`--c3-dormant-startup` passou **24 testes e 3 subtestes** em 357,73 s. Isso
+reconfirma os contratos locais de lock e startup dormente; não acessou Registry
+Render nem prova ausência de processo auxiliar na instância.
+
+Reexecutei também `tests/test_c3_main_writer_source_anchors_offline.py` sem
+rede: **3 falhas**. A inspeção AST sanitizada dos 11 writers de `main.py`
+retornou `coordinator_scope_verified=False` e os marcadores/intervalos de
+posicionamento da especificação não coincidem com as linhas atuais; o teste de
+controle negativo é mascarado por essa primeira divergência. Assim, esta
+especificação de source anchors não valida hoje a cobertura exata de C3 nos 11
+writers. Não atualizei hashes/linhas esperadas nem habilitei o coordenador: isso
+transformaria uma proposta de writer distribuído em aprovação sem reauditoria
+de cada leitura, lock e escrita. A implementação do seam observada no checkout
+continua explicitamente default-off; a decisão permanece manter C3 dormente,
+pois a evidência disponível segue sendo uma instância/um worker e locks locais,
+sem segundo writer ou processo compartilhado comprovado. A inspeção do Shell
+Render para excluir auxiliares ainda não foi feita.
+
+O teste de âncoras fica registrado como evidência incompleta do plano C3,
+separada dos testes de segurança de execução. `git diff --check` passou antes
+do registro; nenhuma alteração de código, arquivo de estado, push ou deploy foi
+feita nesta atualização.
+
+#### Complemento: verificação estrutural dos 19 escopos — 2026-12-04
+
+Uma segunda auditoria AST, por função e identificador de writer (em vez de
+marcadores fixos de linha), confirmou os 11 escopos de `main.py` e os 8 de
+`trade_registry.py`: em todos, o seam C3 envolve a mutação antes do lock local
+(`registry_lock` em `main.py`, `_lock` em `trade_registry.py`). Isso confirma
+posicionamento estrutural dos 19 wrappers nesta revisão; não confirma que um
+coordenador distribuído esteja ativo, nem que todo processo externo/auxiliar
+esteja coberto. O seam continua default-off.
+
+Resultados offline adicionais no mesmo checkout: `--registry-writers` passou
+73 testes; `--registry-lock-audit` passou 1 teste (72 fora do filtro);
+`--c3-dormant-startup` passou 24 testes e 3 subtestes. O teste antigo de source
+anchors continua falhando nos 3 casos por seus marcadores/intervalos fixos e
+por consequência não é evidência para habilitar C3. Não rebaseei suas
+expectativas nem alterei os wrappers para esconder a divergência. Os resultados
+são de testes locais com dados sintéticos, não prova de produção nem necessidade
+de um lock distribuído.
+
+Correção interpretativa: a observação anterior `coordinator_scope_verified=False`
+veio do observador de âncoras desatualizado; a inspeção AST estrutural posterior
+confirmou os wrappers presentes nos 19 escopos. A limitação real permanece: não
+há evidência concreta de concorrência entre writers, e não foi possível
+inspecionar o Shell do Render nesta rodada. C3 permanece dormente. Nenhum código,
+estado de produção, configuração, push ou deploy foi alterado neste complemento.
+
+#### Estado Render somente-leitura — 2026-12-04
+
+Pela API somente-leitura do workspace Central Quant, o serviço `central-robos-
+bingx` está Live no commit `e697a6a146db72d0eb9e130964ec4208d2fe4a36`, na branch
+`codex/prod-wsgi-20261125`; auto-deploy está desligado. Configuração observada:
+uma instância Standard, disco persistente de 4 GB em `/data`, health check
+`/healthz` e lista de IP `0.0.0.0/0`. O comando de start é Gunicorn com
+`central_wsgi:app`. A inspeção local anterior encontrou HEAD 16 commits à frente
+do Live e 7 paths modificados; nenhum deles foi enviado nesta atualização.
+
+Na janela recente de 24 h consultada (3 dez 06:30 a 4 dez 06:30 UTC), Render
+retornou uma instância contínua, CPU amostrada até cerca de 55% e memória até
+cerca de 969 MB. As consultas de logs não encontraram erros/críticos de aplicação
+nem requests 5xx. Isso não prova ausência de falhas não registradas. O p95 HTTP
+agregado teve buckets de até 14,27 s; por rota, `/livestatus` teve amostras
+entre 1 e 89 ms, enquanto `/healthz` teve p95 de até aproximadamente 0,84 s.
+Assim, a latência mais alta não foi atribuída a uma rota específica nesta
+consulta e continua pendente de diagnóstico; ausência de 5xx não equivale a
+prontidão operacional.
+
+A interface do Render Shell não pôde ser aberta pela automação de desktop nesta
+rodada (erro local do helper: caminho de assets não encontrado). Portanto não há
+leitura atual de `paper_integrated_health()` nem do latch persistente em `/data`;
+os últimos valores relatados manualmente pelo operador indicavam ledger ausente
+e reconciliação Falcon requerida, mas são históricos. Nenhum segredo foi lido,
+nenhum dado PAPER foi criado/importado e nenhum deploy, mudança de configuração
+ou chamada de escrita ocorreu.
+
+#### Suíte offline ampla no checkout atual — 2026-12-04
+
+Executei `python -I tests/run_falcon_pilot_minimal_offline.py` no HEAD
+`1ac434a4e6f434a249392a1d43c67d2842668ca9` com os 7 paths já modificados
+preservados. O runner aplica a barreira offline antes de carregar pytest,
+bloqueia acesso externo/subprocessos e usa diretório temporário isolado. Resultado:
+**458 passed, 1 skipped em 720,93 s**. O `git status` depois da execução não
+mostrou novos arquivos alterados ou não rastreados; `git diff --check` passou.
+
+Esta rodada aumenta a evidência reprodutível local, mas continua sendo teste
+sintético/offline. Não verifica estado atual do disco `/data`, credenciais e
+permissões da conta, integração com corretora, fill/posição reais, disaster stop
+em produção ou release igual ao candidato. O teste skip permanece explicitamente
+fora da contagem de aprovados. Portanto o resultado não libera trading LIVE nem
+remove o bloqueio PAPER imposto pelo latch/ledgers até nova evidência de runtime.
+
+#### Atribuição de latência por rota e rastreio estático — 2026-12-04
+
+Os logs de request foram agregados localmente sem exibir mensagens, payloads,
+IDs ou query strings. Nas 426 linhas consultadas em 24 h: `/healthz` teve 304
+respostas 200; `/can_open_trade`, 102 respostas 200; `/livestatus`, 15 respostas
+401; `/`, 3 respostas 401; `/paper/integrated/health`, 2 respostas 401. Não houve
+request 5xx na consulta. Para `/can_open_trade`, 16 buckets p95 de 15 min ficaram
+acima de 1 s; o maior foi aproximadamente 9,50 s. Atribuição por rota explica os
+picos do agregado anterior; não informa a latência de cada request individual.
+
+No código local, a cadeia dessa rota executa `autosync_trade_registry` de forma
+síncrona com snapshots dos bots antes da decisão; depois calcula exposição,
+políticas/guards e grava o decision log. São candidatos plausíveis para
+profiling, não causa comprovada: não há medição por fase nem correspondência
+entre request individual e decisão nos dados consultados. Nenhuma alteração de
+risco é indicada sem profiling que preserve as mesmas garantias fail-closed.
+
+#### Autenticação e ciclo pessoal — validação local offline — 2026-12-04
+
+`tests/run_falcon_pilot_minimal_offline.py --personal-http-auth` passou **253
+testes em 87,14 s**. O código no Live commit `e697a6a` também contém os hooks
+globais `central_personal_http_auth_before_request` e
+`central_personal_http_mutation_method_before_request` (consulta `git grep` no
+objeto do commit, sem checkout). No HEAD local, o gate exige Basic Auth nas
+rotas em geral; a exceção observada é apenas GET `/healthz` sem query. Isso é
+prova estática/histórica junto de testes, não um novo teste autenticado do
+serviço Live. Os logs atuais mostram 401 para chamadas sem autorização em
+`/livestatus` e `/paper/integrated/health`.
+
+Com o Python offline preexistente (`ccxt 4.5.89`, Flask 3.1.3), a seleção
+`--personal-lifecycle-completeness` passou **928 testes e 1 foi ignorado em
+729,25 s**. Esse grupo cobre comportamentos sintéticos de entrada/fill, stops,
+posição, falha/encerramento e reconciliação; não fala com corretora nem prova
+execução, integração ou estado da conta em produção. As duas execuções ocorreram
+com rede externa e acesso a `.env` bloqueados pelo runner e dados em diretório
+temporário. O status após os testes continua nos mesmos 7 paths modificados,
+sem novos artefatos; `git diff --check` passou.
+
+#### Refresh do estado Render — 2026-12-04 07:10 UTC
+
+Nova leitura read-only manteve o Live no mesmo deploy/commit `e697a6a`, com uma
+instância, `/data` persistente de 4 GB, `/healthz` e auto-deploy desligado. Não
+houve logs de request 5xx na janela 06:30–07:10 UTC. A mesma janela não trouxe
+amostras de latência para `/can_open_trade`; isso significa ausência de amostra,
+não evidência de que os picos anteriores tenham sido resolvidos. Sem Shell, a
+saúde PAPER atual e o latch seguem sem revalidação.
+
+#### Verificação adicional e grupo PAPER completo — 2026-12-04 07:22 UTC
+
+O usuário informou que o Dashboard Render estava aberto na janela incógnita. A
+automação de desktop falhou antes de inspecionar ou interagir com a janela
+(`failed to write kernel assets: The system cannot find the path specified`),
+sem alterações. Como alternativa de leitura, a API Render confirmou o workspace
+Central Quant e o serviço `central-robos-bingx`: branch
+`codex/prod-wsgi-20261125`, auto-deploy desligado, uma instância Standard,
+`/data` com disco de 4 GB e último deploy Live no commit
+`e697a6a146db72d0eb9e130964ec4208d2fe4a36`. Isso confirma que o checkout
+local `1ac434a4e6f434a249392a1d43c67d2842668ca9` não foi publicado.
+
+No checkout candidato, sem alterar os 7 caminhos já modificados, a suíte offline
+`--paper-integrated-disk-guard-no-flask` passou **124 testes, 15 subtestes**, com
+13 ignorados e 1 deselecionado em 211,62 s. A execução completa do mesmo grupo,
+`--paper-integrated-disk-guard`, passou **125 testes e 15 subtestes**, com 13
+ignorados em 216,87 s. Ambas usam o runner que bloqueia rede externa e isola os
+dados em diretório temporário; portanto exercitam guardas e ciclo PAPER sintético,
+mas não criam nem validam os ledgers de produção em `/data`.
+
+Após as execuções, `git diff --check` passou e o `git status` manteve exatamente
+os mesmos 7 arquivos modificados, sem novos arquivos não rastreados. Nenhuma
+configuração foi alterada; nenhum segredo foi lido; não houve push, deploy,
+escrita em Render/Upstash ou operação de trading. A saúde PAPER e o latch
+persistente de produção continuam sem leitura atual pelo Shell.
+
+#### Testes no snapshot exato Live e reauditoria C3 — 2026-12-04 07:44 UTC
+
+Para separar código implantado de candidato, exportei por `git archive` o SHA
+Live `e697a6a146db72d0eb9e130964ec4208d2fe4a36` para um diretório temporário,
+sem checkout ou alteração do repositório sujo. Usando o runner offline com a
+rede externa bloqueada e dados temporários, o snapshot exato passou:
+
+- autenticação HTTP: **252 testes**;
+- guardas de persistência PAPER: **124 testes e 15 subtestes**, 13 ignorados;
+- ciclo pessoal: **908 testes**, 1 ignorado;
+- startup C3 dormente: **24 testes e 3 subtestes**.
+
+Uma leitura estática de `gunicorn.conf.py` no mesmo snapshot confirmou `workers
+= 1`, `gthread`, 16 threads, `preload_app = False` e recusa de startup se houver
+mais de um worker ou preload. A API do Render confirmou uma instância. Uma
+auditoria AST adicional, sem importar/executar o runtime, identificou 19
+escritores e confirmou em todos a expressão do guard C3 como primeiro contexto,
+antes do lock local (`registry_lock` em `main.py`; `_lock` em
+`trade_registry.py`). Isso verifica presença e ordem do wrapper, não todas as
+leituras e gravações autoritativas internas nem concorrência de produção.
+
+A suíte `test_c3_main_writer_source_anchors_offline.py` **falhou nos 3 testes**
+nesse snapshot: o contrato mantém números de linha antigos para os 19 writers;
+o harness então não encontra o escopo na linha declarada, reporta os 11 escopos
+de `main.py` como não verificados e o teste de controle falha antes de chegar ao
+drift simulado. Portanto, essa suíte não confirma o contrato atual de
+posicionamento. O código continua default-off/dormente e não apareceu evidência
+de necessidade de coordenação distribuída para a topologia observada; C3 não foi
+ativado nem ampliado. A falha de âncoras precisa ser resolvida antes de qualquer
+tentativa futura de habilitar C3.
+
+As execuções não acessaram corretora, segredos, Render Shell nem `/data`; não
+houve mudança externa. A validação no snapshot demonstra cobertura local do
+release Live, mas não estado saudável atual do serviço, ledger PAPER presente,
+reconciliação do latch, nem prontidão para operar.
+
+Complemento de C3 no mesmo snapshot: `--registry-writers` passou **73 testes**;
+`--registry-lock-audit` passou **1 teste** (72 foram deselecionados pelo filtro).
+Os resultados são testes sintéticos dos writers/lock sob o runner offline, não
+uma medição de concorrência na instância Live. A conclusão permanece: manter
+C3 dormente, sem necessidade distribuída demonstrada, e não considerar os
+testes de âncoras falhos como aprovados.
+
+#### Viabilidade da reconciliação do latch histórico — 2026-12-04 07:54 UTC
+
+Revisei `falcon_signal_identity.py`, `bots/falcon.py`,
+`paper_executor_integrated.py` e o capturador read-only. O `signal_id` canônico
+tem prefixo `FALCON-SIGNAL-V2_7A_1:` e digest SHA-256 sobre material que inclui
+setup/símbolo/lado/timeframe/data NY, OHLC e timestamp do candle fechado, além
+dos limites, duração e horários do range ORB. A captura de Telegram fornecida
+mostra um `Ref` curto e fatos legíveis do trade, mas não contém esses fatos
+canônicos completos nem prova que `Ref` seja equivalente ao `signal_id`; não é
+possível recomputar ou validar deterministicamente a identidade a partir dela.
+
+O writer do latch persiste somente versão, `reconciliation_required`, motivo e
+horário de criação — não guarda `signal_id` ou digest. A busca estática no
+checkout atual não encontrou um fluxo de resolução/limpeza do latch; o executor
+integrado bloqueia quando o latch válido existe e também exige os ledgers PAPER
+presentes e válidos. A ausência histórica dos ledgers é uma condição separada e
+não foi revalidada no Shell nesta rodada.
+
+Os testes offline `--falcon-signal-identity` passaram **17 testes** e
+`--paper-registry-source-capture` passou **22 testes**. O capturador permanece
+read-only, emite classificação/revisão e não torna registros elegíveis para
+importação. Nenhum arquivo de estado da produção foi lido ou alterado nesta
+investigação.
+Conclusão operacional: a imagem, sozinha, não basta para reconciliar nem soltar
+o latch. Só uma fonte original verificável com identidade/facts canônicos
+compatíveis permitiria um cruzamento determinístico; se essa fonte não existir,
+o estado deve permanecer bloqueado, sem criar ledgers vazios ou forçar a
+remoção do latch.
+
+#### Regressão local e refresh operacional — 2026-12-04 08:11 UTC
+
+No mesmo worktree, branch `codex/personal-falcon-safe-release-20261203`, HEAD
+`1ac434a4e6f434a249392a1d43c67d2842668ca9`, reexecutei os seletores offline
+relacionados às alterações locais pendentes. O runner bloqueou rede externa,
+subprocessos e leitura de `.env` e usou diretório temporário para estado:
+
+- `--registry-sync`: **39 testes passaram** em 26,82 s.
+- `--can-open-risk`: **10 passaram, 67 foram deselecionados** em 179,07 s.
+- `--paper-integrated-disk-guard-no-flask`: **124 passaram, 13 ignorados, 1
+  deselecionado e 15 subtestes passaram** em 241,11 s.
+- `--personal-http-auth`: **253 passaram** em 104,67 s.
+
+Os resultados cobrem a reutilização request-local do snapshot de posições,
+sincronização de Registry, ciclo PAPER sintético e inventário HTTP; não provam
+estado de produção, nem execução com uma corretora. `git diff --check` passou e
+permaneceram exatamente os mesmos sete arquivos modificados, sem novos
+untracked. Nenhum arquivo do usuário foi descartado; não houve commit, push,
+deploy ou alteração externa.
+
+O refresh Render read-only de 04/dez confirmou o mesmo deploy Live
+`e697a6a146db72d0eb9e130964ec4208d2fe4a36`, auto-deploy desligado, uma instância
+Standard e `/data` persistente de 4 GB. GET público `/healthz` respondeu 200 e
+`/livestatus` sem credenciais respondeu 401; isso testa liveness e bloqueio
+anônimo, não autenticação válida nem readiness PAPER. Na janela de métricas
+03/dez 08:00 a 04/dez 08:00 UTC, houve uma instância; CPU variou de 0,10 a 0,65
+CPU, memória de 0,83 a 1,05 GB; a série p95 de latência teve pico de 9,82 s e
+último ponto de 87 ms. A consulta de erros dos sete dias retornou um 502 isolado
+em GET `/` no término do deploy de 02/dez e nenhum outro evento de erro nesse
+intervalo. O pico de latência requer investigação; não se infere causa nem
+estabilidade apenas dessa amostra.
+
+A saúde interna PAPER e o latch não foram lidos no Shell nesta atualização: o
+último resultado fornecido pelo operador ainda é de 02/dez (`PAPER_STATE_FILES_MISSING`
+e `reconciliation_required=true`). Portanto permanecem pendentes evidência
+operacional recente, fonte/identidade verificável para reconciliar o latch e
+ledgers presentes/válidos. Não inicializar os arquivos nem liberar execução
+PAPER/LIVE com base nestes testes ou no HTTP 200.
+
+#### Suíte de ciclo pessoal completa no candidato — 2026-12-04 08:25 UTC
+
+Após a regressão direcionada, executei no mesmo HEAD candidato o seletor
+offline `--personal-lifecycle-completeness`: **928 testes passaram e 1 foi
+ignorado em 734,11 s**. Ele cobre entrada/fill, gestão de stop, leitura de
+posição, stop de desastre, fechamento e reconciliação sintéticos. A execução
+negou rede/subprocessos/leitura de `.env` e usou estado temporário; portanto
+não demonstra integração com conta/corretora, operação em produção ou aptidão
+para LIVE. O processo terminou com exit code 0. Depois, `git diff --check`
+passou e o worktree permaneceu nos mesmos sete caminhos modificados, sem
+untracked adicionais.
+
+#### Atribuição do pico de latência — 2026-12-04 08:27 UTC
+
+Filtrando a série Render por `/can_open_trade` na mesma janela de 24 h, a
+métrica p95 teve 34 intervalos amostrados: mediana **4,69 s**, p95 entre
+intervalos **9,10 s**, máximo **9,14 s** e último ponto **4,69 s**. Os primeiros
+100 request logs correspondentes (há mais páginas) registraram apenas HTTP 200
+e tempos de 1,43 a 9,51 s. Assim, os picos pertencem à rota de decisão de risco,
+não aos pings rápidos de `/healthz`; a métrica sozinha não revela qual subetapa
+é responsável. A candidata local reaproveita o snapshot obtido na sincronização
+do Registry em vez de reler posições nesse caminho, mas seus testes não medem
+latência, não está publicada e não há prova de que elimine o pico. Mantém-se
+pendente perfil sanitizado por subetapa e confirmação do PAPER atual no Shell;
+nenhum payload, identidade ou IP foi incluído neste registro.
+
+#### Revalidação da candidata e observação Render — 2026-12-04 08:42 UTC
+
+Reconfirmei antes de editar: worktree `codex/personal-falcon-safe-release-20261203`,
+HEAD `1ac434a4e6f434a249392a1d43c67d2842668ca9`; as sete modificações locais já
+existentes foram preservadas. `git diff --check` passou.
+
+No runner offline, com sockets externos, subprocessos e leitura de `.env`
+bloqueados e estado temporário, `--position-snapshot-reuse` passou **3 testes**
+em 40,30 s e `--live-position-risk-gate` passou **48 testes** em 505,54 s.
+O código confirma que o audit guard de Falcon é consultado apenas para
+`FALCON + intended_live` e que a candidata reutiliza a leitura das posições dos
+bots já obtida no autosync; permanece uma leitura separada do Registry para o
+snapshot central de exposição. Isso descreve o caminho, mas não atribui sozinho
+os 1,4–9,5 s observados àquela etapa.
+
+Refresh Render somente leitura, no workspace `Central Quant`: serviço
+`central-robos-bingx`, revisão Live ainda `e697a6a146db72d0eb9e130964ec4208d2fe4a36`,
+auto-deploy desligado, uma instância Standard e disco `/data` de 4 GB. Nos
+últimos 24 h até 08:42 UTC, a métrica p95 de `/can_open_trade` teve 35 pontos:
+mediana entre pontos de 4,690 s, p95 entre pontos de 9,102 s, máximo de 9,143 s
+e último ponto (08:10 UTC) 3,446 s. Os 100 request logs consultados foram todos
+do endpoint; a página tinha mais resultados e os tempos variaram de 1,434 a
+9,509 s. CPU da instância variou entre 0,104 e 0,655 CPU, memória entre 0,830 e
+1,048 GB, contagem de instâncias constante em 1. Logs foram resumidos sem
+persistir IPs, payloads ou identificadores de requisição.
+
+O refresh não leu credenciais, não alterou serviço, configuração ou disco e não
+consumiu build minutes. Não houve deploy. A causa por subetapa permanece sem
+medição; obter essa atribuição requer instrumentação validada e publicada, cujo
+custo de pipeline não está confirmado. O último health PAPER/latch segue sendo o
+resultado manual de 02/dez, portanto está desatualizado e não libera o executor.
+
+#### Revalidação dos writers do Registry — 2026-12-04 08:52 UTC
+
+No HEAD candidato `1ac434a4e6f434a249392a1d43c67d2842668ca9`, reexecutei
+`tests/run_falcon_pilot_minimal_offline.py --registry-writers` com o Python
+offline fixado em `ccxt==4.5.88`: **73 testes passaram em 136,42 s**. O runner
+bloqueia rede/DNS, subprocessos e leitura de `.env`, desativa o startup do
+runtime e redireciona persistência para diretório temporário. A suíte cobre
+writers/locks do Registry sob fixtures locais; não demonstra disputa
+interprocesso no Render nem justifica por si só coordenação C3 distribuída.
+
+A topologia Render observada por leitura somente em 04/dez continua sendo uma
+instância com um worker Gunicorn e threads. C3 permanece dormente. O contrato
+separado de âncoras AST continua fail-closed por deriva nos números de linha;
+não alterei o contrato nem os writers para mascarar essa deriva. Nenhum segredo,
+arquivo `/data`, controle LIVE ou recurso externo foi acessado ou modificado;
+nenhum deploy foi iniciado.
+
+#### Suíte de ciclo pessoal no release exatamente publicado — 2026-12-04 09:09 UTC
+
+Confirmei que o commit Live `e697a6a146db72d0eb9e130964ec4208d2fe4a36` está
+presente no histórico local e é ancestral do candidato. Extraí esse commit para
+uma pasta temporária fora do checkout e rodei nessa cópia exata
+`tests/run_falcon_pilot_minimal_offline.py --personal-lifecycle-completeness`
+com o ambiente offline `ccxt==4.5.88`: **908 passaram, 1 foi ignorado, em
+679,71 s**, exit code 0. O runner bloqueou rede/DNS, subprocessos e `.env`,
+desativou startup e usou persistência temporária. A cópia foi isolada do
+worktree; o teste comprova somente comportamento sintético do release Live,
+não autenticação real, estado `/data`, conta/corretora ou execução de ordens.
+
+Com isso, a suíte de ciclo pessoal está verificada tanto no SHA Live como no
+candidato local, com contagens diferentes entre as árvores. Os dois continuam
+sem evidência de integração operacional recente; PAPER segue bloqueado pelo
+health/latch manual de 02/dez. Nenhuma configuração, segredo, dado persistente,
+serviço Render ou controle de trading foi alterado.
+
+#### Autenticação HTTP no release exatamente publicado — 2026-12-04 09:11 UTC
+
+Na mesma cópia isolada do SHA Live `e697a6a146db72d0eb9e130964ec4208d2fe4a36`,
+executei `tests/run_falcon_pilot_minimal_offline.py --personal-http-auth`:
+**252 testes passaram em 84,91 s**, exit code 0. A execução manteve rede/DNS,
+subprocessos e `.env` bloqueados, runtime desativado e estado temporário.
+Isso valida os contratos/rotas HTTP com clientes e credenciais sintéticos no
+código publicado; não prova a senha atual, a configuração atual em produção,
+nem a resposta autenticada ao `/livestatus`. Essa verificação operacional
+continua pendente no Render Shell, sem compartilhar credenciais.
+
+#### Comparação do inventário HTTP Live/candidato — 2026-12-04 09:27 UTC
+
+Uma comparação AST parse-only das árvores Live e candidata encontrou a mesma
+tabela de rotas do `main.py`: **826 caminhos e 957 pares caminho/método**, com
+SHA-256 sanitizado do inventário idêntico (`d46fb707…64eed0`). Os arquivos
+`personal_http_auth.py` e `central_wsgi.py` também não diferem do SHA Live.
+No candidato, a regressão exaustiva de rotas sem credenciais faz GET/POST (e
+demais métodos declarados) em todos os pares; somente `GET /healthz` pode
+responder sem credenciais e nenhum handler protegido deve ser alcançado. Ela
+faz parte dos 253 testes da suíte candidata. No release Live exato, a suíte
+HTTP/auth passou 252 testes; a comparação demonstra que o código de roteamento e
+middleware correspondente é idêntico, mas não substitui a validação da senha
+configurada nem uma chamada autenticada atual ao `/livestatus`.
+
+#### Guardas do ledger PAPER no release exatamente publicado — 2026-12-04 09:16 UTC
+
+Na mesma cópia isolada do SHA Live, rodei
+`tests/run_falcon_pilot_minimal_offline.py --paper-integrated-disk-guard-no-flask`:
+**123 passaram, 13 foram ignorados, 1 deselecionado e 15 subtestes passaram**
+em 217,22 s, exit code 0. Os testes usam fixtures/diretório temporário sob o
+runner que nega rede/DNS, subprocessos e leitura de `.env`; isso confirma o
+comportamento dos guardas no código publicado, mas não cria prova de que os
+arquivos existam ou sejam válidos no disco persistente da instância Live.
+O último resultado real fornecido pelo operador (02/dez) ainda era
+`PAPER_STATE_FILES_MISSING` com latch exigindo reconciliação. Assim, o executor
+permanece bloqueado até nova leitura sanitizada no Render Shell.
+
+#### Writers C3 no release Live e no candidato — 2026-12-04 09:22 UTC
+
+No SHA Live exato, `--registry-writers` passou **73 testes em 143,50 s** pelo
+runner offline. Uma checagem AST parse-only, sem importar nem executar
+`main.py`/`trade_registry.py`, examinou os 19 writers declarados: **8/8** de
+`trade_registry.py` e **11/11** de `main.py` têm o callsite C3 esperado e o
+contexto do coordenador vem antes do lock local. Repeti a mesma verificação no
+candidato `1ac434a4e6f434a249392a1d43c67d2842668ca9`: também **19/19**. O caso
+Predator condicional foi validado pela posição da expressão de lock no mesmo
+`with`, não pelo marcador numérico obsoleto do contrato de âncoras.
+
+Isso confirma o posicionamento estático do wrapper e regressões sintéticas dos
+locks, mas não mede contenção em produção nem prova que um coordenador
+interprocesso seja necessário. Render segue com uma instância e um worker; a
+proteção efetiva no caso observado é o lock local e não há evidência concreta
+que justifique acrescentar signer/lease distribuído ao caminho crítico. C3
+permanece separado de ordens, dormente e não ativado.
+
+#### Revalidação offline do candidato atual — 2026-12-04 09:40 UTC
+
+No checkout candidato `1ac434a4e6f434a249392a1d43c67d2842668ca9`, rodei novamente
+as suítes do runner offline: `--personal-http-auth` (**253 passaram em
+81,29 s**), `--position-snapshot-reuse` (**3 passaram em 40,07 s**),
+`--registry-writers` (**73 passaram em 133,08 s**) e
+`--paper-integrated-disk-guard-no-flask` (**124 passaram, 13 ignorados, 1
+deselecionado e 15 subtestes passaram em 217,84 s**). Todas terminaram com
+exit code 0; o runner isola persistência e bloqueia rede/DNS, subprocessos e
+leitura de `.env`. Isso valida as alterações locais cobertas, não o estado Live
+nem os ledgers reais.
+
+Uma consulta somente leitura de métricas Render, filtrada por
+`central-robos-bingx.onrender.com`, `/can_open_trade`, p95 e contagem de
+requisições, retornou séries vazias no intervalo solicitado. Sem tráfego
+registrado, não permite concluir latência, disponibilidade nem saúde dessa
+rota. A prova atual de saúde do PAPER e do latch continua dependendo de nova
+saída sanitizada do Render Shell; a última fornecida ainda indicava ledgers
+ausentes e reconciliação obrigatória. Nenhum estado externo foi alterado.
+
+#### Lifecycle completo no candidato com o ambiente local correto — 2026-12-04 09:59 UTC
+
+No mesmo candidato, a primeira tentativa via Python global foi interrompida na
+coleta por falta de `ccxt`; nenhum pacote foi instalado. Repeti usando o
+ambiente virtual local já existente (`ccxt==4.5.89`) e o runner offline:
+`--personal-lifecycle-completeness` terminou com **928 testes aprovados, 1
+ignorado, exit code 0, em 791,80 s**. Esse resultado é da árvore candidata
+suja, não do deploy Live, e os testes usam condições sintéticas; não comprova
+execução ou reconciliação em conta real.
+
+#### Checklist do objetivo pessoal — fotografia de 2026-12-04
+
+| Requisito | Estado e evidência |
+| --- | --- |
+| C3 necessário no caminho crítico? | Não demonstrado. Uma instância/worker e inspeção dos 19 writers apontam para lock local; manter C3 separado e dormente. |
+| Cobertura offline de HTTP/auth e ciclo de trade | Passou no candidato: auth 253; lifecycle 928/1 ignorado; writers 73; snapshot 3; guarda PAPER 124/13 ignorados/1 deselecionado/15 subtestes. Inclui entry/fill, cancelamento, posição, disaster stop, fechamento e reconciliação sintéticos. |
+| Rotas protegidas no release publicado | Inventário AST Live/candidato idêntico (826 caminhos/957 pares); teste completo sem credenciais só no candidato. `/livestatus` autenticado atual ainda não verificado no serviço. |
+| Estado PAPER real em `/data` | Pendente. Última saída manual em 02/dez: ledger ausente e latch exigindo reconciliação; precisa ser atualizada, sem criar arquivos/importar dados. |
+| Sinal histórico de 16/nov | Sem identidade forte comprovada no latch/preview disponível. Quarentenar; não converter captura de Telegram em import. |
+| Release do candidato | Não publicado: HEAD local `1ac434a4e6f434a249392a1d43c67d2842668ca9` está sujo; Render permanece no commit `e697a6a146db72d0eb9e130964ec4208d2fe4a36`. Nenhum push/deploy foi feito nesta auditoria. |
+| Custo zero de novo build/deploy | Não comprovado nesta sessão; ferramenta MCP não expõe saldo Billing. Não publicar até haver confirmação atual de franquia/custo. |
+| Conta/integração de execução e readiness LIVE | Não verificado por teste real e não autorizado para ativação/ordens. Controles e estado atual da conta não foram revalidados nesta sessão; manter fail-closed e não ativar. |
+
+Conclusão: a evidência atual sustenta avanço técnico offline e a decisão de
+manter C3 dormente, mas não sustenta prontidão operacional LIVE nem PAPER
+integrado pronto para abrir posições. As duas leituras manuais no Render Shell
+(health/latch e `/livestatus` com autenticação, imprimindo apenas o status)
+seguem como próximo passo; a publicação depende também da confirmação de custo
+zero. Nenhum controle de trading, arquivo em `/data`, credencial ou recurso
+externo foi alterado.
+
+#### Refresh adicional de produção e endpoints públicos — 2026-12-04
+
+Após o operador informar que o Dashboard Render estava aberto na aba incógnita,
+consultei somente metadados do serviço e dos cinco deploys mais recentes no
+workspace `Central Quant`. O serviço `central-robos-bingx` continua configurado
+na branch `codex/prod-wsgi-20261125`, com auto-deploy desligado, plano Standard,
+uma instância, disco de 4 GB em `/data`, health check `/healthz` e start command
+Gunicorn de um worker. O deploy mais recente listado é `e697a6a146db72d0eb9e130964ec4208d2fe4a36`,
+com estado `live`, concluído em 02/dez/2026 às 01:40:59 UTC. O Dashboard mostrado
+na sessão também exibia esse SHA como Live. Não houve alteração de configuração,
+deploy ou uso de `/data`.
+
+Uma checagem HTTP externa sem credenciais, descartando corpos e imprimindo só os
+códigos, recebeu `GET /healthz = 200` e `GET /livestatus = 401`. Isso confirma
+que a rota pública de saúde respondeu e que `/livestatus` recusou acesso
+anônimo naquele instante. Não prova saúde dos ledgers, conteúdo do health,
+credenciais configuradas, nem acesso autenticado ao `/livestatus`. A automação
+da janela do navegador falhou antes de obter o estado da janela; nenhuma ação
+foi enviada pelo browser. A API Render não expõe Shell nesta sessão e não mostra
+saldo de build minutes, então o health/latch PAPER real e a conta de custo
+continuam sem atualização. Nenhuma credencial foi obtida ou transmitida.
+
+Conclusão atualizada: há nova evidência de HTTP básico e do bloqueio anônimo,
+mas ainda faltam leitura sanitizada atual do health/latch PAPER em `/data` e
+teste autenticado de `/livestatus` feito no Shell sem revelar credenciais.
+PAPER permanece bloqueado; não inicializar ledger nem limpar latch. O candidato
+local permanece inédito e sujo; não fazer push/deploy enquanto custo zero não
+estiver comprovado. C3 permanece dormente, e nenhuma ordem ou controle LIVE foi
+alterado.
+
+#### Auditoria estática de I/O PAPER e validação Linux — 2026-12-04
+
+Busca estática pelos nomes dos três ledgers PAPER integrados encontrou os
+callers de estado em `paper_executor_integrated.py`, `paper_lifecycle.py` e
+`outcome_evaluator.py`; suas operações passam pelos wrappers de
+`paper_state_storage.py`. `main.py` direciona paths centrais pelos helpers
+guardados e rejeita os paths protegidos fora do `/data`. `execution_pipeline_status.py`
+tem apenas uma constante de filename não usada para I/O. A inspeção dos `open`
+nos módulos dos bots encontrou leitura direta de watchlists versionadas, não
+dos ledgers PAPER. Nenhum caller direto dos arquivos-alvo fora dos helpers foi
+encontrado nesta auditoria estática; isso reduz o risco, mas não substitui uma
+prova formal de todos os I/O dinâmicos do repositório.
+
+O guard Linux abre o diretório raiz e ancestrais com `dir_fd`,
+`O_DIRECTORY|O_NOFOLLOW`, valida `st_dev` e mount ID, abre o alvo com
+`O_NOFOLLOW` e valida arquivo regular. A escrita atômica cria o staging no mesmo
+diretório validado, sincroniza arquivo, executa `os.replace` ancorado nos mesmos
+descritores e sincroniza o diretório. O runner offline
+`tests/run_falcon_pilot_minimal_offline.py --paper-integrated-disk-guard-no-flask`
+executado via WSL/Linux no checkout candidato terminou com **137 testes
+aprovados, 1 deselecionado e 15 subtestes aprovados**, exit code 0. A bateria
+cobre symlink na raiz e em ancestrais, alvo ausente sob symlink, substituição de
+path durante abertura, mount ID/dispositivo e staging/replace atômico com
+falhas. Usa fixtures temporárias; não lê nem valida o `/data` real do Render.
+
+Resultado: a antiga ressalva sobre testes POSIX ignorados no Windows foi
+reduzida por execução Linux reproduzível do ramo POSIX no candidato. Isso não
+desbloqueia PAPER, porque a saúde e o latch atuais no disco de produção continuam
+sem leitura. O checkout permanece com as sete alterações preexistentes e a
+adição desta evidência; nenhum arquivo foi criado em `/data`, e não houve
+instalação, push, deploy ou mudança de controle.
+
+#### Série HTTP recente do Render — 2026-12-04 10:12 UTC
+
+Uma consulta somente leitura de contagem HTTP agregada por código, filtrada
+separadamente pelos paths `/healthz` e `/livestatus`, domínio
+`central-robos-bingx.onrender.com` e janela de 24 h, retornou séries sem pontos
+para ambos. Isso não contradiz as chamadas HTTP diretas feitas nesta sessão
+(`/healthz` 200 e `/livestatus` anônimo 401), mas significa que a métrica não
+fornece amostragem contínua, não confirma tráfego autenticado nem informa
+disponibilidade histórica. Nenhum log de aplicação, payload, credencial ou dado
+de posição foi consultado.
+
+#### Request logs sanitizados — confirmação de status HTTP — 2026-12-04 10:12 UTC
+
+Para corroborar a checagem direta, consultei apenas request logs filtrados por
+host, path, status HTTP e janela `09:10–10:12 UTC`; os registros individuais
+foram resumidos e nenhum IP, user agent, payload ou linha bruta foi retido.
+Render retornou 14 requests `GET /healthz` com `200`, um request
+`GET /livestatus` com `401` e nenhum `GET /livestatus` com `200` nessa janela.
+Isso reforça que a rota de health responde e que o bloqueio anônimo está ativo;
+não prova uma autenticação válida. O operador ainda precisa executar o teste
+autenticado e a leitura atual de health/latch PAPER no Shell.
+
+Nota de escopo: a saída `authenticated_livestatus_http=200` fornecida em
+27/nov foi produzida por uma requisição a `http://127.0.0.1:${PORT}/livestatus`
+no próprio Shell. Ela valida autenticação dentro da instância, não o percurso
+HTTPS público. Uma consulta adicional dos request logs entre 27/nov 21:00 UTC e
+04/dez 10:12 UTC encontrou 40 requests públicos `/livestatus` com `401` e zero
+com `200`. Portanto, ainda falta testar o caminho público autenticado; a chamada
+deve usar `https://central-robos-bingx.onrender.com/livestatus` e ler
+`CENTRAL_PERSONAL_HTTP_USER/PASSWORD` somente em memória, sem imprimir valores.
+
+#### Revalidação do caminho C3 default-off — 2026-12-04
+
+No checkout candidato atual, executei o runner offline
+`tests/run_falcon_pilot_minimal_offline.py --c3-dormant-startup`: **24 testes
+passaram e 3 subtestes passaram**, exit code 0 (390 s). A revisão estática
+confirma `_coordinator` construído sem argumentos, portanto com
+`enabled=False`; o contexto dos writers passa por `COORDINATOR_DEFAULT_OFF_PASSTHROUGH`
+sem lease nem shared-lock backend. Os 19 wrappers continuam presentes, mas sua
+coordenação distribuída não é ativada por padrão. O teste cobre startup e
+integridade do estado default-off com fixtures; não demonstra ausência de todo
+processo externo em produção. Mantém-se a decisão: C3 não demonstrado como
+necessário para a topologia pessoal de uma instância/um worker; deixar dormente,
+sem remover ou ativar componentes.

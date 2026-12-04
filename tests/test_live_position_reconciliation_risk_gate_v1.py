@@ -451,3 +451,68 @@ def test_broker_risk_position_count_counts_nonzero_position_and_ignores_contract
     assert result["ok"] is True
     assert result["count"] == 1
     assert result["positions_checked"] is True
+
+
+def _load_falcon_final_decision_wrapper(audit, *, original_result=None):
+    audit_calls = []
+    original_calls = []
+
+    def get_audit(**kwargs):
+        audit_calls.append(dict(kwargs))
+        return audit
+
+    def original(payload):
+        original_calls.append(dict(payload))
+        return dict(original_result or {"ok": True, "allowed": True})
+
+    namespace = {
+        "_ORIGINAL_CAN_OPEN_TRADE_DECISION_FOR_FALCON_LIVE_AUDIT_GUARD_V1": original,
+        "_fleag_v1_norm_bot": lambda value: str(value or "").upper(),
+        "_fleag_v1_norm_symbol": lambda value: str(value or "").replace("/", "").upper(),
+        "_fleag_v1_norm_side": lambda value: str(value or "").upper(),
+        "_risk_is_reduce_only": lambda payload: bool(payload.get("reduce_only")),
+        "_fleag_v1_bool": lambda value, default=False: default if value is None else bool(value),
+        "_fleag_v1_append_event": lambda _event: None,
+        "_fleag_v1_payload_summary": lambda payload: {"bot": payload.get("bot")},
+        "FALCON_LIVE_EXECUTION_AUDIT_GUARD_V1_VERSION": "TEST-AUDIT-GUARD",
+        "falcon_live_execution_audit_guard_v1_status": get_audit,
+    }
+    _load_functions({"_can_open_trade_decision_v1_final"}, namespace)
+    return namespace["_can_open_trade_decision_v1_final"], audit_calls, original_calls
+
+
+def test_falcon_paper_decision_does_not_fetch_live_audit_or_exchange_snapshot():
+    audit = {"ok": True, "live_audit_status": "OK"}
+    decision, audit_calls, original_calls = _load_falcon_final_decision_wrapper(audit)
+
+    result = decision({"bot": "FALCON", "symbol": "BTCUSDT", "side": "LONG", "mode": "PAPER"})
+
+    assert result["allowed"] is True
+    assert "falcon_live_execution_audit_guard_v1" not in result
+    assert audit_calls == []
+    assert len(original_calls) == 1
+
+
+def test_falcon_live_decision_reuses_single_fail_closed_audit_snapshot():
+    audit = {"ok": True, "live_audit_status": "OK"}
+    decision, audit_calls, original_calls = _load_falcon_final_decision_wrapper(audit)
+
+    result = decision({"bot": "FALCON", "symbol": "BTCUSDT", "side": "LONG", "mode": "LIVE"})
+
+    assert result["allowed"] is True
+    assert result["falcon_live_execution_audit_guard_v1"] is audit
+    assert audit_calls == [{"include_recent": False}]
+    assert len(original_calls) == 1
+
+
+def test_falcon_live_decision_still_blocks_when_audit_read_fails():
+    audit = {"ok": False, "live_audit_block_reason": "broker read unavailable"}
+    decision, audit_calls, original_calls = _load_falcon_final_decision_wrapper(audit)
+
+    result = decision({"bot": "FALCON", "symbol": "BTCUSDT", "side": "LONG", "mode": "LIVE"})
+
+    assert result["allowed"] is False
+    assert result["decision"] == "DENY"
+    assert result["falcon_live_execution_audit_guard_v1"] is audit
+    assert audit_calls == [{"include_recent": False}]
+    assert original_calls == []

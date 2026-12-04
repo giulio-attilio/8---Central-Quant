@@ -248,6 +248,115 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         self.assertFalse(position["exchange_executor_called"])
         self.assertIsNone(position["real_exchange_order_id"])
 
+    def test_integrated_paper_entry_stop_and_outcome_cycle_uses_only_temp_state(self):
+        """Exercise the integrated executor, lifecycle, and outcome on temp files."""
+        self._initialize_state()
+        lifecycle_log = self.root / "lifecycle.jsonl"
+        outcome_log = self.root / "outcome.jsonl"
+        outcome_stats = self.root / "outcome_stats.json"
+
+        def temp_path_guard(path, **_kwargs):
+            try:
+                Path(path).resolve().relative_to(self.root.resolve())
+            except (OSError, ValueError, TypeError):
+                return False
+            return True
+
+        patches = [
+            mock.patch.object(paper_executor, "DATA_DIR", self.root),
+            mock.patch.object(
+                paper_executor,
+                "paper_data_mount_verified",
+                side_effect=temp_path_guard,
+            ),
+            mock.patch.object(
+                paper_state_storage,
+                "paper_data_mount_verified",
+                side_effect=temp_path_guard,
+            ),
+            mock.patch.object(paper_lifecycle, "DATA_DIR", self.root),
+            mock.patch.object(
+                paper_lifecycle, "PAPER_POSITIONS_FILE", self.positions_file
+            ),
+            mock.patch.object(
+                paper_lifecycle, "PAPER_LIFECYCLE_LOG_FILE", lifecycle_log
+            ),
+            mock.patch.object(paper_lifecycle, "PAPER_LIFECYCLE_ENABLED", True),
+            mock.patch.object(
+                paper_lifecycle, "PAPER_LIFECYCLE_HISTORY_ENABLED", False
+            ),
+            mock.patch.object(
+                paper_lifecycle,
+                "paper_data_mount_verified",
+                side_effect=temp_path_guard,
+            ),
+            mock.patch.object(outcome_evaluator, "DATA_DIR", self.root),
+            mock.patch.object(
+                outcome_evaluator, "PAPER_POSITIONS_FILE", self.positions_file
+            ),
+            mock.patch.object(outcome_evaluator, "OUTCOME_LOG_FILE", outcome_log),
+            mock.patch.object(outcome_evaluator, "OUTCOME_STATS_FILE", outcome_stats),
+            mock.patch.object(outcome_evaluator, "OUTCOME_EVALUATOR_ENABLED", True),
+            mock.patch.object(
+                outcome_evaluator,
+                "paper_data_mount_verified",
+                side_effect=temp_path_guard,
+            ),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        self.assertTrue(paper_executor._paper_file_access_verified(self.positions_file))
+        self.assertFalse(
+            paper_executor._paper_file_access_verified(
+                self.root.parent / "outside-paper-state.json"
+            )
+        )
+
+        opened = paper_executor.execute_paper_from_engine(
+            {"plan": self._plan("paper-cycle-stop-outcome-v1")}
+        )
+        self.assertTrue(opened["ok"], opened)
+        self.assertEqual(opened["payload"]["status"], "PAPER_OPENED")
+        self.assertFalse(opened["payload"]["exchange_executor_called"])
+
+        tp50 = paper_lifecycle.update_paper_position_price(
+            trade_id=opened["payload"]["trade_id"],
+            price=110.0,
+        )
+        self.assertTrue(tp50["ok"], tp50)
+        self.assertEqual(tp50["status"], "PAPER_LIFECYCLE_UPDATED")
+        after_tp50 = self._positions()[0]
+        self.assertEqual(after_tp50["status"], "OPEN")
+        self.assertTrue(after_tp50["tp50_hit"])
+        self.assertTrue(after_tp50["breakeven"])
+        self.assertEqual(after_tp50["sl_current"], 100.0)
+
+        stopped = paper_lifecycle.update_paper_position_price(
+            trade_id=opened["payload"]["trade_id"],
+            price=99.0,
+        )
+        self.assertTrue(stopped["ok"], stopped)
+        self.assertEqual(stopped["status"], "PAPER_LIFECYCLE_UPDATED")
+        closed = self._positions()[0]
+        self.assertEqual(closed["status"], "CLOSED")
+        self.assertEqual(closed["close_reason"], "STOP_HIT")
+        self.assertEqual(closed["exit_price"], 99.0)
+        self.assertFalse(closed["exchange_executor_called"])
+        self.assertIsNone(closed["real_exchange_order_id"])
+
+        evaluated = outcome_evaluator.evaluate_closed_paper_trades()
+        self.assertTrue(evaluated["ok"], evaluated)
+        self.assertEqual(evaluated["status"], "OUTCOME_EVALUATION_DONE")
+        self.assertEqual(evaluated["evaluated_count"], 1)
+        final_position = self._positions()[0]
+        self.assertTrue(final_position["outcome_evaluated"])
+        self.assertEqual(evaluated["stats"]["global"]["trades"], 1)
+        self.assertTrue(lifecycle_log.is_file())
+        self.assertTrue(outcome_log.is_file())
+        self.assertTrue(outcome_stats.is_file())
+
     def test_integrated_paper_executor_enforces_aggregate_open_position_cap(self):
         self._initialize_state()
         with mock.patch.dict(

@@ -15388,6 +15388,7 @@ def sync_trade_registry_from_open_positions(
     commit=False,
     *,
     include_after_snapshot=True,
+    include_position_snapshots=False,
 ):
     if central_trade_registry is None:
         return {
@@ -15745,7 +15746,7 @@ def sync_trade_registry_from_open_positions(
         and isinstance(missing_mark_result, dict)
         and missing_mark_result.get("ok") is False
     )
-    return {
+    result = {
         "ok": len(errors) == 0 and not missing_mark_failed,
         "commit": bool(commit),
         "updated_at": data_hora_sp_str(),
@@ -15772,9 +15773,16 @@ def sync_trade_registry_from_open_positions(
         "after_snapshot_skipped": bool(commit and not include_after_snapshot),
         "note": "GET faz prévia/dry-run. Para importar, use POST com confirm=true ou confirm=SYNC.",
     }
+    if include_position_snapshots and result["ok"]:
+        # Internal request-local reuse only. The autosync status and HTTP
+        # payload intentionally omit this private field.
+        result["_position_snapshots_internal"] = {
+            bot_key: positions for bot_key, positions in position_snapshots
+        }
+    return result
 
 
-def autosync_trade_registry(reason="manual"):
+def autosync_trade_registry(reason="manual", *, include_position_snapshots=False):
     global TRADE_REGISTRY_AUTOSYNC_STATUS
 
     try:
@@ -15782,10 +15790,13 @@ def autosync_trade_registry(reason="manual"):
             # The risk decision consumes the sync result's `ok` flag, not the
             # post-sync diagnostic snapshot. Avoid re-reading the full Registry
             # on this latency-sensitive path while keeping sync/mutations intact.
-            result = sync_trade_registry_from_open_positions(
-                commit=True,
-                include_after_snapshot=False,
-            )
+            sync_kwargs = {
+                "commit": True,
+                "include_after_snapshot": False,
+            }
+            if include_position_snapshots:
+                sync_kwargs["include_position_snapshots"] = True
+            result = sync_trade_registry_from_open_positions(**sync_kwargs)
         else:
             result = sync_trade_registry_from_open_positions(commit=True)
         TRADE_REGISTRY_AUTOSYNC_STATUS = {
@@ -19896,12 +19907,29 @@ def can_open_trade_decision(payload: dict):
     # A decisão não pode aprovar uma nova entrada se não foi possível
     # confirmar a sincronização/leitura das posições locais.
     registry_sync_ok = False
+    synced_bot_positions_snapshot = None
     try:
-        registry_sync_result = autosync_trade_registry(reason="can_open_trade")
+        registry_sync_result = autosync_trade_registry(
+            reason="can_open_trade",
+            include_position_snapshots=True,
+        )
         registry_sync_ok = (
             isinstance(registry_sync_result, dict)
             and registry_sync_result.get("ok") is True
         )
+        if isinstance(registry_sync_result, dict):
+            candidate_snapshot = registry_sync_result.pop(
+                "_position_snapshots_internal",
+                None,
+            )
+            expected_bot_keys = set(LOADED_BOTS.keys()) if isinstance(LOADED_BOTS, dict) else set()
+            if (
+                registry_sync_ok
+                and isinstance(candidate_snapshot, dict)
+                and set(candidate_snapshot.keys()) == expected_bot_keys
+                and all(isinstance(value, list) for value in candidate_snapshot.values())
+            ):
+                synced_bot_positions_snapshot = candidate_snapshot
     except Exception as exc:
         print(
             "AVISO SYNC REGISTRY ANTES DO CAN_OPEN_TRADE:",
@@ -19955,7 +19983,11 @@ def can_open_trade_decision(payload: dict):
         notional = float(margin) * int(leverage)
 
     exposure_snapshot = central_exposure_snapshot()
-    bot_positions_snapshot = _bot_open_positions_snapshot()
+    bot_positions_snapshot = (
+        synced_bot_positions_snapshot
+        if synced_bot_positions_snapshot is not None
+        else _bot_open_positions_snapshot()
+    )
     rows = _all_open_positions_payload(bot_positions_snapshot)
     total_pos = int(exposure_snapshot.get("total_positions_open") or 0)
     long_pos = int(exposure_snapshot.get("long_positions_open") or 0)
@@ -48375,6 +48407,7 @@ def _can_open_trade_decision_v1_final(payload: dict):
     bot = _fleag_v1_norm_bot(p.get("bot") or p.get("robot") or p.get("strategy"))
     mode_norm = str(p.get("mode") or p.get("execution_mode") or "").upper().strip()
     intended_live = bool(p.get("intended_live") or mode_norm == "LIVE")
+    audit = None
     reduce_only = False
     try:
         reduce_only = bool(_risk_is_reduce_only(p)) if callable(globals().get("_risk_is_reduce_only")) else _fleag_v1_bool(p.get("reduce_only"), default=False)
@@ -48413,11 +48446,8 @@ def _can_open_trade_decision_v1_final(payload: dict):
         result = original(p)
     else:
         result = {"ok": False, "allowed": False, "decision": "DENY", "status": "ORIGINAL_CAN_OPEN_TRADE_MISSING_AFTER_FALCON_LIVE_AUDIT"}
-    try:
-        if isinstance(result, dict) and bot == "FALCON":
-            result.setdefault("falcon_live_execution_audit_guard_v1", falcon_live_execution_audit_guard_v1_status(include_recent=False))
-    except Exception:
-        pass
+    if isinstance(result, dict) and bot == "FALCON" and audit is not None:
+        result.setdefault("falcon_live_execution_audit_guard_v1", audit)
     return result
 
 
