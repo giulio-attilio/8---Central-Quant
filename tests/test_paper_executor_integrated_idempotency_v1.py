@@ -104,6 +104,10 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                 {
                     "version": "FALCON_PAPER_PERSISTENCE_LATCH_V1",
                     "reconciliation_required": True,
+                    "signal_identity_receipt": {
+                        "version": "FALCON-SIGNAL-IDENTITY-V2.7A.1",
+                        "sha256": "a" * 64,
+                    },
                 }
             ),
             encoding="utf-8",

@@ -1744,6 +1744,7 @@ def test_live_management_fails_closed_on_paper_execution_real_registry_mode():
     (
         ("position", "entry_order_id", "UNVERIFIED-ORDER"),
         ("position", "tp50_real_order_id", "UNVERIFIED-CLOSE-ORDER"),
+        ("position", "tp50_client_order_id", "UNVERIFIED-CLOSE-CLIENT"),
         ("position", "emergency_close_order_id", "UNVERIFIED-CLOSE-ORDER"),
         ("position", "entry_sent", True),
         ("position", "entry_sent", None),

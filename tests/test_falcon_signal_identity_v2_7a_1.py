@@ -12,6 +12,7 @@ from falcon_signal_identity import (
     FalconSignalIdentityConstructionError,
     attach_falcon_signal_identity,
     canonical_falcon_signal_identity_material,
+    falcon_signal_identity_receipt,
 )
 
 
@@ -227,6 +228,35 @@ def test_productive_signal_birth_attaches_only_additive_identity_fields():
         "ownership_scope": "PLAN_ONLY_NOT_BROKER_POSITION_OWNERSHIP",
         "explicit_owner_type_preserved": None,
     }
+
+
+def test_signal_identity_receipt_is_minimal_and_requires_consistent_provenance():
+    signal = attach_falcon_signal_identity(_signal(), birth_facts=_birth_facts())
+
+    assert falcon_signal_identity_receipt(signal) == {
+        "version": FALCON_SIGNAL_IDENTITY_VERSION,
+        "sha256": signal["signal_id"].split(":", 1)[1],
+    }
+    assert falcon_signal_identity_receipt(None) is None
+
+    mismatches = (
+        {**signal, "signal_id": "FALCON-SIGNAL-V2_7A_1:" + "0" * 64},
+        {
+            **signal,
+            "signal_identity_provenance": {
+                **signal["signal_identity_provenance"],
+                "identity_version": "unknown",
+            },
+        },
+        {
+            **signal,
+            "signal_identity_provenance": {
+                **signal["signal_identity_provenance"],
+                "canonical_material_sha256": "not-a-digest",
+            },
+        },
+    )
+    assert all(falcon_signal_identity_receipt(item) is None for item in mismatches)
 
 
 def test_identity_construction_failure_rejects_signal_before_execution():

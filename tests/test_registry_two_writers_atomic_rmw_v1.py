@@ -309,3 +309,60 @@ def test_restore_reentry_keeps_backup_and_save_atomic_but_event_outside_c3():
 
     assert result["committed"] is True and result["ok"] is True
     assert calls == ["c3-enter", "backup", "save", "c3-exit", "event"]
+
+
+@pytest.mark.parametrize("lock", [None, object()])
+def test_restore_missing_or_invalid_registry_lock_blocks_before_c3_or_io(lock):
+    calls = []
+    namespace = {
+        "c3_runtime_seam_v1": SimpleNamespace(
+            _c3_closed_repair_writer_mutation_v1=lambda _writer_id: calls.append("c3")
+        ),
+        "central_trade_registry": SimpleNamespace(_lock=lock),
+        "REGISTRY_PERSISTENCE_V1_VERSION": "synthetic",
+    }
+    node = copy.deepcopy(next(
+        item for item in TREE.body
+        if isinstance(item, ast.FunctionDef)
+        and item.name == "registry_persistence_v1_restore_from_latest_snapshot"
+    ))
+    exec(compile(ast.Module(body=[node], type_ignores=[]), "<synthetic-restore-lock>", "exec"), namespace)
+
+    result = namespace[node.name](commit=True, ack="RESTORE_REGISTRY_FROM_SNAPSHOT")
+
+    assert result == {
+        "ok": False,
+        "version": "synthetic",
+        "status": "RESTORE_BLOCKED_REGISTRY_LOCK_UNAVAILABLE",
+        "committed": False,
+    }
+    assert calls == []
+
+
+@pytest.mark.parametrize("lock", [None, object()])
+def test_snapshot_dynamic_registry_writer_blocks_without_valid_process_lock(lock):
+    """The persistence snapshot writer is an indirect save path, outside C3's 19-writer contract."""
+    calls = []
+    namespace = {
+        "central_trade_registry": SimpleNamespace(
+            _lock=lock,
+            save_registry=lambda _payload: calls.append("save"),
+        ),
+        "REGISTRY_PERSISTENCE_V1_VERSION": "synthetic",
+    }
+    node = copy.deepcopy(next(
+        item for item in TREE.body
+        if isinstance(item, ast.FunctionDef)
+        and item.name == "registry_persistence_v1_snapshot"
+    ))
+    exec(compile(ast.Module(body=[node], type_ignores=[]), "<synthetic-snapshot-lock>", "exec"), namespace)
+
+    result = namespace[node.name](commit=True)
+
+    assert result["status"] == "SNAPSHOT_BLOCKED_REGISTRY_LOCK_UNAVAILABLE"
+    assert result["snapshot_save"] == {
+        "attempted": False,
+        "committed": False,
+        "status": "REGISTRY_LOCK_UNAVAILABLE",
+    }
+    assert calls == []

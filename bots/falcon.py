@@ -91,6 +91,7 @@ from account_client_order_id import (
 from falcon_signal_identity import (
     FalconSignalIdentityConstructionError,
     attach_falcon_signal_identity,
+    falcon_signal_identity_receipt,
 )
 try:
     from decision_identity_store import ensure_decision_request_identity
@@ -1142,7 +1143,7 @@ def falcon_paper_persistence_reconciliation_required():
     return True
 
 
-def falcon_persist_paper_persistence_latch(reason):
+def falcon_persist_paper_persistence_latch(reason, *, signal=None):
     path = falcon_paper_persistence_latch_path()
     if not path:
         HEALTH["falcon_paper_persistence_reconciliation_required"] = True
@@ -1154,14 +1155,18 @@ def falcon_persist_paper_persistence_latch(reason):
         return {"ok": False, "status": "PAPER_PERSISTENCE_LATCH_MOUNT_UNVERIFIED"}
     try:
         with PAPER_STATE_LOCK:
+            payload = {
+                "version": FALCON_PAPER_PERSISTENCE_LATCH_VERSION,
+                "reconciliation_required": True,
+                "reason": str(reason or "PERSISTENCE_FAILURE")[:120],
+                "created_at": data_hora_sp_str(),
+            }
+            identity_receipt = falcon_signal_identity_receipt(signal)
+            if identity_receipt is not None:
+                payload["signal_identity_receipt"] = identity_receipt
             persisted = write_json_atomically(
                 path,
-                {
-                    "version": FALCON_PAPER_PERSISTENCE_LATCH_VERSION,
-                    "reconciliation_required": True,
-                    "reason": str(reason or "PERSISTENCE_FAILURE")[:120],
-                    "created_at": data_hora_sp_str(),
-                },
+                payload,
             )
             if persisted is not True:
                 raise OSError("PAPER_PERSISTENCE_LATCH_ATOMIC_WRITE_FAILED")
@@ -5798,7 +5803,7 @@ def _falcon_process_entry_signal(sig, positions):
             blocked["persistence_failure_components"] = safe_failure_components
         try:
             latch_result = (
-                latch_writer(latch_reason)
+                latch_writer(latch_reason, signal=sig)
                 if callable(latch_writer)
                 else {"ok": False, "status": "PAPER_PERSISTENCE_LATCH_WRITER_UNAVAILABLE"}
             )

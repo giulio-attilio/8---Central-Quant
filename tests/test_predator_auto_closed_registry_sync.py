@@ -184,6 +184,22 @@ def _harness(
             "pnl_audit_summary": {"real_sent_or_live_event_count": real_count},
         }
 
+    def guarded_audit_json(path, payload):
+        target = Path(path)
+        target.resolve().relative_to(tmp_path.resolve())
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2, default=str),
+            encoding="utf-8",
+        )
+
+    def guarded_audit_append(path, event_text):
+        target = Path(path)
+        target.resolve().relative_to(tmp_path.resolve())
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8") as handle:
+            handle.write(event_text)
+
     namespace = {
         "Path": Path,
         "copy": copy,
@@ -191,6 +207,9 @@ def _harness(
         "os": os,
         "threading": threading,
         "time": time,
+        "CENTRAL_DATA_DIR": str(tmp_path),
+        "_write_central_paper_audit_json": guarded_audit_json,
+        "_append_central_paper_audit_event": guarded_audit_append,
         "PREDATOR_AUDIT_REQUEST_SHARED_LIMIT": 2000,
         "PREDATOR_AUTO_CLOSED_SYNC_V1_VERSION": "TEST-V1",
         "PREDATOR_AUTO_CLOSED_SYNC_V1_ACK": "PREDATOR_AUTO_CLOSED_SYNC_FIX",

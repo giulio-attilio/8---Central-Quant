@@ -193,8 +193,12 @@ if __name__ == "__main__":
     elif sys.argv[1:] in (["--registry-lock-audit"], ["--registry-writers"]):
         cases = (
             "test_registry_remaining_writers_atomic_rmw_v1.py",
+            "test_registry_two_writers_atomic_rmw_v1.py",
             "test_trade_registry_atomic_durable_write_v1.py",
+            "test_main_c3_writer_scope_structure_offline.py",
         )
+    elif sys.argv[1:] == ["--c3-local-lock-identity"]:
+        cases = ("test_main_c3_writer_scope_structure_offline.py",)
     elif sys.argv[1:] == ["--registry-atomic-storage"]:
         cases = ("test_trade_registry_atomic_durable_write_v1.py",)
     elif sys.argv[1:] == ["--registry-sync"]:
@@ -473,6 +477,8 @@ if __name__ == "__main__":
         filters = ["-k", "test_every_direct_registry_save_call_is_inside_shared_lock"]
     elif sys.argv[1:] == ["--registry-writers"]:
         filters = []
+    elif sys.argv[1:] == ["--c3-local-lock-identity"]:
+        filters = ["-k", "test_main_registry_lock_resolver_returns_trade_registry_module_lock"]
     elif sys.argv[1:] == ["--registry-sync"]:
         filters = []
     elif sys.argv[1:] == ["--registry-v2-migration-audit"]:

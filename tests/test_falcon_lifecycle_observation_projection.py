@@ -7,6 +7,11 @@ from pathlib import Path
 import pytest
 
 import paper_state_storage
+from falcon_signal_identity import (
+    FALCON_SIGNAL_IDENTITY_VERSION,
+    attach_falcon_signal_identity,
+    falcon_signal_identity_receipt,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -628,7 +633,7 @@ def test_paper_persistence_latch_records_only_allowlisted_failure_components(
                 "failure_components": failure_components,
                 "reconciliation_required": True,
             },
-            "falcon_persist_paper_persistence_latch": lambda reason: (
+            "falcon_persist_paper_persistence_latch": lambda reason, **_kwargs: (
                 latch_reasons.append(reason)
                 or {"ok": True, "status": "PAPER_PERSISTENCE_LATCH_PERSISTED"}
             ),
@@ -678,7 +683,7 @@ def test_paper_entry_stays_latched_if_latch_writer_raises_or_returns_invalid_res
         events = []
         health = {}
 
-        def latch_writer(_reason):
+        def latch_writer(_reason, *, signal=None):
             if behavior == "raise":
                 raise OSError("simulated disk write failure")
             return None
@@ -906,6 +911,7 @@ def test_paper_persistence_latch_survives_fresh_runtime_and_fails_closed_on_corr
             "read_paper_text": paper_state_storage.read_paper_text,
             "write_json_atomically": paper_state_storage.write_json_atomically,
             "data_hora_sp_str": lambda: "2026-11-15 12:00:00",
+            "falcon_signal_identity_receipt": falcon_signal_identity_receipt,
         }
         namespace["falcon_paper_persistence_latch_path"] = _function(
             "falcon_paper_persistence_latch_path", {"os": os}
@@ -919,7 +925,29 @@ def test_paper_persistence_latch_survives_fresh_runtime_and_fails_closed_on_corr
     required_before, persist = runtime(health_before)
     assert required_before() is False
 
-    persisted = persist("FALCON_ACCEPTED_SIGNAL_RECONCILIATION_REQUIRED")
+    signal = attach_falcon_signal_identity(
+        {
+            "setup": "FALCON15",
+            "symbol": "SOLUSDT",
+            "side": "SHORT",
+            "timeframe": "15m",
+            "ny_date": "2026-11-15",
+        },
+        birth_facts={
+            "closed_candle_ts": 1794768000000,
+            "closed_candle_high": 72.0,
+            "closed_candle_low": 70.0,
+            "closed_candle_close": 71.0,
+            "orb_range_high": 71.5,
+            "orb_range_low": 69.5,
+            "orb_range_minutes": 15,
+            "orb_range_start_ny": "09:30",
+            "orb_range_end_ny": "09:45",
+        },
+    )
+    persisted = persist(
+        "FALCON_ACCEPTED_SIGNAL_RECONCILIATION_REQUIRED", signal=signal
+    )
     assert persisted == {
         "ok": True,
         "status": "PAPER_PERSISTENCE_LATCH_PERSISTED",
@@ -938,6 +966,12 @@ def test_paper_persistence_latch_survives_fresh_runtime_and_fails_closed_on_corr
     )
     assert payload["reconciliation_required"] is True
     assert "signal_id" not in payload
+    assert "id" not in payload
+    assert "symbol" not in payload
+    assert payload["signal_identity_receipt"] == {
+        "version": FALCON_SIGNAL_IDENTITY_VERSION,
+        "sha256": signal["signal_identity_provenance"]["canonical_material_sha256"],
+    }
 
     health_gate = {}
     required_from_disk, _persist_from_disk = runtime(health_gate)

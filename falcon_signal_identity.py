@@ -214,6 +214,40 @@ def attach_falcon_signal_identity(
     return result
 
 
+def falcon_signal_identity_receipt(signal: Any) -> dict[str, str] | None:
+    """Return a minimal correlation receipt for a well-formed Falcon identity.
+
+    The receipt is not a signature, source record, or authorization to clear a
+    persistence latch. It deliberately excludes the signal ID and trade facts.
+    """
+
+    if not isinstance(signal, Mapping):
+        return None
+    signal_id = signal.get("signal_id")
+    if signal.get("signal_identity_version") != FALCON_SIGNAL_IDENTITY_VERSION:
+        return None
+    provenance = signal.get("signal_identity_provenance")
+    if not isinstance(provenance, Mapping):
+        return None
+    if (
+        provenance.get("identity_version") != FALCON_SIGNAL_IDENTITY_VERSION
+        or provenance.get("issuer_function") != FALCON_SIGNAL_IDENTITY_ISSUER
+        or provenance.get("mechanism") != FALCON_SIGNAL_IDENTITY_MECHANISM
+        or provenance.get("factual_signal_birth_basis") != FALCON_SIGNAL_BIRTH_BASIS
+        or provenance.get("legacy_signal_id_equivalence") != "NOT_ASSUMED"
+    ):
+        return None
+    digest = provenance.get("canonical_material_sha256")
+    if (
+        not isinstance(digest, str)
+        or len(digest) != 64
+        or any(character not in "0123456789ABCDEF" for character in digest)
+        or signal_id != FALCON_SIGNAL_ID_PREFIX + digest
+    ):
+        return None
+    return {"version": FALCON_SIGNAL_IDENTITY_VERSION, "sha256": digest}
+
+
 __all__ = [
     "FALCON_SIGNAL_BIRTH_BASIS",
     "FalconSignalIdentityConstructionError",
@@ -224,4 +258,5 @@ __all__ = [
     "attach_falcon_signal_identity",
     "build_falcon_signal_identity",
     "canonical_falcon_signal_identity_material",
+    "falcon_signal_identity_receipt",
 ]
