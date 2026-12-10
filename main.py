@@ -14756,6 +14756,29 @@ def paper_integrated_open_route():
     return get_paper_integrated_open_positions()
 
 
+@app.route("/paper_integrated/falcon_epoch/state")
+@app.route("/paper/integrated/falcon-epoch/state")
+def falcon_paper_epoch_state_route():
+    """Read the isolated Falcon PAPER epoch ledger without Registry projection."""
+    headers = {
+        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        "Pragma": "no-cache",
+        "Expires": "0",
+    }
+    try:
+        return get_falcon_paper_epoch_state(), 200, headers
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": f"FALCON_PAPER_EPOCH_STATE_READ_FAILED:{type(exc).__name__}",
+            "falcon_paper_epoch_id": None,
+            "count": None,
+            "positions": None,
+            "open_positions": None,
+            "pending_outcome": None,
+        }, 503, headers
+
+
 @app.route("/paper_integrated/log")
 @app.route("/paper/integrated/log")
 def paper_integrated_log_route():

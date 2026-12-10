@@ -65,6 +65,7 @@ def _namespace(*, epoch=False, registry=None, snapshot=None, state=None):
         "central_positions_route",
         "trade_registry_route",
         "trade_registry_health_route",
+        "falcon_paper_epoch_state_route",
     }
     selected = [
         copy.deepcopy(node)
@@ -230,6 +231,42 @@ def test_shared_registry_routes_label_legacy_scope_without_projecting_epoch_rows
         {"include_trades": False},
         {"include_trades": False},
     ]
+
+
+def test_dedicated_epoch_state_route_reads_isolated_ledger_without_registry_access():
+    epoch_position = _position(
+        bot="FALCON", trade_id="paper-20261210-a:trade-1", epoch_id="paper-20261210-a"
+    )
+    epoch_closed = dict(epoch_position, trade_id="paper-20261210-a:trade-closed", status="CLOSED")
+    state = _epoch_state([epoch_position])
+    state.update({"positions": [epoch_position, epoch_closed], "pending_outcome": 0})
+    namespace = _namespace(
+        epoch=True,
+        registry=_Registry(error=AssertionError("legacy Registry must not be read")),
+        state=state,
+    )
+
+    response, status, headers = namespace["falcon_paper_epoch_state_route"]()
+
+    assert status == 200
+    assert response == state
+    assert headers["Cache-Control"] == "no-store, no-cache, must-revalidate, max-age=0"
+    assert headers["Pragma"] == "no-cache"
+    assert response["falcon_paper_epoch_id"] == "paper-20261210-a"
+    assert [row["status"] for row in response["positions"]] == ["OPEN", "CLOSED"]
+
+
+def test_dedicated_epoch_state_route_fails_closed_when_ledger_read_raises():
+    namespace = _namespace(epoch=True)
+    namespace["get_falcon_paper_epoch_state"] = lambda: (_ for _ in ()).throw(OSError("fixture"))
+
+    response, status, headers = namespace["falcon_paper_epoch_state_route"]()
+
+    assert status == 503
+    assert response["ok"] is False
+    assert response["status"] == "FALCON_PAPER_EPOCH_STATE_READ_FAILED:OSError"
+    assert response["positions"] is None
+    assert headers["Cache-Control"] == "no-store, no-cache, must-revalidate, max-age=0"
 
 
 def test_partial_epoch_configuration_fails_closed_in_exposure_snapshot():

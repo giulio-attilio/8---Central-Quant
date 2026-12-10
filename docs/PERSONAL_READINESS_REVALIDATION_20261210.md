@@ -168,3 +168,31 @@ Para fechar uma pendência de teste registrada acima, reexecutei o grupo complet
 ### Consulta operacional read-only adicional — 2026-12-10
 
 Revalidada a única instância e o deploy Live `dep-dcbkmv59fdbs73btf8cg` / SHA `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6`; Auto-Deploy segue Off e o disco `/data` segue em 4 GB. GETs sem corpo e sem credenciais retornaram `/healthz=200`, `/livestatus=401` e `/paper_integrated/health=401`. Métricas do último recorte de uma hora trouxeram 13 amostras com 1 instância, CPU de 0,22 a 0,45 vCPU, memória de aproximadamente 0,73 a 0,96 GiB e p95 observado de 2,1 a 6,8 ms para respostas 200. São amostras agregadas e não identificam scanner, saúde PAPER ou estado persistido. O histórico de eventos dos últimos sete dias trouxe seis eventos de build/deploy concluídos com sucesso e nenhum `server_failed`, `server_restarted` ou `server_hardware_failure`; isso não prova uptime contínuo. A consulta de application logs falhou novamente com HTTP 503 do Loki, portanto nenhum conteúdo/log de aplicação foi usado nesta reconsulta.
+### Retomada: revalidação do candidato e estado remoto — 2026-12-10
+
+Antes de continuar, confirmei novamente branch `codex/personal-falcon-safe-release-20261203`, HEAD `f2166778dc7b5fe42a38bedaa95bd3c928f4b701` e status: o único item não rastreado é `docs/PERSONAL_READINESS_UPDATE_20261204.md`, preservado sem leitura/alteração nesta etapa. As mudanças após o commit de código `85a6539153a6b7cfd6965243e2ed7063d86ba561` são documentação; nenhum código-fonte local foi alterado nesta retomada.
+
+Reexecução com o runner offline existente, usando fixtures/estado temporário:
+
+| Seletor | Resultado |
+|---|---:|
+| `--falcon-paper-epoch-staging` | 9 passed em 1,13 s |
+| `--falcon-paper-epoch-activation` | 14 passed em 3,13 s |
+| `--falcon-paper-epoch` | 88 passed em 28,91 s |
+| `--falcon-paper-epoch-integration` | 2 passed, 177 deselected em 2,02 s |
+| `--paper-executor-idempotency` | 72 passed e 19 subtests em 4,99 s |
+
+Esses resultados verificam contratos locais de staging, preflight, epoch, integração e idempotência. Não criam nem ativam uma epoch persistente, não testam os dados do Render/Upstash ou conta Demo e não certificam execução real.
+
+Consulta Render MCP somente-leitura confirmou workspace `Central Quant` e o único serviço `central-robos-bingx`. O serviço continua na branch `codex/prod-wsgi-20261125`, `autoDeploy=off`, uma instância Standard, `buildPlan=starter`, disco `/data` de 4 GB e health check `/healthz`. O deploy Live mais recente continua `dep-dcbkmv59fdbs73btf8cg`, SHA `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6`; não contém a candidata local. A listagem de variáveis expôs apenas nomes diretamente definidos, nunca valores; ela omite variáveis herdadas de grupos. Nenhum valor secreto ou de modo foi lido.
+
+GET público sem credenciais e sem ler corpos: `/healthz=200`, `/livestatus=401`, `/paper_integrated/health=401`. Isso comprova liveness e bloqueio anônimo, não o health PAPER autenticado, estado persistido ou posições atuais. O controle do navegador falhou antes de enumerar janelas (`failed to write kernel assets: The system cannot find the path specified`); nenhuma página foi operada.
+
+O Render MCP disponível não expõe Billing nem saldo/franquia de pipeline. O custo atual de publicação permanece desconhecido; enviei ao Render uma solicitação de ferramenta de Billing somente-leitura para que esse gate possa ser verificado sem expor credenciais de pagamento. Nenhum push, deploy, restart, escrita remota ou mudança de modo foi realizado. PAPER e LIVE continuam não certificados; LIVE permanece proibido pela meta.
+### Rota de leitura do estado isolado da epoch — continuação 2026-12-10
+
+A revisão das rotas confirmou que o snapshot de exposição compõe posições abertas da epoch para o Risk Manager, enquanto `/trades` permanece explicitamente no escopo do Registry legado e não recebe projeção da epoch. A função `get_falcon_paper_epoch_state()` já oferecia leitura validada de posições abertas/fechadas e outcomes, mas não havia rota HTTP dedicada para esse ledger. Acrescentei GETs `/paper_integrated/falcon_epoch/state` e `/paper/integrated/falcon-epoch/state`, chamando somente esse reader; nenhuma leitura/escrita do Registry legado é feita pela nova rota. Exceções retornam 503 fail-closed, com contagens e posições desconhecidas, sem mensagem de exceção ou conteúdo parcial. Respostas 200 e 503 enviam `Cache-Control: no-store, no-cache, must-revalidate, max-age=0`, `Pragma: no-cache` e `Expires: 0`.
+
+O gate `central_personal_http_auth_before_request` protege todas as rotas, inclusive aliases; a suíte global de inventário confirmou a rota nova sem credenciais. Teste específico verifica retorno das posições abertas/fechadas do estado da epoch sem tocar o Registry legado e resposta 503 se o reader falhar. Revalidação no runner offline após a alteração: `--falcon-paper-epoch` **90 passed**; `--personal-http-auth` **256 passed**; `py_compile` e `git -c core.whitespace=cr-at-eol diff --check` passaram.
+
+A rota facilita observabilidade autenticada isolada, mas não substitui health PAPER, não ativa a epoch, não cria estado persistente e não demonstra leitura autenticada no Render. A mudança continua apenas local; nenhum commit, push, deploy, restart, estado remoto, segredo, modo PAPER/LIVE ou ordem foi alterado.
