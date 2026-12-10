@@ -308,7 +308,15 @@ def test_invalid_epoch_blocks_suffixed_daily_and_monthly_legacy_keys():
 
 
 def test_invalid_epoch_still_allows_read_only_global_event_quarantine():
-    namespace, fake = _runtime("[]")
+    namespace, fake = _runtime(
+        json.dumps(
+            [
+                {"id": "legacy-paper", "execution_mode": "PAPER"},
+                {"id": "legacy-live", "execution_mode": "LIVE"},
+                {"id": "legacy-unknown-mode"},
+            ]
+        )
+    )
     namespace.update(
         {
             "FALCON_PAPER_EPOCH_CONFIGURED": True,
@@ -316,7 +324,9 @@ def test_invalid_epoch_still_allows_read_only_global_event_quarantine():
         }
     )
 
-    assert namespace["redis_get_json"]("falcon:events", []) == []
+    assert namespace["redis_get_json"]("falcon:events", []) == [
+        {"id": "legacy-live", "execution_mode": "LIVE"}
+    ]
     assert len(fake.get_calls) == 1
     assert fake.set_calls == []
 
@@ -530,6 +540,53 @@ def test_epoch_history_append_does_not_overwrite_after_read_failure():
     assert fake.set_calls == []
     assert namespace["HEALTH"]["falcon_paper_epoch_routing_status"] == (
         "FALCON_PAPER_EPOCH_HISTORY_READ_FAILED"
+    )
+
+
+def test_valid_epoch_blocks_direct_legacy_state_reads_and_writes():
+    namespace, fake = _runtime(
+        json.dumps(
+            [
+                {"id": "legacy-paper", "execution_mode": "PAPER"},
+                {"id": "legacy-live", "execution_mode": "LIVE"},
+                {"id": "legacy-unknown-mode"},
+            ]
+        )
+    )
+    namespace.update(
+        {
+            "FALCON_PAPER_EPOCH_CONFIGURED": True,
+            "FALCON_PAPER_EPOCH_CONTEXT": SimpleNamespace(epoch_id="e1"),
+        }
+    )
+
+    try:
+        namespace["redis_get_json"]("falcon:positions", {}, strict=True)
+    except RuntimeError as exc:
+        assert str(exc) == "FALCON_PAPER_EPOCH_LEGACY_STATE_READ_BLOCKED"
+    else:
+        raise AssertionError("legacy positions read must fail closed")
+
+    assert namespace["redis_get_json"]("falcon:daily_summary_sent:2026-12-10", False) is False
+    assert namespace["redis_get_json"]("falcon:events", []) == [
+        {"id": "legacy-live", "execution_mode": "LIVE"}
+    ]
+    assert namespace["redis_set_json"]("falcon:positions", []) is False
+    assert namespace["redis_set_json"]("falcon:monthly_summary_sent:12/2026", True) is False
+    assert namespace["redis_set_json"]("falcon:events", []) is False
+    assert namespace["redis_list_append"](
+        "falcon:signals",
+        {"execution_mode": "PAPER", "paper_epoch_id": "e1"},
+    ) is False
+    assert namespace["_append_falcon_event_bounded"](
+        {"execution_mode": "PAPER", "paper_epoch_id": "e1"},
+        key="falcon:events",
+    ) is False
+
+    assert [call[1] for call in fake.get_calls] == ["falcon:events"]
+    assert fake.set_calls == []
+    assert namespace["HEALTH"]["falcon_paper_epoch_routing_status"] == (
+        "FALCON_PAPER_EPOCH_GLOBAL_PAPER_EVENT_WRITE_BLOCKED"
     )
 
 

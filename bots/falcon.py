@@ -715,6 +715,20 @@ def safe_send_telegram(
 def redis_get_json(key, default, *, strict=False):
     if (
         FALCON_PAPER_EPOCH_CONFIGURED
+        and FALCON_PAPER_EPOCH_CONTEXT is not None
+        and key != FALCON_PAPER_GLOBAL_EVENTS_KEY
+        and _is_falcon_paper_legacy_state_key(key)
+    ):
+        HEALTH["falcon_paper_epoch_routing_status"] = (
+            "FALCON_PAPER_EPOCH_LEGACY_STATE_READ_BLOCKED"
+        )
+        if strict:
+            raise RuntimeError(
+                "FALCON_PAPER_EPOCH_LEGACY_STATE_READ_BLOCKED"
+            ) from None
+        return default
+    if (
+        FALCON_PAPER_EPOCH_CONFIGURED
         and FALCON_PAPER_EPOCH_CONTEXT is None
         and _is_falcon_paper_legacy_state_key(key)
         and key != FALCON_PAPER_GLOBAL_EVENTS_KEY
@@ -735,8 +749,21 @@ def redis_get_json(key, default, *, strict=False):
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8")
         if isinstance(raw, str):
-            return json.loads(raw)
-        return raw
+            data = json.loads(raw)
+        else:
+            data = raw
+        if (
+            FALCON_PAPER_EPOCH_CONFIGURED
+            and key == FALCON_PAPER_GLOBAL_EVENTS_KEY
+            and isinstance(data, list)
+        ):
+            return [
+                event
+                for event in data
+                if isinstance(event, dict)
+                and _falcon_event_mode(event) not in {"", "PAPER"}
+            ]
+        return data
     except Exception as exc:
         HEALTH["last_warning"] = f"redis get {key}: {exc}"
         if strict:
@@ -745,6 +772,15 @@ def redis_get_json(key, default, *, strict=False):
 
 
 def redis_set_json(key, value):
+    if (
+        FALCON_PAPER_EPOCH_CONFIGURED
+        and FALCON_PAPER_EPOCH_CONTEXT is not None
+        and _is_falcon_paper_legacy_state_key(key)
+    ):
+        HEALTH["falcon_paper_epoch_routing_status"] = (
+            "FALCON_PAPER_EPOCH_LEGACY_STATE_WRITE_BLOCKED"
+        )
+        return False
     if (
         FALCON_PAPER_EPOCH_CONFIGURED
         and FALCON_PAPER_EPOCH_CONTEXT is None
@@ -846,6 +882,15 @@ def _build_falcon_events_payload(events, max_count, max_bytes):
 def _append_falcon_event_bounded(item, *, key=None):
     """Append one event under the process lock and preserve remote data on failure."""
     event_key = key or EVENTS_KEY
+    if (
+        FALCON_PAPER_EPOCH_CONFIGURED
+        and event_key == FALCON_PAPER_GLOBAL_EVENTS_KEY
+        and _falcon_event_mode(item) == "PAPER"
+    ):
+        HEALTH["falcon_paper_epoch_routing_status"] = (
+            "FALCON_PAPER_EPOCH_GLOBAL_PAPER_EVENT_WRITE_BLOCKED"
+        )
+        return False
     with events_redis_lock:
         try:
             with redis_lock:
