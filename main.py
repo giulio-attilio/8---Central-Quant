@@ -3570,7 +3570,12 @@ def _falcon_paper_epoch_open_positions():
 
 
 def _falcon_paper_epoch_entry_gate_status(*, bot, mode, intended_live, reduce_only):
-    """Require the complete PAPER epoch health gate on the generic entry API."""
+    """Require the isolated PAPER epoch gate on the generic entry API.
+
+    The aggregate admission flag also covers the legacy shared PAPER files.
+    Their absence must keep aggregate health blocked, but must not prevent an
+    independently validated Falcon epoch from using its own state and gates.
+    """
     if (
         not _falcon_paper_epoch_selected()
         or normalize_registry_bot(bot) != "FALCON"
@@ -3594,7 +3599,6 @@ def _falcon_paper_epoch_entry_gate_status(*, bot, mode, intended_live, reduce_on
     if (
         health.get("paper_execution_enabled") is not True
         or health.get("real_execution_enabled") is not False
-        or health.get("admission_ready") is not True
         or health.get("falcon_paper_epoch_admission_ready") is not True
         or health.get("falcon_paper_epoch_runtime_integration_ready") is not True
         or health.get("falcon_paper_epoch_id") != epoch_id

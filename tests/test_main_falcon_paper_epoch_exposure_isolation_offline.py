@@ -364,8 +364,12 @@ def test_generic_falcon_paper_entry_requires_full_epoch_health():
     ready_health = {
         "paper_execution_enabled": True,
         "real_execution_enabled": False,
-        "admission_ready": True,
+        # Aggregate admission remains blocked when legacy shared PAPER files
+        # are absent; the isolated epoch must use its own complete gates.
+        "admission_ready": False,
+        "admission_status": "PAPER_STATE_FILES_MISSING",
         "falcon_paper_epoch_admission_ready": True,
+        "falcon_paper_epoch_runtime_integration_status": "FALCON_PAPER_EPOCH_RUNTIME_INTEGRATED",
         "falcon_paper_epoch_runtime_integration_ready": True,
         "falcon_paper_epoch_id": "paper-20261210-a",
     }
@@ -379,11 +383,15 @@ def test_generic_falcon_paper_entry_requires_full_epoch_health():
         bot="TURTLE", mode="PAPER", intended_live=False, reduce_only=False
     ) is None
 
-    blocked_health = dict(ready_health, falcon_paper_epoch_runtime_integration_ready=False)
+    blocked_health = dict(
+        ready_health,
+        falcon_paper_epoch_runtime_integration_status="FALCON_PAPER_EPOCH_OUTCOME_PENDING",
+        falcon_paper_epoch_runtime_integration_ready=False,
+    )
     namespace["paper_integrated_health"] = lambda: blocked_health
     assert gate(
         bot="FALCON", mode="PAPER", intended_live=False, reduce_only=False
-    ) == "FALCON_PAPER_EPOCH_ADMISSION_NOT_READY"
+    ) == "FALCON_PAPER_EPOCH_OUTCOME_PENDING"
 
 
 def test_base_risk_decision_uses_epoch_entry_gate_and_blocks_failed_exposure():
