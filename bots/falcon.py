@@ -42,8 +42,13 @@ import requests
 from paper_state_storage import (
     PAPER_STATE_LOCK,
     paper_data_mount_verified,
+    paper_file_exists,
     read_paper_text,
     write_json_atomically,
+)
+from falcon_paper_epoch_registry import (
+    PERSISTENCE_LATCH_VERSION as FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_VERSION,
+    load_configured_active_falcon_paper_epoch_context,
 )
 from personal_http_auth import central_personal_http_auth
 from runtime_drain_v1 import RUNTIME_DRAIN, guard_live_flow, runtime_drain_blocked_result
@@ -92,6 +97,7 @@ from falcon_signal_identity import (
     FalconSignalIdentityConstructionError,
     attach_falcon_signal_identity,
     falcon_signal_identity_receipt,
+    validate_falcon_signal_epoch_freshness,
 )
 try:
     from decision_identity_store import ensure_decision_request_identity
@@ -261,6 +267,12 @@ ENABLE_FALCON = str(os.environ.get("ENABLE_FALCON", "true")).lower() in {"1", "t
 # VERIFY: monta/valida a ordem completa, mas NÃO envia.
 # LIVE: envia automaticamente se ENABLE_REAL_TRADING=true e a Central aprovar em /can_open_trade.
 FALCON_MODE = os.environ.get("FALCON_MODE", "PAPER").strip().upper()
+FALCON_PAPER_EPOCH_CONFIGURED = bool(
+    str(os.environ.get("CENTRAL_FALCON_PAPER_EPOCH_ID") or "").strip()
+    or str(
+        os.environ.get("CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT") or ""
+    ).strip()
+)
 ENABLE_REAL_TRADING = str(os.environ.get("ENABLE_REAL_TRADING", "false")).lower() in {"1", "true", "yes", "sim", "on"}
 FALCON_REAL_NOTIONAL_USDT = float(os.environ.get("FALCON_REAL_NOTIONAL_USDT", os.environ.get("REAL_TRADING_MAX_NOTIONAL_USDT", "5")))
 FALCON_REAL_MAX_POSITIONS = int(os.environ.get("FALCON_REAL_MAX_POSITIONS", "1"))
@@ -364,6 +376,98 @@ FALCON_TERMINAL_STOP_RECOVERY_KEY = "falcon:terminal_stop_emergency_recovery:v1"
 FALCON_TERMINAL_STOP_LIFECYCLE_LOCK_PREFIX = "falcon:terminal_stop_emergency_lifecycle_lock:v2"
 FALCON_CLIENT_ORDER_ID_RESERVATION_PREFIX = ACCOUNT_CLIENT_ORDER_ID_LEDGER_PREFIX
 
+_FALCON_PAPER_EPOCH_LEGACY_STATE_KEYS = frozenset(
+    {
+        POSITIONS_KEY,
+        SIGNALS_KEY,
+        TRADES_KEY,
+        EVENTS_KEY,
+        FUNNEL_KEY,
+        LAST_CANDLES_KEY,
+        COOLDOWN_KEY,
+        FALCON_MANAGEMENT_ALERT_GUARD_KEY,
+        FALCON_CENTRAL_ONLY_TOMBSTONES_KEY,
+    }
+)
+FALCON_PAPER_GLOBAL_EVENTS_KEY = EVENTS_KEY
+FALCON_PAPER_EPOCH_CONTEXT = None
+FALCON_PAPER_EPOCH_ROUTING_ERROR = None
+FALCON_PAPER_EPOCH_EVENTS_KEY = None
+
+
+def _is_falcon_paper_legacy_state_key(key):
+    if not isinstance(key, str):
+        return False
+    if key in _FALCON_PAPER_EPOCH_LEGACY_STATE_KEYS:
+        return True
+    return any(
+        key.startswith(f"{summary_key}:")
+        for summary_key in (DAILY_SUMMARY_KEY, MONTHLY_SUMMARY_KEY)
+    )
+
+
+def _falcon_paper_epoch_redis_key_map(context):
+    """Map only PAPER position/history keys; account and LIVE interlocks stay global."""
+    if context is None or not callable(getattr(context, "redis_key", None)):
+        raise ValueError("FALCON_PAPER_EPOCH_CONTEXT_INVALID")
+    legacy_keys = (
+        POSITIONS_KEY,
+        SIGNALS_KEY,
+        TRADES_KEY,
+        EVENTS_KEY,
+        FUNNEL_KEY,
+        LAST_CANDLES_KEY,
+        COOLDOWN_KEY,
+        FALCON_MANAGEMENT_ALERT_GUARD_KEY,
+        FALCON_CENTRAL_ONLY_TOMBSTONES_KEY,
+    )
+    mapped = {key: context.redis_key(key) for key in legacy_keys}
+    if any(
+        not isinstance(value, str) or not value.startswith("falcon:paper_epochs:")
+        for value in mapped.values()
+    ):
+        raise ValueError("FALCON_PAPER_EPOCH_REDIS_NAMESPACE_INVALID")
+    return mapped
+
+
+def _load_falcon_paper_epoch_runtime_context():
+    if not FALCON_PAPER_EPOCH_CONFIGURED:
+        return None, None, {}
+    try:
+        context = load_configured_active_falcon_paper_epoch_context()
+        if context is None:
+            raise ValueError("FALCON_PAPER_EPOCH_CONFIGURATION_INCOMPLETE")
+        return context, None, _falcon_paper_epoch_redis_key_map(context)
+    except Exception as exc:
+        # Keep the error to a stable diagnostic; do not fall back to legacy
+        # PAPER keys or expose arbitrary exception text in health/log output.
+        return None, type(exc).__name__, {}
+
+
+FALCON_PAPER_EPOCH_CONTEXT, FALCON_PAPER_EPOCH_ROUTING_ERROR, _epoch_redis_keys = (
+    _load_falcon_paper_epoch_runtime_context()
+)
+if FALCON_PAPER_EPOCH_CONTEXT is not None:
+    POSITIONS_KEY = _epoch_redis_keys[POSITIONS_KEY]
+    SIGNALS_KEY = _epoch_redis_keys[SIGNALS_KEY]
+    TRADES_KEY = _epoch_redis_keys[TRADES_KEY]
+    FALCON_PAPER_EPOCH_EVENTS_KEY = _epoch_redis_keys[EVENTS_KEY]
+    FUNNEL_KEY = _epoch_redis_keys[FUNNEL_KEY]
+    LAST_CANDLES_KEY = _epoch_redis_keys[LAST_CANDLES_KEY]
+    COOLDOWN_KEY = _epoch_redis_keys[COOLDOWN_KEY]
+    FALCON_MANAGEMENT_ALERT_GUARD_KEY = _epoch_redis_keys[
+        FALCON_MANAGEMENT_ALERT_GUARD_KEY
+    ]
+    FALCON_CENTRAL_ONLY_TOMBSTONES_KEY = _epoch_redis_keys[
+        FALCON_CENTRAL_ONLY_TOMBSTONES_KEY
+    ]
+    # Only Falcon's bot-level Registry binding moves. main.py's generic legacy
+    # sync aborts while epoch configuration is present.
+    central_trade_registry = FALCON_PAPER_EPOCH_CONTEXT.registry
+elif FALCON_PAPER_EPOCH_CONFIGURED:
+    # Invalid/partial authority must never fall back to the shared Registry.
+    central_trade_registry = None
+
 redis = Redis(url=UPSTASH_REDIS_REST_URL, token=UPSTASH_REDIS_REST_TOKEN)
 install_redis_get_timeout(redis, timeout_seconds=7.5)
 redis_lock = threading.Lock()
@@ -392,6 +496,12 @@ HEALTH = {
     "events_persist_bytes": 0,
     "events_persist_trimmed_count": 0,
     "events_persist_last_error": None,
+    "falcon_paper_epoch_routing_status": (
+        "CONFIGURED" if FALCON_PAPER_EPOCH_CONTEXT is not None
+        else "CONFIGURATION_INVALID" if FALCON_PAPER_EPOCH_CONFIGURED
+        else "NOT_CONFIGURED"
+    ),
+    "falcon_paper_epoch_routing_error_type": FALCON_PAPER_EPOCH_ROUTING_ERROR,
     "last_invalid_watchlist_check": None,
     "last_watchdog_alert": None,
     "last_watchdog_alert_ts": 0,
@@ -603,6 +713,20 @@ def safe_send_telegram(
 
 
 def redis_get_json(key, default, *, strict=False):
+    if (
+        FALCON_PAPER_EPOCH_CONFIGURED
+        and FALCON_PAPER_EPOCH_CONTEXT is None
+        and _is_falcon_paper_legacy_state_key(key)
+        and key != FALCON_PAPER_GLOBAL_EVENTS_KEY
+    ):
+        HEALTH["falcon_paper_epoch_routing_status"] = (
+            "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID"
+        )
+        if strict:
+            raise RuntimeError(
+                "FALCON_PAPER_EPOCH_LEGACY_STATE_READ_BLOCKED"
+            ) from None
+        return default
     try:
         with redis_lock:
             raw = bandwidth_redis_get(redis, key, caller=__name__)
@@ -621,6 +745,27 @@ def redis_get_json(key, default, *, strict=False):
 
 
 def redis_set_json(key, value):
+    if (
+        FALCON_PAPER_EPOCH_CONFIGURED
+        and FALCON_PAPER_EPOCH_CONTEXT is None
+        and _is_falcon_paper_legacy_state_key(key)
+    ):
+        HEALTH["falcon_paper_epoch_routing_status"] = (
+            "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID"
+        )
+        return False
+    if (
+        FALCON_PAPER_EPOCH_CONFIGURED
+        and key in {SIGNALS_KEY, TRADES_KEY}
+    ):
+        if not isinstance(value, list):
+            HEALTH["falcon_paper_epoch_routing_status"] = (
+                "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
+            )
+            return False
+        validated = _falcon_paper_epoch_history_rows(key, value)
+        if validated is None or len(validated) != len(value):
+            return False
     try:
         with redis_lock:
             bandwidth_redis_set(redis, key, json.dumps(value, ensure_ascii=False), caller=__name__)
@@ -655,7 +800,10 @@ def _falcon_events_exception_code(exc):
     return error_type
 
 
-def _fail_falcon_events_persist(status, error, *, set_operation=False):
+def _fail_falcon_events_persist(
+    status, error, *, set_operation=False, key=None
+):
+    event_key = key or EVENTS_KEY
     error_code = str(error or status)[:160]
     _set_falcon_events_persist_health(status, error=error_code)
     previous_warning = HEALTH.get("last_warning")
@@ -668,7 +816,7 @@ def _fail_falcon_events_persist(status, error, *, set_operation=False):
     if status == "EVENT_TOO_LARGE" and previous_is_unrelated:
         return False
     if set_operation:
-        HEALTH["last_warning"] = f"redis set {EVENTS_KEY}: {error_code}"
+        HEALTH["last_warning"] = f"redis set {event_key}: {error_code}"
     else:
         HEALTH["last_warning"] = f"falcon events persist {status}: {error_code}"
     return False
@@ -695,19 +843,28 @@ def _build_falcon_events_payload(events, max_count, max_bytes):
     return bandwidth_build_bounded_event_history_payload(events, max_count, max_bytes)
 
 
-def _append_falcon_event_bounded(item):
+def _append_falcon_event_bounded(item, *, key=None):
     """Append one event under the process lock and preserve remote data on failure."""
+    event_key = key or EVENTS_KEY
     with events_redis_lock:
         try:
             with redis_lock:
-                raw = bandwidth_redis_get(redis, EVENTS_KEY, caller=__name__)
+                raw = bandwidth_redis_get(redis, event_key, caller=__name__)
         except Exception as exc:
-            return _fail_falcon_events_persist("GET_FAILED", _falcon_events_exception_code(exc))
+            return _fail_falcon_events_persist(
+                "GET_FAILED",
+                _falcon_events_exception_code(exc),
+                key=event_key,
+            )
 
         try:
             data = _decode_falcon_events_value(raw)
         except Exception as exc:
-            return _fail_falcon_events_persist("PARSE_FAILED", _falcon_events_exception_code(exc))
+            return _fail_falcon_events_persist(
+                "PARSE_FAILED",
+                _falcon_events_exception_code(exc),
+                key=event_key,
+            )
 
         data.append(item)
         try:
@@ -720,6 +877,7 @@ def _append_falcon_event_bounded(item):
             return _fail_falcon_events_persist(
                 "SERIALIZE_FAILED",
                 _falcon_events_exception_code(exc),
+                key=event_key,
             )
 
         if not bounded.get("ok"):
@@ -727,13 +885,14 @@ def _append_falcon_event_bounded(item):
             return _fail_falcon_events_persist(
                 "EVENT_TOO_LARGE",
                 f"event_bytes={event_bytes} budget_bytes={FALCON_EVENTS_MAX_SERIALIZED_BYTES}",
+                key=event_key,
             )
 
         try:
             with redis_lock:
                 bandwidth_redis_set(
                     redis,
-                    EVENTS_KEY,
+                    event_key,
                     bounded["serialized"],
                     caller=__name__,
                 )
@@ -742,6 +901,7 @@ def _append_falcon_event_bounded(item):
                 "SET_FAILED",
                 _falcon_events_exception_code(exc),
                 set_operation=True,
+                key=event_key,
             )
 
         status = "OK"
@@ -756,9 +916,17 @@ def _append_falcon_event_bounded(item):
             trimmed_count=bounded["trimmed_count"],
         )
         warning = HEALTH.get("last_warning")
-        if isinstance(warning, str) and warning.startswith(f"redis set {EVENTS_KEY}:"):
+        if isinstance(warning, str) and warning.startswith(f"redis set {event_key}:"):
             HEALTH["last_warning"] = None
         return True
+
+
+def _falcon_event_mode(item):
+    if not isinstance(item, dict):
+        return str(FALCON_MODE or "").strip().upper()
+    return str(
+        item.get("execution_mode") or item.get("mode") or FALCON_MODE or ""
+    ).strip().upper()
 
 
 def _falcon_client_order_id_health_update(reservation):
@@ -889,11 +1057,71 @@ def falcon_prepare_initial_disaster_stop_client_order_id(
 
 
 def redis_list_append(key, item, max_len=5000):
-    if key == EVENTS_KEY:
-        return _append_falcon_event_bounded(item)
-    data = redis_get_json(key, [])
+    if key in {EVENTS_KEY, FALCON_PAPER_GLOBAL_EVENTS_KEY}:
+        if FALCON_PAPER_EPOCH_CONFIGURED:
+            if _falcon_event_mode(item) == "PAPER":
+                epoch_id = getattr(FALCON_PAPER_EPOCH_CONTEXT, "epoch_id", None)
+                if not isinstance(epoch_id, str) or not epoch_id.strip():
+                    HEALTH["falcon_paper_epoch_routing_status"] = (
+                        "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID"
+                    )
+                    return False
+                if not isinstance(item, dict) or item.get("paper_epoch_id") != epoch_id:
+                    HEALTH["falcon_paper_epoch_routing_status"] = (
+                        "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
+                    )
+                    return False
+                epoch_events_key = FALCON_PAPER_EPOCH_EVENTS_KEY
+                if (
+                    not isinstance(epoch_events_key, str)
+                    or not epoch_events_key.startswith(
+                        f"falcon:paper_epochs:{epoch_id}:"
+                    )
+                ):
+                    HEALTH["falcon_paper_epoch_routing_status"] = (
+                        "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID"
+                    )
+                    return False
+                return _append_falcon_event_bounded(item, key=epoch_events_key)
+            return _append_falcon_event_bounded(
+                item, key=FALCON_PAPER_GLOBAL_EVENTS_KEY
+            )
+        return _append_falcon_event_bounded(item, key=EVENTS_KEY)
+    if FALCON_PAPER_EPOCH_CONFIGURED and key in {SIGNALS_KEY, TRADES_KEY}:
+        epoch_id = getattr(FALCON_PAPER_EPOCH_CONTEXT, "epoch_id", None)
+        if not isinstance(epoch_id, str) or not epoch_id.strip():
+            HEALTH["falcon_paper_epoch_routing_status"] = (
+                "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID"
+            )
+            return False
+        validated_item = _falcon_paper_epoch_history_rows(key, [item])
+        if validated_item is None or len(validated_item) != 1:
+            return False
+    strict_epoch_history = (
+        FALCON_PAPER_EPOCH_CONFIGURED and key in {SIGNALS_KEY, TRADES_KEY}
+    )
+    try:
+        data = (
+            redis_get_json(key, [], strict=True)
+            if strict_epoch_history
+            else redis_get_json(key, [])
+        )
+    except Exception:
+        if strict_epoch_history:
+            HEALTH["falcon_paper_epoch_routing_status"] = (
+                "FALCON_PAPER_EPOCH_HISTORY_READ_FAILED"
+            )
+            return False
+        data = []
     if not isinstance(data, list):
         data = []
+    if (
+        FALCON_PAPER_EPOCH_CONFIGURED
+        and key in {SIGNALS_KEY, TRADES_KEY}
+    ):
+        validated_data = _falcon_paper_epoch_history_rows(key, data)
+        if validated_data is None or len(validated_data) != len(data):
+            return False
     data.append(item)
     if len(data) > max_len:
         data = data[-max_len:]
@@ -1073,6 +1301,85 @@ def r_for_side(side, entry, initial_stop, price):
 
 def get_positions():
     with position_mutation_lock:
+        if globals().get("FALCON_PAPER_EPOCH_CONFIGURED") is True:
+            context = globals().get("FALCON_PAPER_EPOCH_CONTEXT")
+            if (
+                str(globals().get("FALCON_MODE") or "PAPER").strip().upper()
+                != "PAPER"
+                or context is None
+                or not isinstance(getattr(context, "epoch_id", None), str)
+            ):
+                HEALTH["falcon_paper_epoch_routing_status"] = (
+                    "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID"
+                )
+                raise RuntimeError(
+                    "FALCON_PAPER_EPOCH_LEGACY_STATE_READ_BLOCKED"
+                )
+            reader = globals().get("get_falcon_paper_epoch_positions")
+            if not callable(reader):
+                try:
+                    from paper_executor_integrated import (
+                        get_falcon_paper_epoch_positions,
+                    )
+                except Exception as exc:
+                    HEALTH["falcon_paper_epoch_routing_status"] = (
+                        "FALCON_PAPER_EPOCH_STATE_READER_UNAVAILABLE"
+                    )
+                    raise RuntimeError(
+                        "FALCON_PAPER_EPOCH_STATE_READER_UNAVAILABLE"
+                    ) from exc
+                reader = get_falcon_paper_epoch_positions
+            try:
+                snapshot = reader()
+            except Exception as exc:
+                HEALTH["falcon_paper_epoch_routing_status"] = (
+                    "FALCON_PAPER_EPOCH_STATE_READ_FAILED"
+                )
+                raise RuntimeError(
+                    "FALCON_PAPER_EPOCH_STATE_READ_FAILED"
+                ) from exc
+            rows = snapshot.get("positions") if isinstance(snapshot, dict) else None
+            if (
+                not isinstance(snapshot, dict)
+                or snapshot.get("ok") is not True
+                or snapshot.get("falcon_paper_epoch_id") != context.epoch_id
+                or not isinstance(rows, list)
+            ):
+                HEALTH["falcon_paper_epoch_routing_status"] = (
+                    snapshot.get("status")
+                    if isinstance(snapshot, dict)
+                    else "FALCON_PAPER_EPOCH_STATE_INVALID"
+                )
+                raise RuntimeError("FALCON_PAPER_EPOCH_STATE_UNAVAILABLE")
+            positions = {}
+            for position in rows:
+                if (
+                    not isinstance(position, dict)
+                    or str(position.get("bot") or "").strip().upper() != "FALCON"
+                    or str(position.get("mode") or "").strip().upper() != "PAPER"
+                    or position.get("paper_epoch_id") != context.epoch_id
+                    or position.get("status") != "OPEN"
+                ):
+                    HEALTH["falcon_paper_epoch_routing_status"] = (
+                        "FALCON_PAPER_EPOCH_POSITION_OWNERSHIP_INVALID"
+                    )
+                    raise RuntimeError(
+                        "FALCON_PAPER_EPOCH_POSITION_OWNERSHIP_INVALID"
+                    )
+                trade_id = str(position.get("trade_id") or "").strip()
+                if not trade_id or trade_id in positions:
+                    HEALTH["falcon_paper_epoch_routing_status"] = (
+                        "FALCON_PAPER_EPOCH_POSITION_IDENTITY_INVALID"
+                    )
+                    raise RuntimeError(
+                        "FALCON_PAPER_EPOCH_POSITION_IDENTITY_INVALID"
+                    )
+                positions[trade_id] = position
+            HEALTH["last_positions_count"] = len(positions)
+            HEALTH["falcon_paper_epoch_positions_source"] = (
+                "falcon_paper_epoch_ledger"
+            )
+            return positions
         data = redis_get_json(POSITIONS_KEY, {}, strict=True)
         if not isinstance(data, dict):
             raise RuntimeError("FALCON_POSITIONS_READ_INVALID")
@@ -1080,6 +1387,15 @@ def get_positions():
 
 
 def save_positions(positions):
+    if (
+        globals().get("FALCON_PAPER_EPOCH_CONFIGURED") is True
+        and str(globals().get("FALCON_MODE") or "PAPER").upper() == "PAPER"
+    ):
+        HEALTH["falcon_legacy_positions_write_blocked"] = True
+        HEALTH["falcon_legacy_positions_write_status"] = (
+            "FALCON_PAPER_EPOCH_REQUIRES_INTEGRATED_LEDGER"
+        )
+        return False
     with position_mutation_lock:
         safe_positions = positions if isinstance(positions, dict) else {}
         tombstone_filter = globals().get("falcon_filter_reconciled_positions")
@@ -1102,6 +1418,72 @@ def falcon_paper_persistence_latch_path():
 
 
 def falcon_paper_persistence_reconciliation_required():
+    if (
+        globals().get("FALCON_PAPER_EPOCH_CONFIGURED") is True
+        and str(globals().get("FALCON_MODE") or "PAPER").upper() == "PAPER"
+    ):
+        epoch_context = globals().get("FALCON_PAPER_EPOCH_CONTEXT")
+        if epoch_context is None:
+            HEALTH["falcon_paper_persistence_reconciliation_required"] = True
+            HEALTH["falcon_paper_persistence_latch_status"] = (
+                "EPOCH_CONTEXT_UNAVAILABLE_FAIL_CLOSED"
+            )
+            return True
+        try:
+            path = epoch_context.state_path("reconciliation_latch")
+        except Exception:
+            HEALTH["falcon_paper_persistence_reconciliation_required"] = True
+            HEALTH["falcon_paper_persistence_latch_status"] = (
+                "EPOCH_LATCH_PATH_INVALID_FAIL_CLOSED"
+            )
+            return True
+        if not paper_data_mount_verified(path):
+            HEALTH["falcon_paper_persistence_reconciliation_required"] = True
+            HEALTH["falcon_paper_persistence_latch_status"] = (
+                "EPOCH_LATCH_MOUNT_UNVERIFIED_FAIL_CLOSED"
+            )
+            return True
+        try:
+            if not paper_file_exists(path):
+                HEALTH["falcon_paper_persistence_reconciliation_required"] = True
+                HEALTH["falcon_paper_persistence_latch_status"] = (
+                    "EPOCH_LATCH_MISSING_FAIL_CLOSED"
+                )
+                return True
+            payload = json.loads(
+                read_paper_text(path, encoding="utf-8", max_bytes=16384)
+            )
+            required = (
+                payload.get("reconciliation_required")
+                if isinstance(payload, dict)
+                else None
+            )
+            if (
+                not isinstance(payload, dict)
+                or payload.get("version")
+                != FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_VERSION
+                or payload.get("paper_epoch_id")
+                != getattr(epoch_context, "epoch_id", None)
+                or type(required) is not bool
+            ):
+                raise ValueError("invalid epoch latch payload")
+        except Exception as exc:
+            HEALTH["falcon_paper_persistence_reconciliation_required"] = True
+            HEALTH["falcon_paper_persistence_latch_status"] = (
+                f"EPOCH_LATCH_READ_FAILED_CLOSED:{type(exc).__name__}"
+            )
+            return True
+        HEALTH["falcon_paper_persistence_reconciliation_required"] = required
+        HEALTH["falcon_paper_persistence_latch_status"] = (
+            "EPOCH_RECONCILIATION_REQUIRED"
+            if required
+            else "EPOCH_LATCH_CLEAR"
+        )
+        HEALTH["falcon_paper_legacy_latch_status"] = (
+            "QUARANTINED_UNRECONCILED"
+        )
+        return required
+
     if HEALTH.get("falcon_paper_persistence_reconciliation_required") is True:
         return True
     path = falcon_paper_persistence_latch_path()
@@ -1144,6 +1526,79 @@ def falcon_paper_persistence_reconciliation_required():
 
 
 def falcon_persist_paper_persistence_latch(reason, *, signal=None):
+    epoch_configured = globals().get("FALCON_PAPER_EPOCH_CONFIGURED") is True
+    epoch_context = (
+        globals().get("FALCON_PAPER_EPOCH_CONTEXT")
+        if epoch_configured
+        else None
+    )
+    if epoch_configured:
+        if epoch_context is None:
+            HEALTH["falcon_paper_persistence_reconciliation_required"] = True
+            HEALTH["falcon_paper_persistence_latch_status"] = (
+                "EPOCH_CONTEXT_UNAVAILABLE_FAIL_CLOSED"
+            )
+            return {
+                "ok": False,
+                "status": "FALCON_PAPER_EPOCH_LATCH_CONTEXT_UNAVAILABLE",
+            }
+        try:
+            path = epoch_context.state_path("reconciliation_latch")
+        except Exception:
+            HEALTH["falcon_paper_persistence_reconciliation_required"] = True
+            HEALTH["falcon_paper_persistence_latch_status"] = (
+                "EPOCH_LATCH_PATH_INVALID_FAIL_CLOSED"
+            )
+            return {
+                "ok": False,
+                "status": "FALCON_PAPER_EPOCH_LATCH_PATH_INVALID",
+            }
+        if not paper_data_mount_verified(path):
+            HEALTH["falcon_paper_persistence_reconciliation_required"] = True
+            HEALTH["falcon_paper_persistence_latch_status"] = (
+                "EPOCH_LATCH_MOUNT_UNVERIFIED_FAIL_CLOSED"
+            )
+            return {
+                "ok": False,
+                "status": "FALCON_PAPER_EPOCH_LATCH_MOUNT_UNVERIFIED",
+            }
+        try:
+            with PAPER_STATE_LOCK:
+                payload = {
+                    "version": FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_VERSION,
+                    "paper_epoch_id": epoch_context.epoch_id,
+                    "reconciliation_required": True,
+                    "reason": str(reason or "PERSISTENCE_FAILURE")[:120],
+                    "created_at": data_hora_sp_str(),
+                }
+                identity_receipt = falcon_signal_identity_receipt(signal)
+                if identity_receipt is not None:
+                    payload["signal_identity_receipt"] = identity_receipt
+                persisted = write_json_atomically(path, payload)
+                if persisted is not True:
+                    raise OSError("FALCON_PAPER_EPOCH_LATCH_ATOMIC_WRITE_FAILED")
+                HEALTH["falcon_paper_persistence_reconciliation_required"] = True
+                HEALTH["falcon_paper_persistence_latch_status"] = (
+                    "EPOCH_LATCH_PERSISTED"
+                )
+                HEALTH["falcon_paper_legacy_latch_status"] = (
+                    "QUARANTINED_UNRECONCILED"
+                )
+            return {
+                "ok": True,
+                "status": "FALCON_PAPER_EPOCH_LATCH_PERSISTED",
+            }
+        except Exception as exc:
+            HEALTH["falcon_paper_persistence_reconciliation_required"] = True
+            HEALTH["falcon_paper_persistence_latch_status"] = (
+                f"EPOCH_LATCH_WRITE_FAILED:{type(exc).__name__}"
+            )
+            return {
+                "ok": False,
+                "status": "FALCON_PAPER_EPOCH_LATCH_WRITE_FAILED",
+                "error_type": type(exc).__name__,
+            }
+
     path = falcon_paper_persistence_latch_path()
     if not path:
         HEALTH["falcon_paper_persistence_reconciliation_required"] = True
@@ -1412,7 +1867,11 @@ def close_falcon_trade_registry(pos, exit_price=None, result_pct=None, result_r=
 
 def get_trades():
     data = redis_get_json(TRADES_KEY, [])
-    return data if isinstance(data, list) else []
+    if not isinstance(data, list):
+        return []
+    if FALCON_PAPER_EPOCH_CONFIGURED:
+        return _falcon_paper_epoch_history_rows(TRADES_KEY, data) or []
+    return data
 
 
 def falcon_project_manual_close_outcome(outcome):
@@ -1433,6 +1892,30 @@ def falcon_project_manual_close_outcome(outcome):
             "projection_pending": True,
             "no_order_sent": True,
         }
+
+    epoch_id = None
+    if globals().get("FALCON_PAPER_EPOCH_CONFIGURED") is True:
+        epoch_context = globals().get("FALCON_PAPER_EPOCH_CONTEXT")
+        epoch_id = getattr(epoch_context, "epoch_id", None)
+        if (
+            not isinstance(epoch_id, str)
+            or not epoch_id.strip()
+            or row.get("paper_epoch_id") != epoch_id
+            or str(row.get("execution_mode") or row.get("mode") or "")
+            .strip()
+            .upper()
+            != "PAPER"
+        ):
+            HEALTH["falcon_paper_epoch_routing_status"] = (
+                "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
+            )
+            return {
+                "ok": False,
+                "status": "FALCON_PAPER_EPOCH_OUTCOME_IDENTITY_REQUIRED",
+                "projection_pending": True,
+                "outcome_id": outcome_id,
+                "no_order_sent": True,
+            }
 
     try:
         with manual_close_outcome_projection_lock:
@@ -1492,6 +1975,9 @@ def falcon_project_manual_close_outcome(outcome):
                 "learning_eligible": bool(row.get("learning_eligible", True)),
                 "manual_close_outcome_projection": True,
             }
+            if epoch_id is not None:
+                projection["execution_mode"] = "PAPER"
+                projection["paper_epoch_id"] = epoch_id
             trades.append(projection)
             if len(trades) > 5000:
                 trades = trades[-5000:]
@@ -1536,12 +2022,101 @@ def falcon_project_manual_close_outcome(outcome):
 
 def get_signals():
     data = redis_get_json(SIGNALS_KEY, [])
-    return data if isinstance(data, list) else []
+    if not isinstance(data, list):
+        return []
+    if FALCON_PAPER_EPOCH_CONFIGURED:
+        return _falcon_paper_epoch_history_rows(SIGNALS_KEY, data) or []
+    return data
+
+
+def _falcon_paper_epoch_history_rows(key, rows):
+    """Return only history owned by the configured PAPER epoch; invalid rows quarantine the store."""
+    epoch_id = getattr(FALCON_PAPER_EPOCH_CONTEXT, "epoch_id", None)
+    suffix = (
+        "signals" if key == SIGNALS_KEY
+        else "trades" if key == TRADES_KEY
+        else None
+    )
+    if (
+        not isinstance(epoch_id, str)
+        or not epoch_id.strip()
+        or suffix is None
+        or key != f"falcon:paper_epochs:{epoch_id}:{suffix}"
+        or not isinstance(rows, list)
+    ):
+        HEALTH["falcon_paper_epoch_routing_status"] = (
+            "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID"
+        )
+        return None
+    valid = [
+        row
+        for row in rows
+        if isinstance(row, dict)
+        and str(row.get("execution_mode") or row.get("mode") or "")
+        .strip()
+        .upper()
+        == "PAPER"
+        and row.get("paper_epoch_id") == epoch_id
+    ]
+    HEALTH["falcon_paper_epoch_routing_status"] = (
+        "CONFIGURED" if len(valid) == len(rows)
+        else "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
+    )
+    return valid
 
 
 def get_events():
-    data = redis_get_json(EVENTS_KEY, [])
-    return data if isinstance(data, list) else []
+    global_events = redis_get_json(FALCON_PAPER_GLOBAL_EVENTS_KEY, [])
+    if not isinstance(global_events, list):
+        global_events = []
+    if not FALCON_PAPER_EPOCH_CONFIGURED:
+        return global_events
+
+    # Preserve global non-PAPER incident events while quarantining legacy
+    # PAPER history from the new epoch's view.
+    global_nonpaper = [
+        event
+        for event in global_events
+        if isinstance(event, dict)
+        and str(
+            event.get("execution_mode") or event.get("mode") or ""
+        ).strip().upper()
+        not in {"", "PAPER"}
+    ]
+    epoch_id = getattr(FALCON_PAPER_EPOCH_CONTEXT, "epoch_id", None)
+    if not isinstance(epoch_id, str) or not epoch_id.strip():
+        HEALTH["falcon_paper_epoch_routing_status"] = (
+            "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID"
+        )
+        return global_nonpaper
+    epoch_events_key = FALCON_PAPER_EPOCH_EVENTS_KEY
+    if (
+        not isinstance(epoch_events_key, str)
+        or not epoch_events_key.startswith(f"falcon:paper_epochs:{epoch_id}:")
+    ):
+        HEALTH["falcon_paper_epoch_routing_status"] = (
+            "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID"
+        )
+        return global_nonpaper
+    epoch_events = redis_get_json(epoch_events_key, [])
+    if not isinstance(epoch_events, list):
+        HEALTH["falcon_paper_epoch_routing_status"] = (
+            "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
+        )
+        return global_nonpaper
+    valid_epoch_events = [
+        event
+        for event in epoch_events
+        if isinstance(event, dict)
+        and _falcon_event_mode(event) == "PAPER"
+        and event.get("paper_epoch_id") == epoch_id
+    ]
+    HEALTH["falcon_paper_epoch_routing_status"] = (
+        "CONFIGURED"
+        if len(valid_epoch_events) == len(epoch_events)
+        else "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
+    )
+    return global_nonpaper + valid_epoch_events
 
 
 def get_last_candles_by_symbol():
@@ -1664,6 +2239,15 @@ def falcon_history_payload(pos, event=None, extra=None):
 
 
 def falcon_log_super_history(global_event_type, pos, event=None, extra=None):
+    if FALCON_PAPER_EPOCH_CONFIGURED and _falcon_event_mode(
+        event if isinstance(event, dict) else pos
+    ) == "PAPER":
+        # Global Super History has no epoch partition yet. Keep PAPER epoch
+        # events in the epoch Redis stream and do not mix them into legacy files.
+        HEALTH["falcon_paper_epoch_routing_status"] = (
+            "FALCON_PAPER_EPOCH_HISTORY_ROUTING_INCOMPLETE"
+        )
+        return None
     if super_history is None:
         return None
     try:
@@ -1701,6 +2285,34 @@ def record_event(event_type, pos, extra=None):
     }
     if extra:
         event.update(extra)
+
+    # The event's execution mode is owned by its position/runtime, not by
+    # caller-provided descriptive fields in ``extra``.
+    position_mode = str(
+        pos.get("execution_mode") or FALCON_MODE or ""
+    ).strip().upper()
+    event["execution_mode"] = position_mode
+
+    if FALCON_PAPER_EPOCH_CONFIGURED and position_mode == "PAPER":
+        epoch_id = getattr(FALCON_PAPER_EPOCH_CONTEXT, "epoch_id", None)
+        if not isinstance(epoch_id, str) or not epoch_id.strip():
+            HEALTH["falcon_paper_epoch_routing_status"] = (
+                "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID"
+            )
+            return event
+        position_epoch_id = pos.get("paper_epoch_id")
+        if position_epoch_id not in (None, "", epoch_id):
+            HEALTH["falcon_paper_epoch_routing_status"] = (
+                "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
+            )
+            return event
+        supplied_epoch_id = event.get("paper_epoch_id")
+        if supplied_epoch_id not in (None, "", epoch_id):
+            HEALTH["falcon_paper_epoch_routing_status"] = (
+                "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
+            )
+            return event
+        event["paper_epoch_id"] = epoch_id
 
     if cq_framework is not None:
         try:
@@ -2136,6 +2748,78 @@ def has_open_position_for_symbol(positions, symbol, setup=None, side=None):
 
 def had_trade_today(symbol, ny_date):
     if not ONE_TRADE_PER_SYMBOL_PER_DAY:
+        return False
+    if (
+        globals().get("FALCON_PAPER_EPOCH_CONFIGURED") is True
+        and str(globals().get("FALCON_MODE") or "").strip().upper() == "PAPER"
+    ):
+        reader = globals().get("get_falcon_paper_epoch_state")
+        if not callable(reader):
+            try:
+                from paper_executor_integrated import get_falcon_paper_epoch_state
+            except Exception as exc:
+                raise RuntimeError(
+                    "FALCON_PAPER_EPOCH_STATE_READER_UNAVAILABLE"
+                ) from exc
+            reader = get_falcon_paper_epoch_state
+        try:
+            state = reader()
+        except Exception as exc:
+            raise RuntimeError("FALCON_PAPER_EPOCH_STATE_READ_FAILED") from exc
+        context = globals().get("FALCON_PAPER_EPOCH_CONTEXT")
+        epoch_id = getattr(context, "epoch_id", None)
+        positions = state.get("positions") if isinstance(state, dict) else None
+        if (
+            not isinstance(state, dict)
+            or state.get("ok") is not True
+            or state.get("falcon_paper_epoch_id") != epoch_id
+            or not isinstance(epoch_id, str)
+            or not isinstance(positions, list)
+        ):
+            raise RuntimeError("FALCON_PAPER_EPOCH_STATE_UNAVAILABLE")
+        wanted_symbol = str(symbol or "").strip().upper()
+        if not wanted_symbol or not isinstance(ny_date, str) or not ny_date:
+            raise RuntimeError("FALCON_PAPER_EPOCH_SIGNAL_DATE_INVALID")
+        try:
+            if datetime.strptime(ny_date, "%Y-%m-%d").strftime("%Y-%m-%d") != ny_date:
+                raise ValueError("invalid NY date")
+        except ValueError as exc:
+            raise RuntimeError("FALCON_PAPER_EPOCH_SIGNAL_DATE_INVALID") from exc
+        for position in positions:
+            if not isinstance(position, dict):
+                raise RuntimeError("FALCON_PAPER_EPOCH_POSITION_INVALID")
+            if (
+                str(position.get("bot") or "").strip().upper() != "FALCON"
+                or str(position.get("mode") or "").strip().upper() != "PAPER"
+                or position.get("paper_epoch_id") != epoch_id
+            ):
+                raise RuntimeError("FALCON_PAPER_EPOCH_POSITION_OWNERSHIP_INVALID")
+            position_symbol = str(position.get("symbol") or "").strip().upper()
+            position_date = position.get("ny_date")
+            if not position_date:
+                raw_plan = position.get("raw_plan")
+                raw_payload = (
+                    raw_plan.get("payload") if isinstance(raw_plan, dict) else None
+                )
+                position_date = (
+                    raw_payload.get("ny_date")
+                    if isinstance(raw_payload, dict)
+                    else None
+                )
+            if not position_symbol or not isinstance(position_date, str) or not position_date:
+                raise RuntimeError("FALCON_PAPER_EPOCH_POSITION_IDENTITY_INVALID")
+            try:
+                if (
+                    datetime.strptime(position_date, "%Y-%m-%d").strftime("%Y-%m-%d")
+                    != position_date
+                ):
+                    raise ValueError("invalid persisted NY date")
+            except ValueError as exc:
+                raise RuntimeError(
+                    "FALCON_PAPER_EPOCH_POSITION_IDENTITY_INVALID"
+                ) from exc
+            if position_symbol == wanted_symbol and position_date == ny_date:
+                return True
         return False
     for s in get_signals():
         if s.get("symbol") == symbol and s.get("ny_date") == ny_date:
@@ -4961,9 +5645,46 @@ def execute_signal_if_allowed(sig, positions=None):
     Em VERIFY: monta payload/quantidade em DRY_RUN, mas não envia ordem.
     Em LIVE: envia automaticamente se ENABLE_REAL_TRADING=true, Central ALLOW e broker carregado.
     """
-    positions = positions if positions is not None else get_positions()
     mode = FALCON_MODE
     sig["execution_mode"] = mode
+    if (
+        mode == "PAPER"
+        and globals().get("FALCON_PAPER_EPOCH_CONFIGURED") is True
+    ):
+        epoch_context = globals().get("FALCON_PAPER_EPOCH_CONTEXT")
+        if epoch_context is None:
+            signal_epoch_gate = {
+                "ok": False,
+                "status": "FALCON_PAPER_EPOCH_CONTEXT_UNAVAILABLE",
+            }
+        else:
+            signal_epoch_gate = validate_falcon_signal_epoch_freshness(
+                sig,
+                getattr(epoch_context, "signal_candle_cutoff_ms", None),
+            )
+        status = (
+            "FALCON_PAPER_EPOCH_RUNTIME_INTEGRATION_INCOMPLETE"
+            if signal_epoch_gate.get("ok") is True
+            else signal_epoch_gate.get("status")
+        )
+        decision = {
+            "allowed": False,
+            "decision": "DENY",
+            "status": status,
+            "reasons": [
+                signal_epoch_gate.get("status"),
+                "FALCON_PAPER_EPOCH_REQUIRES_COHERENT_STATE_ROUTING",
+            ],
+            "signal_epoch_gate": signal_epoch_gate,
+            "warnings": [],
+            "sent": False,
+            "send_attempted": False,
+            "reconciliation_required": True,
+        }
+        sig["execution_decision"] = decision
+        HEALTH["last_execution_decision"] = decision
+        return False, decision
+    positions = positions if positions is not None else get_positions()
     paper_latch_reader = globals().get(
         "falcon_paper_persistence_reconciliation_required"
     )
@@ -5854,6 +6575,402 @@ def _falcon_process_entry_signal(sig, positions):
     return allowed, decision
 
 
+def _falcon_process_paper_epoch_entry(sig, positions):
+    """Submit one fresh Falcon signal to the isolated PAPER executor ledger.
+
+    This path deliberately does not call the legacy Redis/Registry accepted-
+    signal writer. It remains unavailable until the integrated health contract
+    explicitly reports end-to-end epoch readiness.
+    """
+    context = globals().get("FALCON_PAPER_EPOCH_CONTEXT")
+    if (
+        globals().get("FALCON_PAPER_EPOCH_CONFIGURED") is not True
+        or context is None
+        or str(FALCON_MODE or "").strip().upper() != "PAPER"
+    ):
+        return False, {
+            "allowed": False,
+            "decision": "DENY",
+            "status": "FALCON_PAPER_EPOCH_CONTEXT_UNAVAILABLE",
+            "reasons": ["FALCON_PAPER_EPOCH_CONTEXT_UNAVAILABLE"],
+            "warnings": [],
+            "sent": False,
+            "send_attempted": False,
+            "exchange_executor_called": False,
+        }
+
+    health_reader = globals().get("paper_integrated_health")
+    positions_reader = globals().get("get_falcon_paper_epoch_positions") or globals().get(
+        "get_paper_integrated_open_positions"
+    )
+    paper_executor = globals().get("execute_paper_from_engine")
+    plan_builder = globals().get("build_falcon_paper_epoch_plan")
+    if not all(callable(item) for item in (
+        health_reader, positions_reader, paper_executor, plan_builder
+    )):
+        try:
+            from paper_executor_integrated import (
+                execute_paper_from_engine,
+                get_falcon_paper_epoch_positions,
+                paper_integrated_health,
+            )
+            from falcon_paper_epoch_sizing import build_falcon_paper_epoch_plan
+        except Exception as exc:
+            status = f"FALCON_PAPER_EPOCH_ENTRY_IMPORT_FAILED:{type(exc).__name__}"
+            HEALTH["last_warning"] = status
+            return False, {
+                "allowed": False,
+                "decision": "DENY",
+                "status": status,
+                "reasons": [status],
+                "warnings": [],
+                "sent": False,
+                "send_attempted": False,
+                "exchange_executor_called": False,
+            }
+        health_reader = paper_integrated_health
+        positions_reader = get_falcon_paper_epoch_positions
+        paper_executor = execute_paper_from_engine
+        plan_builder = build_falcon_paper_epoch_plan
+
+    try:
+        health = health_reader()
+    except Exception as exc:
+        health = None
+        health_error = type(exc).__name__
+    else:
+        health_error = None
+    if (
+        not isinstance(health, dict)
+        or health.get("falcon_paper_epoch_admission_ready") is not True
+        or health.get("falcon_paper_epoch_runtime_integration_ready") is not True
+        or health.get("falcon_paper_epoch_id") != getattr(context, "epoch_id", None)
+        or health.get("data_mount_verified") is not True
+        or health.get("falcon_paper_epoch_persistence_state_ready") is not True
+        or health.get("falcon_paper_epoch_persistence_state_status")
+        != "FALCON_PAPER_EPOCH_STATE_READY"
+    ):
+        status = (
+            health.get("falcon_paper_epoch_runtime_integration_status")
+            or health.get("falcon_paper_epoch_admission_status")
+            if isinstance(health, dict)
+            else None
+        ) or (
+            f"FALCON_PAPER_EPOCH_HEALTH_READ_FAILED:{health_error}"
+            if health_error
+            else "FALCON_PAPER_EPOCH_RUNTIME_INTEGRATION_INCOMPLETE"
+        )
+        HEALTH["falcon_paper_epoch_runtime_integration_ready"] = False
+        HEALTH["falcon_paper_epoch_runtime_integration_status"] = status
+        return False, {
+            "allowed": False,
+            "decision": "DENY",
+            "status": status,
+            "reasons": [status],
+            "warnings": [],
+            "sent": False,
+            "send_attempted": False,
+            "exchange_executor_called": False,
+        }
+
+    try:
+        snapshot = positions_reader()
+    except Exception as exc:
+        snapshot = None
+        snapshot_error = type(exc).__name__
+    else:
+        snapshot_error = None
+    current = snapshot.get("positions") if isinstance(snapshot, dict) else None
+    if (
+        not isinstance(snapshot, dict)
+        or snapshot.get("ok") is not True
+        or not isinstance(current, list)
+    ):
+        status = (
+            snapshot.get("status") if isinstance(snapshot, dict) else None
+        ) or (
+            f"FALCON_PAPER_EPOCH_POSITIONS_READ_FAILED:{snapshot_error}"
+            if snapshot_error
+            else "FALCON_PAPER_EPOCH_POSITIONS_UNAVAILABLE"
+        )
+        return False, {
+            "allowed": False,
+            "decision": "DENY",
+            "status": status,
+            "reasons": [status],
+            "warnings": [],
+            "sent": False,
+            "send_attempted": False,
+            "exchange_executor_called": False,
+        }
+
+    latest_positions = {}
+    for position in current:
+        if (
+            not isinstance(position, dict)
+            or position.get("status") != "OPEN"
+            or str(position.get("mode") or "").strip().upper() != "PAPER"
+        ):
+            return False, {
+                "allowed": False,
+                "decision": "DENY",
+                "status": "PAPER_STATE_FILES_INVALID",
+                "reasons": ["PAPER_STATE_FILES_INVALID"],
+                "warnings": [],
+                "sent": False,
+                "send_attempted": False,
+                "exchange_executor_called": False,
+            }
+        bot = str(position.get("bot") or "").strip().upper()
+        if bot == "FALCON" and (
+            str(position.get("mode") or "").strip().upper() != "PAPER"
+            or position.get("paper_epoch_id") != getattr(context, "epoch_id", None)
+        ):
+            return False, {
+                "allowed": False,
+                "decision": "DENY",
+                "status": "FALCON_PAPER_EPOCH_POSITION_OWNERSHIP_INVALID",
+                "reasons": ["FALCON_PAPER_EPOCH_POSITION_OWNERSHIP_INVALID"],
+                "warnings": [],
+                "sent": False,
+                "send_attempted": False,
+                "exchange_executor_called": False,
+            }
+        trade_id = str(position.get("trade_id") or "").strip()
+        if not trade_id or trade_id in latest_positions:
+            return False, {
+                "allowed": False,
+                "decision": "DENY",
+                "status": "PAPER_STATE_FILES_INVALID",
+                "reasons": ["PAPER_STATE_FILES_INVALID"],
+                "warnings": [],
+                "sent": False,
+                "send_attempted": False,
+                "exchange_executor_called": False,
+            }
+        latest_positions[trade_id] = position
+    if isinstance(positions, dict):
+        positions.clear()
+        positions.update(latest_positions)
+
+    symbol = sig.get("symbol")
+    setup = sig.get("setup")
+    side = sig.get("side")
+    if falcon_open_position_count_for_runtime(latest_positions) >= MAX_OPEN_POSITIONS:
+        reason = "FALCON_MAX_OPEN_POSITIONS_REACHED"
+    elif has_open_position_for_symbol(latest_positions, symbol, setup, side):
+        reason = "FALCON_POSITION_ALREADY_OPEN"
+    elif had_trade_today(symbol, sig.get("ny_date")):
+        reason = "FALCON_DAILY_TRADE_ALREADY_RECORDED"
+    else:
+        reason = None
+    if reason is not None:
+        decision = {
+            "allowed": False,
+            "decision": "DENY",
+            "status": "FALCON_PAPER_ADMISSION_STATE_CHANGED",
+            "reasons": [reason],
+            "warnings": [],
+            "sent": False,
+            "send_attempted": False,
+            "exchange_executor_called": False,
+        }
+        sig["execution_decision"] = decision
+        HEALTH["last_execution_decision"] = decision
+        return False, decision
+
+    try:
+        plan = plan_builder(
+            sig,
+            paper_epoch_id=getattr(context, "epoch_id", None),
+            signal_candle_cutoff_ms=getattr(
+                context, "signal_candle_cutoff_ms", None
+            ),
+        )
+    except Exception as exc:
+        status = str(exc)[:160] or "FALCON_PAPER_EPOCH_PLAN_INVALID"
+        decision = {
+            "allowed": False,
+            "decision": "DENY",
+            "status": status,
+            "reasons": [status],
+            "warnings": [],
+            "sent": False,
+            "send_attempted": False,
+            "exchange_executor_called": False,
+        }
+        sig["execution_decision"] = decision
+        HEALTH["last_execution_decision"] = decision
+        return False, decision
+
+    try:
+        result = paper_executor({"plan": plan})
+    except Exception as exc:
+        result = None
+        executor_error = type(exc).__name__
+    else:
+        executor_error = None
+    payload = result.get("payload") if isinstance(result, dict) else None
+    position = payload.get("position") if isinstance(payload, dict) else None
+    if (
+        not isinstance(result, dict)
+        or result.get("ok") is not True
+        or not isinstance(payload, dict)
+        or payload.get("status") != "PAPER_OPENED"
+        or not isinstance(position, dict)
+        or not str(position.get("trade_id") or "").strip()
+        or position.get("bot") != "FALCON"
+        or position.get("mode") != "PAPER"
+        or position.get("paper_epoch_id") != getattr(context, "epoch_id", None)
+        or position.get("idempotency_key") != plan.get("idempotency_key")
+        or position.get("requested_qty") != plan.get("requested_qty")
+        or position.get("capital_allocated") != plan.get("capital_allocated")
+        or position.get("exchange_executor_called") is not False
+        or position.get("real_exchange_order_id") is not None
+    ):
+        status = (
+            payload.get("status") if isinstance(payload, dict) else None
+        ) or (
+            f"FALCON_PAPER_EPOCH_EXECUTOR_FAILED:{executor_error}"
+            if executor_error
+            else "FALCON_PAPER_EPOCH_EXECUTOR_RESULT_INVALID"
+        )
+        decision = {
+            "allowed": False,
+            "decision": "DENY",
+            "status": status,
+            "reasons": [status],
+            "warnings": [],
+            "sent": False,
+            "send_attempted": False,
+            "exchange_executor_called": False,
+            "paper_executor_called": True,
+        }
+        sig["execution_decision"] = decision
+        HEALTH["last_execution_decision"] = decision
+        return False, decision
+
+    # The file ledger is authoritative for idempotency/management. Redis is
+    # only a derived scanner history; if its write fails, latch the epoch so
+    # a restart cannot silently bypass the daily-trade guard.
+    signal_row = dict(sig)
+    signal_row["execution_mode"] = "PAPER"
+    signal_row["paper_epoch_id"] = context.epoch_id
+    signal_row["paper_executor_trade_id"] = position.get("trade_id")
+    try:
+        signals_persisted = redis_list_append(SIGNALS_KEY, signal_row)
+    except Exception:
+        signals_persisted = False
+    if signals_persisted is not True:
+        latch_writer = globals().get("falcon_persist_paper_persistence_latch")
+        if callable(latch_writer):
+            try:
+                latch_writer("FALCON_EPOCH_SIGNAL_HISTORY_WRITE_FAILED", signal=sig)
+            except Exception:
+                pass
+        HEALTH["falcon_paper_persistence_reconciliation_required"] = True
+        decision = {
+            "allowed": False,
+            "decision": "DENY",
+            "status": "FALCON_PAPER_EPOCH_SIGNAL_HISTORY_WRITE_FAILED",
+            "reasons": ["FALCON_PAPER_EPOCH_SIGNAL_HISTORY_WRITE_FAILED"],
+            "warnings": ["posição PAPER já persistida no ledger da epoch"],
+            "sent": False,
+            "send_attempted": False,
+            "exchange_executor_called": False,
+            "paper_executor_called": True,
+            "reconciliation_required": True,
+            "trade_id": position.get("trade_id"),
+        }
+        sig["execution_decision"] = decision
+        HEALTH["last_execution_decision"] = decision
+        HEALTH["last_warning"] = decision["status"]
+        return False, decision
+
+    sig["execution_mode"] = "PAPER"
+    sig["trade_id"] = position.get("trade_id")
+    sig["paper_epoch_id"] = context.epoch_id
+    if isinstance(positions, dict):
+        positions[str(position["trade_id"])] = position
+    decision = {
+        "allowed": True,
+        "decision": "PAPER_ACCEPTED",
+        "status": "PAPER_OPENED",
+        "reasons": [],
+        "warnings": list(payload.get("warnings") or []),
+        "sent": False,
+        "send_attempted": False,
+        "exchange_executor_called": False,
+        "paper_executor_called": True,
+        "trade_id": position.get("trade_id"),
+        "idempotency_key": position.get("idempotency_key"),
+        "paper_notional_usdt": position.get("capital_allocated"),
+    }
+    sig["execution_decision"] = decision
+    HEALTH["last_execution_decision"] = decision
+    try:
+        record_event(
+            "SIGNAL",
+            sig,
+            {
+                "entry": sig.get("entry"),
+                "stop": sig.get("stop"),
+                "tp50": sig.get("tp50"),
+                "execution_decision": decision,
+                "paper_epoch_id": context.epoch_id,
+                "paper_executor_trade_id": position.get("trade_id"),
+            },
+        )
+    except Exception:
+        HEALTH["falcon_paper_epoch_event_projection_status"] = (
+            "FALCON_PAPER_EPOCH_EVENT_PROJECTION_FAILED"
+        )
+    funnel_inc("sinais_enviados")
+    safe_send_telegram(
+        signal_message(sig), event_type="PAPER_NOTIFICATION", mode="PAPER"
+    )
+    return True, decision
+
+
+def _falcon_process_paper_entry_serialized(sig, positions):
+    """Refresh and serialize one PAPER admission against the management worker."""
+    if not isinstance(positions, dict):
+        positions = {}
+    with position_mutation_lock:
+        if globals().get("FALCON_PAPER_EPOCH_CONFIGURED") is True:
+            return _falcon_process_paper_epoch_entry(sig, positions)
+
+        latest_positions = get_positions()
+        positions.clear()
+        positions.update(latest_positions)
+
+        symbol = sig.get("symbol")
+        setup = sig.get("setup")
+        side = sig.get("side")
+        if falcon_open_position_count_for_runtime(positions) >= MAX_OPEN_POSITIONS:
+            reason = "FALCON_MAX_OPEN_POSITIONS_REACHED"
+        elif has_open_position_for_symbol(positions, symbol, setup, side):
+            reason = "FALCON_POSITION_ALREADY_OPEN"
+        elif had_trade_today(symbol, sig.get("ny_date")):
+            reason = "FALCON_DAILY_TRADE_ALREADY_RECORDED"
+        else:
+            return _falcon_process_entry_signal(sig, positions)
+
+        decision = {
+            "allowed": False,
+            "decision": "DENY",
+            "status": "FALCON_PAPER_ADMISSION_STATE_CHANGED",
+            "reasons": [reason],
+            "warnings": [],
+            "sent": False,
+            "send_attempted": False,
+            "reconciliation_required": False,
+        }
+        sig["execution_decision"] = decision
+        HEALTH["last_execution_decision"] = decision
+        return False, decision
+
+
 def scanner_loop():
     started = time.time()
 
@@ -5905,7 +7022,14 @@ def scanner_loop():
                     if time.time() - started < STARTUP_GUARD_SECONDS:
                         continue
 
-                    execution_allowed, execution_decision = _falcon_process_entry_signal(sig, positions)
+                    if str(FALCON_MODE or "").upper() == "PAPER":
+                        execution_allowed, execution_decision = (
+                            _falcon_process_paper_entry_serialized(sig, positions)
+                        )
+                    else:
+                        execution_allowed, execution_decision = (
+                            _falcon_process_entry_signal(sig, positions)
+                        )
                     if not execution_allowed:
                         funnel_inc("reprovados_risco")
                         HEALTH["last_warning"] = "execução bloqueada: " + "; ".join([str(x) for x in execution_decision.get("reasons", [])[:3]])
@@ -5980,6 +7104,18 @@ def calc_chandelier_stop(pos):
 
 
 def close_position(pid, pos, exit_price, reason):
+    if (
+        globals().get("FALCON_PAPER_EPOCH_CONFIGURED") is True
+        and str(globals().get("FALCON_MODE") or "PAPER").upper() == "PAPER"
+    ):
+        HEALTH["falcon_legacy_close_blocked"] = True
+        HEALTH["last_warning"] = "FALCON_PAPER_EPOCH_REQUIRES_INTEGRATED_LIFECYCLE"
+        return {
+            "closed": False,
+            "status": "FALCON_PAPER_EPOCH_REQUIRES_INTEGRATED_LIFECYCLE",
+            "no_order_sent": True,
+            "registry_write_attempted": False,
+        }
     entry = safe_float(pos["entry"])
     initial_stop = safe_float(pos.get("initial_stop", pos["stop"]))
     side = pos["side"]
@@ -6000,13 +7136,65 @@ def close_position(pid, pos, exit_price, reason):
         "giveback_r": giveback_r,
     })
 
-    close_falcon_trade_registry(
+    registry_close = close_falcon_trade_registry(
         trade,
         exit_price=exit_price,
         result_pct=result_pct,
         result_r=result_r,
         reason=reason,
     )
+
+    if not (isinstance(registry_close, dict) and registry_close.get("ok") is True):
+        execution_mode = str(
+            pos.get("execution_mode") or FALCON_MODE or ""
+        ).strip().upper()
+        if execution_mode == "PAPER":
+            pos["falcon_persistence_failure_components"] = ["REGISTRY_SYNC_FAILED"]
+            HEALTH["falcon_paper_persistence_reconciliation_required"] = True
+            HEALTH["falcon_paper_persistence_latch_status"] = (
+                "CLOSE_REGISTRY_WRITE_FAILED"
+            )
+            latch_writer = globals().get("falcon_persist_paper_persistence_latch")
+            try:
+                latch_result = (
+                    latch_writer(
+                        "FALCON_PAPER_CLOSE_REGISTRY_PERSISTENCE_REQUIRED",
+                        signal=pos,
+                    )
+                    if callable(latch_writer)
+                    else {"ok": False, "status": "PAPER_PERSISTENCE_LATCH_WRITER_UNAVAILABLE"}
+                )
+            except Exception as exc:
+                latch_result = {
+                    "ok": False,
+                    "status": f"PAPER_PERSISTENCE_LATCH_WRITE_FAILED:{type(exc).__name__}",
+                }
+            HEALTH["last_warning"] = (
+                "FALCON_PAPER_CLOSE_REGISTRY_PERSISTENCE_REQUIRED"
+            )
+            return {
+                "closed": False,
+                "status": "FALCON_PAPER_CLOSE_REGISTRY_PERSISTENCE_REQUIRED",
+                "latch_status": (
+                    latch_result.get("status")
+                    if isinstance(latch_result, dict)
+                    else "PAPER_PERSISTENCE_LATCH_RESULT_INVALID"
+                ),
+            }
+
+        # A confirmed broker close with an unconfirmed Registry write is not a
+        # completed lifecycle. Preserve the position projection for explicit
+        # reconciliation and keep LIVE admission/management closed.
+        HEALTH["falcon_live_entries_locked"] = True
+        HEALTH["falcon_live_management_reconciliation_ready"] = False
+        HEALTH["last_real_management_error"] = (
+            "FALCON_LIVE_CLOSE_REGISTRY_PERSISTENCE_REQUIRED"
+        )
+        HEALTH["last_warning"] = "FALCON_LIVE_CLOSE_REGISTRY_PERSISTENCE_REQUIRED"
+        return {
+            "closed": False,
+            "status": "FALCON_LIVE_CLOSE_REGISTRY_PERSISTENCE_REQUIRED",
+        }
 
     redis_list_append(TRADES_KEY, trade)
     record_event(reason, trade, {"exit_price": exit_price, "result_pct": result_pct, "result_r": result_r})
@@ -6054,7 +7242,10 @@ def management_loop():
 
                 stopped = (side == "LONG" and price <= stop) or (side == "SHORT" and price >= stop)
                 if stopped:
-                    close_position(pid, pos, stop, "STOP")
+                    close_result = close_position(pid, pos, stop, "STOP")
+                    if isinstance(close_result, dict) and close_result.get("closed") is False:
+                        positions[pid] = pos
+                        continue
                     closed_pids.append(pid)
                     changed = True
                     continue
@@ -6311,6 +7502,11 @@ def build_summary(period_name, trades, period_signals_override=None):
 
 
 def maybe_send_daily_summary():
+    if FALCON_PAPER_EPOCH_CONFIGURED and FALCON_PAPER_EPOCH_CONTEXT is None:
+        HEALTH["falcon_paper_epoch_routing_status"] = (
+            "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID"
+        )
+        return
     if not CENTRAL_AUTO_DAILY_SUMMARIES_ENABLED:
         return
     now = agora_sp()
@@ -6324,6 +7520,11 @@ def maybe_send_daily_summary():
 
 
 def maybe_send_monthly_summary():
+    if FALCON_PAPER_EPOCH_CONFIGURED and FALCON_PAPER_EPOCH_CONTEXT is None:
+        HEALTH["falcon_paper_epoch_routing_status"] = (
+            "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID"
+        )
+        return
     now = agora_sp()
     if now.day != MONTHLY_SUMMARY_DAY or now.hour != MONTHLY_SUMMARY_HOUR or now.minute < MONTHLY_SUMMARY_MINUTE:
         return
@@ -7908,6 +9109,18 @@ def falcon_clear_management_alert(pos=None, position_id=None, reason=None):
 
 def falcon_reconcile_remove_position(position_id=None, order_id=None, client_order_id=None, lifecycle_id=None, trade_id=None):
     """Remove one exact Central-only position without Broker, PnL, Telegram or close logic."""
+    if (
+        globals().get("FALCON_PAPER_EPOCH_CONFIGURED") is True
+        and str(globals().get("FALCON_MODE") or "PAPER").upper() == "PAPER"
+    ):
+        HEALTH["falcon_legacy_reconcile_remove_blocked"] = True
+        return {
+            "ok": False,
+            "status": "FALCON_PAPER_EPOCH_REQUIRES_INTEGRATED_LIFECYCLE",
+            "removed": False,
+            "no_order_sent": True,
+            "position_write_attempted": False,
+        }
     requested = {
         "order_id": str(order_id).strip() if order_id not in (None, "") else None,
         "client_order_id": str(client_order_id).strip() if client_order_id not in (None, "") else None,
@@ -13917,7 +15130,20 @@ def falcon_handle_live_stop_cross(pid, pos, price, force_fail_safe=False, verifi
         stop_fill = _falcon_confirmed_stop_fill_evidence(pos, pid, order_snapshot, remaining_expected)
         if stop_fill.get("confirmed"):
             HEALTH["last_live_stop_status"] = "BROKER_STOP_CONFIRMED_POSITION_CLOSED"
-            close_position(pid, pos, stop_fill.get("average"), "STOP_BROKER_CONFIRMED")
+            close_result = close_position(
+                pid, pos, stop_fill.get("average"), "STOP_BROKER_CONFIRMED"
+            )
+            if isinstance(close_result, dict) and close_result.get("closed") is False:
+                HEALTH["falcon_live_management_reconciliation_ready"] = False
+                return {
+                    "closed": False,
+                    "status": close_result.get("status")
+                    or "FALCON_LIVE_CLOSE_REGISTRY_PERSISTENCE_REQUIRED",
+                    "broker_position_closed": True,
+                    "reconciliation_required": True,
+                    "snapshot": snapshot,
+                    "order_snapshot": order_snapshot,
+                }
             return {"closed": True, "status": "BROKER_STOP_CONFIRMED_POSITION_CLOSED", "snapshot": snapshot, "order_snapshot": order_snapshot}
         verification = falcon_verify_live_disaster_stop(pos, force=True)
         HEALTH["last_live_stop_status"] = verification.get("status")
@@ -14034,7 +15260,22 @@ def falcon_handle_live_stop_cross(pid, pos, price, force_fail_safe=False, verifi
         if final_stop_fill.get("confirmed"):
             lifecycle_lock_release = release_lifecycle_lock_before_send()
             HEALTH["last_live_stop_status"] = "BROKER_STOP_CONFIRMED_AFTER_CANCEL_RACE"
-            close_position(pid, pos, final_stop_fill.get("average"), "STOP_BROKER_CONFIRMED")
+            close_result = close_position(
+                pid, pos, final_stop_fill.get("average"), "STOP_BROKER_CONFIRMED"
+            )
+            if isinstance(close_result, dict) and close_result.get("closed") is False:
+                HEALTH["falcon_live_management_reconciliation_ready"] = False
+                return {
+                    "closed": False,
+                    "status": close_result.get("status")
+                    or "FALCON_LIVE_CLOSE_REGISTRY_PERSISTENCE_REQUIRED",
+                    "broker_position_closed": True,
+                    "reconciliation_required": True,
+                    "cancel_stop": cancel_result,
+                    "snapshot": post_cancel_snapshot,
+                    "order_snapshot": final_order_snapshot,
+                    "lifecycle_lock_release": lifecycle_lock_release,
+                }
             return {"closed": True, "status": "BROKER_STOP_CONFIRMED_AFTER_CANCEL_RACE", "cancel_stop": cancel_result, "snapshot": post_cancel_snapshot, "order_snapshot": final_order_snapshot, "lifecycle_lock_release": lifecycle_lock_release}
         verification = falcon_verify_live_disaster_stop(pos, force=True)
         lifecycle_lock_release = release_lifecycle_lock_before_send()
@@ -14107,7 +15348,19 @@ def falcon_handle_live_stop_cross(pid, pos, price, force_fail_safe=False, verifi
     if failsafe_projection.get("confirmed") is True:
         exit_price = safe_float(failsafe_projection.get("average"), price)
         HEALTH["last_live_stop_status"] = "STOP_FAILSAFE_MARKET_CONFIRMED"
-        close_position(pid, pos, exit_price, "STOP_FAILSAFE_MARKET")
+        close_result = close_position(pid, pos, exit_price, "STOP_FAILSAFE_MARKET")
+        if isinstance(close_result, dict) and close_result.get("closed") is False:
+            HEALTH["falcon_live_management_reconciliation_ready"] = False
+            return {
+                "closed": False,
+                "status": close_result.get("status")
+                or "FALCON_LIVE_CLOSE_REGISTRY_PERSISTENCE_REQUIRED",
+                "broker_position_closed": True,
+                "reconciliation_required": True,
+                "cancel_stop": cancel_result,
+                "failsafe": failsafe_projection,
+                "lifecycle_lock_release": lifecycle_lock_release,
+            }
         return {"closed": True, "status": "STOP_FAILSAFE_MARKET_CONFIRMED", "cancel_stop": cancel_result, "failsafe": failsafe_projection, "lifecycle_lock_release": lifecycle_lock_release}
 
     HEALTH["last_live_stop_status"] = "STOP_FAILSAFE_CRITICAL_NOT_CONFIRMED"
@@ -14125,12 +15378,322 @@ def falcon_handle_live_stop_cross(pid, pos, price, force_fail_safe=False, verifi
     return {"closed": False, "status": "STOP_FAILSAFE_CRITICAL_NOT_CONFIRMED", "cancel_stop": cancel_result, "failsafe": failsafe_projection, "lifecycle_lock_release": lifecycle_lock_release}
 
 
-# Gestão substituta: PAPER permanece igual; LIVE usa confirmação broker.
+def _falcon_manage_paper_epoch_cycle():
+    """Advance active Falcon PAPER positions only through the disk epoch ledger."""
+    epoch_context = globals().get("FALCON_PAPER_EPOCH_CONTEXT")
+    if (
+        globals().get("FALCON_PAPER_EPOCH_CONFIGURED") is not True
+        or epoch_context is None
+        or not isinstance(getattr(epoch_context, "epoch_id", None), str)
+    ):
+        result = {"ok": False, "status": "FALCON_PAPER_EPOCH_CONTEXT_UNAVAILABLE"}
+        HEALTH["falcon_paper_epoch_manager_ready"] = False
+        HEALTH["falcon_paper_epoch_manager_status"] = result["status"]
+        HEALTH["falcon_paper_epoch_runtime_integration_ready"] = False
+        HEALTH["falcon_paper_epoch_runtime_integration_status"] = (
+            "FALCON_PAPER_EPOCH_RUNTIME_INTEGRATION_INCOMPLETE"
+        )
+        HEALTH["last_warning"] = result["status"]
+        return result
+
+    health_reader = globals().get("paper_integrated_health")
+    positions_reader = globals().get("get_falcon_paper_epoch_positions") or globals().get(
+        "get_paper_integrated_open_positions"
+    )
+    lifecycle_updater = globals().get("update_paper_position_price")
+    if not all(callable(fn) for fn in (health_reader, positions_reader, lifecycle_updater)):
+        try:
+            from paper_executor_integrated import (
+                get_falcon_paper_epoch_positions,
+                paper_integrated_health,
+            )
+            from paper_lifecycle import update_paper_position_price
+
+            health_reader = paper_integrated_health
+            positions_reader = get_falcon_paper_epoch_positions
+            lifecycle_updater = update_paper_position_price
+        except Exception as exc:
+            status = f"FALCON_PAPER_EPOCH_MANAGER_IMPORT_FAILED:{type(exc).__name__}"
+            HEALTH["falcon_paper_epoch_manager_ready"] = False
+            HEALTH["falcon_paper_epoch_manager_status"] = status
+            HEALTH["falcon_paper_epoch_runtime_integration_ready"] = False
+            HEALTH["falcon_paper_epoch_runtime_integration_status"] = (
+                "FALCON_PAPER_EPOCH_RUNTIME_INTEGRATION_INCOMPLETE"
+            )
+            HEALTH["last_warning"] = status
+            return {"ok": False, "status": status}
+
+    def fail(status):
+        stable_status = str(status or "FALCON_PAPER_EPOCH_MANAGER_FAILED")[:160]
+        HEALTH["falcon_paper_epoch_manager_ready"] = False
+        HEALTH["falcon_paper_epoch_manager_status"] = stable_status
+        HEALTH["last_warning"] = stable_status
+        # This worker is not the full runtime integration: scanner admission,
+        # sizing and source replay remain separately gated.
+        HEALTH["falcon_paper_epoch_runtime_integration_ready"] = False
+        HEALTH["falcon_paper_epoch_runtime_integration_status"] = (
+            "FALCON_PAPER_EPOCH_RUNTIME_INTEGRATION_INCOMPLETE"
+        )
+        return {"ok": False, "status": stable_status}
+
+    try:
+        state = health_reader()
+    except Exception as exc:
+        return fail(f"FALCON_PAPER_EPOCH_HEALTH_READ_FAILED:{type(exc).__name__}")
+    if (
+        not isinstance(state, dict)
+        or state.get("data_mount_verified") is not True
+        or state.get("falcon_paper_epoch_persistence_state_ready") is not True
+        or state.get("falcon_paper_epoch_persistence_state_status")
+        != "FALCON_PAPER_EPOCH_STATE_READY"
+        or state.get("falcon_paper_epoch_id") != epoch_context.epoch_id
+    ):
+        status = (
+            state.get("state_files_status")
+            if isinstance(state, dict)
+            else None
+        ) or "FALCON_PAPER_EPOCH_STATE_UNVERIFIED"
+        return fail(status)
+
+    try:
+        snapshot = positions_reader()
+    except Exception as exc:
+        return fail(f"FALCON_PAPER_EPOCH_POSITIONS_READ_FAILED:{type(exc).__name__}")
+    if not isinstance(snapshot, dict) or snapshot.get("ok") is not True:
+        status = (
+            snapshot.get("status") if isinstance(snapshot, dict) else None
+        ) or "FALCON_PAPER_EPOCH_POSITIONS_UNAVAILABLE"
+        return fail(status)
+    all_open_positions = snapshot.get("positions")
+    if not isinstance(all_open_positions, list):
+        return fail("FALCON_PAPER_EPOCH_POSITIONS_INVALID")
+
+    positions = []
+    seen_trade_ids = set()
+    for pos in all_open_positions:
+        if not isinstance(pos, dict):
+            return fail("FALCON_PAPER_EPOCH_POSITION_INVALID")
+        bot = str(pos.get("bot") or "").strip().upper()
+        if bot != "FALCON":
+            # The integrated API also projects other bots' shared PAPER rows;
+            # Falcon's epoch manager must leave them to their own managers.
+            continue
+        if str(pos.get("mode") or "").strip().upper() != "PAPER":
+            return fail("FALCON_PAPER_EPOCH_POSITION_MODE_INVALID")
+        positions.append(pos)
+
+    for pos in positions:
+        trade_id = str(pos.get("trade_id") or "").strip()
+        symbol = str(pos.get("symbol") or "").strip()
+        side = str(pos.get("side") or "").strip().upper()
+        entry = safe_float(pos.get("entry"), default=None)
+        initial_stop = safe_float(pos.get("sl_initial"), default=None)
+        current_stop = safe_float(pos.get("sl_current"), default=None)
+        tp50 = safe_float(pos.get("tp50"), default=None)
+        epoch_id = pos.get("paper_epoch_id")
+        valid_geometry = (
+            entry is not None
+            and initial_stop is not None
+            and current_stop is not None
+            and tp50 is not None
+            and entry > 0
+            and initial_stop > 0
+            and current_stop > 0
+            and tp50 > 0
+            and (
+                initial_stop < entry < tp50
+                if side == "LONG"
+                else tp50 < entry < initial_stop
+                if side == "SHORT"
+                else False
+            )
+        )
+        if (
+            not trade_id
+            or trade_id in seen_trade_ids
+            or not symbol
+            or side not in {"LONG", "SHORT"}
+            or epoch_id != epoch_context.epoch_id
+            or pos.get("status") != "OPEN"
+            or not valid_geometry
+        ):
+            return fail("FALCON_PAPER_EPOCH_POSITION_OWNERSHIP_OR_SHAPE_INVALID")
+        seen_trade_ids.add(trade_id)
+
+    updated_count = 0
+    failures = []
+    for pos in positions:
+        trade_id = str(pos["trade_id"])
+        symbol = str(pos["symbol"])
+        side = str(pos["side"]).strip().upper()
+        price = safe_fetch_price(symbol)
+        price = safe_float(price, default=None)
+        if price is None or price <= 0 or not math.isfinite(price):
+            failures.append("PAPER_PRICE_UNAVAILABLE")
+            continue
+
+        entry = safe_float(pos["entry"], default=None)
+        initial_stop = safe_float(pos["sl_initial"], default=None)
+        current_r = r_for_side(side, entry, initial_stop, price)
+        breakeven_already_set = pos.get("breakeven") is True
+        trailing_stop = None
+        if (
+            current_r >= TRAIL_TRIGGER_R
+            and (breakeven_already_set or current_r >= BE_TRIGGER_R)
+        ):
+            manager_position = dict(pos)
+            manager_position["stop"] = pos["sl_current"]
+            manager_position["initial_stop"] = pos["sl_initial"]
+            try:
+                trailing_stop = safe_float(
+                    calc_chandelier_stop(manager_position), default=None
+                )
+            except Exception:
+                failures.append("PAPER_TRAILING_STOP_CALCULATION_FAILED")
+                continue
+
+        try:
+            update = lifecycle_updater(
+                trade_id=trade_id,
+                price=price,
+                _falcon_manager_cycle=True,
+                _be_trigger_r=BE_TRIGGER_R,
+                _trailing_stop=trailing_stop,
+            )
+        except Exception as exc:
+            failures.append(
+                f"PAPER_LIFECYCLE_UPDATE_FAILED:{type(exc).__name__}"
+            )
+            continue
+        if not isinstance(update, dict) or update.get("ok") is not True:
+            status = update.get("status") if isinstance(update, dict) else None
+            failures.append(str(status or "PAPER_LIFECYCLE_UPDATE_FAILED")[:120])
+            continue
+        updated_count += 1
+
+    try:
+        final_state = health_reader()
+    except Exception as exc:
+        return fail(f"FALCON_PAPER_EPOCH_HEALTH_RECHECK_FAILED:{type(exc).__name__}")
+    if (
+        not isinstance(final_state, dict)
+        or final_state.get("data_mount_verified") is not True
+        or final_state.get("falcon_paper_epoch_persistence_state_ready") is not True
+        or final_state.get("falcon_paper_epoch_persistence_state_status")
+        != "FALCON_PAPER_EPOCH_STATE_READY"
+        or final_state.get("falcon_paper_epoch_id") != epoch_context.epoch_id
+    ):
+        status = (
+            final_state.get("state_files_status")
+            if isinstance(final_state, dict)
+            else None
+        ) or "FALCON_PAPER_EPOCH_STATE_RECHECK_FAILED"
+        return fail(status)
+
+    outcome_error = None
+    epoch_pending_outcome = safe_float(
+        final_state.get("falcon_paper_epoch_pending_outcome"),
+        safe_float(snapshot.get("pending_outcome"), 0),
+    ) or 0
+    if epoch_pending_outcome > 0:
+        outcome_evaluator = globals().get("evaluate_closed_paper_trades")
+        if not callable(outcome_evaluator):
+            try:
+                from outcome_evaluator import evaluate_closed_paper_trades
+            except Exception as exc:
+                outcome_error = type(exc).__name__
+            else:
+                outcome_evaluator = evaluate_closed_paper_trades
+        if callable(outcome_evaluator):
+            try:
+                outcome_result = outcome_evaluator(epoch_only=True)
+            except Exception as exc:
+                outcome_error = type(exc).__name__
+            else:
+                if not isinstance(outcome_result, dict) or outcome_result.get("ok") is not True:
+                    outcome_error = (
+                        outcome_result.get("status")
+                        if isinstance(outcome_result, dict)
+                        else "OUTCOME_RESULT_INVALID"
+                    )
+        try:
+            final_state = health_reader()
+        except Exception as exc:
+            return fail(
+                f"FALCON_PAPER_EPOCH_HEALTH_RECHECK_FAILED:{type(exc).__name__}"
+            )
+        if (
+            not isinstance(final_state, dict)
+            or final_state.get("data_mount_verified") is not True
+            or final_state.get("falcon_paper_epoch_persistence_state_ready") is not True
+            or final_state.get("falcon_paper_epoch_persistence_state_status")
+            != "FALCON_PAPER_EPOCH_STATE_READY"
+            or final_state.get("falcon_paper_epoch_id") != epoch_context.epoch_id
+        ):
+            status = (
+                final_state.get("falcon_paper_epoch_persistence_state_status")
+                if isinstance(final_state, dict)
+                else None
+            ) or "FALCON_PAPER_EPOCH_STATE_RECHECK_FAILED"
+            return fail(status)
+    if failures:
+        return fail("FALCON_PAPER_EPOCH_MANAGER_CYCLE_INCOMPLETE:" + ",".join(failures[:4]))
+
+    pending_outcome = safe_float(
+        final_state.get("falcon_paper_epoch_pending_outcome"),
+        epoch_pending_outcome,
+    ) or 0
+    HEALTH["falcon_paper_epoch_manager_ready"] = True
+    HEALTH["falcon_paper_epoch_manager_status"] = (
+        "MANAGED_WITH_OUTCOME_PENDING"
+        if pending_outcome > 0
+        else "MANAGEMENT_CYCLE_COMPLETE"
+    )
+    HEALTH["falcon_paper_epoch_runtime_integration_ready"] = pending_outcome == 0
+    HEALTH["falcon_paper_epoch_runtime_integration_status"] = (
+        "FALCON_PAPER_EPOCH_RUNTIME_INTEGRATED"
+        if pending_outcome == 0
+        else "FALCON_PAPER_EPOCH_OUTCOME_PENDING"
+    )
+    manager_warning = (
+        f"FALCON_PAPER_EPOCH_OUTCOME_PENDING:{outcome_error or int(pending_outcome)}"
+        if pending_outcome > 0
+        else None
+    )
+    previous_warning = HEALTH.get("last_warning")
+    if manager_warning is not None:
+        HEALTH["last_warning"] = manager_warning
+    elif isinstance(previous_warning, str) and previous_warning.startswith(
+        ("FALCON_PAPER_EPOCH_MANAGER", "FALCON_PAPER_EPOCH_OUTCOME_PENDING")
+    ):
+        HEALTH["last_warning"] = None
+    HEALTH["last_management_run"] = data_hora_sp_str()
+    HEALTH["last_success"] = data_hora_sp_str()
+    HEALTH["last_error"] = None
+    return {
+        "ok": True,
+        "status": HEALTH["falcon_paper_epoch_manager_status"],
+        "managed_count": updated_count,
+        "open_count": len(positions),
+        "pending_outcome": pending_outcome,
+    }
+
+
+# Gestão substituta: PAPER epoch usa lifecycle integrado; LIVE usa confirmação broker.
 def management_loop():
+    class _FalconPaperEpochCycleComplete(Exception):
+        pass
+
     while True:
         if not RUNTIME_DRAIN.try_enter_management_cycle():
             return
         falcon_runtime_mode = str(globals().get("FALCON_MODE") or "PAPER").upper()
+        paper_position_lock_acquired = falcon_runtime_mode == "PAPER"
+        if paper_position_lock_acquired:
+            # Serialize the full PAPER read/modify/write cycle with scanner
+            # admission. Reads/writes alone are insufficient: a stale manager
+            # snapshot could otherwise erase a newly accepted position.
+            position_mutation_lock.acquire()
         live_management_reconciliation_ok = falcon_runtime_mode != "LIVE"
         if falcon_runtime_mode == "LIVE":
             # Any incomplete/failed pass closes entry admission until a later
@@ -14138,6 +15701,13 @@ def management_loop():
             HEALTH["falcon_live_management_reconciliation_ready"] = False
             live_management_reconciliation_ok = True
         try:
+            if (
+                falcon_runtime_mode == "PAPER"
+                and globals().get("FALCON_PAPER_EPOCH_CONFIGURED") is True
+            ):
+                _falcon_manage_paper_epoch_cycle()
+                raise _FalconPaperEpochCycleComplete()
+
             positions = get_positions()
             closed_pids = []
 
@@ -14300,8 +15870,13 @@ def management_loop():
                             closed_pids.append(pid)
                         else:
                             positions[pid] = pos
+                            if live_stop.get("reconciliation_required") is True:
+                                live_management_reconciliation_ok = False
                         continue
-                    close_position(pid, pos, stop, "STOP")
+                    close_result = close_position(pid, pos, stop, "STOP")
+                    if isinstance(close_result, dict) and close_result.get("closed") is False:
+                        positions[pid] = pos
+                        continue
                     closed_pids.append(pid)
                     continue
 
@@ -14334,7 +15909,14 @@ def management_loop():
                                     mode="LIVE" if is_real else "PAPER",
                                 )
                                 if tp50_real_execution.get("position_closed"):
-                                    close_position(pid, pos, price, "TP50_FAILSAFE_FULL_CLOSE")
+                                    close_result = close_position(
+                                        pid, pos, price, "TP50_FAILSAFE_FULL_CLOSE"
+                                    )
+                                    if isinstance(close_result, dict) and close_result.get("closed") is False:
+                                        positions[pid] = pos
+                                        if is_real:
+                                            live_management_reconciliation_ok = False
+                                        continue
                                     closed_pids.append(pid)
                                     continue
                             else:
@@ -14404,13 +15986,26 @@ def management_loop():
                     live_management_reconciliation_ok
                 )
 
+        except _FalconPaperEpochCycleComplete:
+            pass
         except Exception as exc:
             if falcon_runtime_mode == "LIVE":
                 HEALTH["falcon_live_management_reconciliation_ready"] = False
+            if (
+                falcon_runtime_mode == "PAPER"
+                and globals().get("FALCON_PAPER_EPOCH_CONFIGURED") is True
+            ):
+                HEALTH["falcon_paper_epoch_manager_ready"] = False
+                HEALTH["falcon_paper_epoch_runtime_integration_ready"] = False
+                HEALTH["falcon_paper_epoch_runtime_integration_status"] = (
+                    "FALCON_PAPER_EPOCH_MANAGER_LOOP_FAILED"
+                )
             HEALTH["last_error"] = f"management: {exc}"
             HEALTH["last_real_management_error"] = str(exc)
             traceback.print_exc()
         finally:
+            if paper_position_lock_acquired:
+                position_mutation_lock.release()
             RUNTIME_DRAIN.leave_management_cycle()
 
         if RUNTIME_DRAIN.is_draining():
@@ -14447,6 +16042,13 @@ def health_payload():
     payload["falcon_live_management_reconciliation_ready"] = HEALTH.get(
         "falcon_live_management_reconciliation_ready"
     )
+    for field in (
+        "falcon_paper_epoch_manager_ready",
+        "falcon_paper_epoch_manager_status",
+        "falcon_paper_epoch_runtime_integration_ready",
+        "falcon_paper_epoch_runtime_integration_status",
+    ):
+        payload[field] = HEALTH.get(field)
     paper_latch_reader = globals().get(
         "falcon_paper_persistence_reconciliation_required"
     )

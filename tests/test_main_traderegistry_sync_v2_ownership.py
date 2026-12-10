@@ -60,10 +60,12 @@ class _FakeTradeRegistry:
     def __init__(self, open_trades=None):
         self._lock = threading.RLock()
         self.registry = {"open_trades": copy.deepcopy(open_trades or {})}
+        self.load_calls = 0
         self.register_calls = []
         self.save_calls = []
 
     def load_registry(self):
+        self.load_calls += 1
         return self.registry
 
     def get_trade_registry_snapshot(self):
@@ -115,6 +117,7 @@ def _compile_sync_functions(namespace):
             )
         ),
     )
+    namespace.setdefault("os", SimpleNamespace(environ={}))
     exec(compile(module, "<main-traderegistry-v2-ownership>", "exec"), namespace)
     return namespace
 
@@ -171,6 +174,7 @@ def _sync(
     include_after_snapshot=True,
     include_position_snapshots=False,
     snapshot_calls=None,
+    falcon_epoch_env=None,
 ):
     namespace = {
         "central_trade_registry": registry,
@@ -184,6 +188,7 @@ def _sync(
         ),
         "is_v2_execution_id": is_v2_execution_id,
         "json": __import__("json"),
+        "os": SimpleNamespace(environ=dict(falcon_epoch_env or {})),
         "data_hora_sp_str": lambda: "2026-08-11T12:00:00-03:00",
         "_position_runner_r": lambda _position: None,
         "_position_runner_pct": lambda _position: None,
@@ -238,6 +243,51 @@ def test_plain_legacy_candidates_still_sync_to_v1(bot):
     assert result["ok"] is True
     assert len(registry.register_calls) == 1
     assert registry.register_calls[0]["source"] == "main_traderegistry_sync"
+
+
+@pytest.mark.parametrize("commit", (False, True))
+@pytest.mark.parametrize(
+    "epoch_env",
+    (
+        {"CENTRAL_FALCON_PAPER_EPOCH_ID": "paper-epoch-a"},
+        {"CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT": "a" * 40},
+        {
+            "CENTRAL_FALCON_PAPER_EPOCH_ID": "paper-epoch-a",
+            "CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT": "a" * 40,
+        },
+    ),
+)
+def test_falcon_epoch_sync_excludes_falcon_and_preserves_legacy_rows(commit, epoch_env):
+    legacy_falcon = _v1_trade(_position(), bot="FALCON")
+    registry = _FakeTradeRegistry(legacy_falcon)
+    original_falcon = copy.deepcopy(legacy_falcon)
+    turtle_position = _position()
+
+    result = _sync(
+        registry,
+        {"FALCON": [_position()], "TURTLE": [turtle_position]},
+        commit=commit,
+        falcon_epoch_env=epoch_env,
+        include_position_snapshots=True,
+    )
+
+    assert result["ok"] is True
+    assert result["commit"] is commit
+    assert result["falcon_paper_epoch_sync_status"] == (
+        "FALCON_EXCLUDED_FROM_LEGACY_REGISTRY_SYNC"
+    )
+    assert result["falcon_paper_epoch_excluded_from_legacy_registry"] is True
+    assert result["removed_count"] == 0
+    assert result["missing_mutation_blocked"] is False
+    assert result["_position_snapshots_internal"] == {"TURTLE": [turtle_position]}
+    falcon_trade_id = next(iter(original_falcon))
+    assert registry.registry["open_trades"][falcon_trade_id] == (
+        original_falcon[falcon_trade_id]
+    )
+    assert [item["bot"] for item in registry.register_calls] == (
+        ["TURTLE"] if commit else []
+    )
+    assert registry.save_calls == []
 
 
 @pytest.mark.parametrize("write_gate", (True, False))

@@ -44,6 +44,13 @@ except Exception as _closed_identity_import_exc:
     CLOSED_IDENTITY_HELPERS_AVAILABLE = False
     CLOSED_IDENTITY_IMPORT_ERROR = type(_closed_identity_import_exc).__name__
 
+try:
+    from falcon_paper_epoch_registry import (
+        load_configured_active_falcon_paper_epoch_context,
+    )
+except Exception:
+    load_configured_active_falcon_paper_epoch_context = None
+
 
 VERSION = "2026-07-04-OUTCOME-EVALUATOR-V1"
 CLOSED_EXECUTION_MARKER_VERSION = (
@@ -58,6 +65,60 @@ OUTCOME_LOG_FILE = DATA_DIR / "outcome_evaluator_log.jsonl"
 OUTCOME_STATS_FILE = DATA_DIR / "outcome_stats.json"
 
 OUTCOME_EVALUATOR_ENABLED = os.getenv("CENTRAL_OUTCOME_EVALUATOR_ENABLED", "true").lower() == "true"
+
+
+def _falcon_paper_epoch_selection_present() -> bool:
+    return bool(
+        str(os.getenv("CENTRAL_FALCON_PAPER_EPOCH_ID") or "").strip()
+        or str(os.getenv("CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT") or "").strip()
+    )
+
+
+def _is_quarantined_legacy_falcon_position(position: Any) -> bool:
+    return (
+        isinstance(position, dict)
+        and
+        _falcon_paper_epoch_selection_present()
+        and str(position.get("bot") or "").strip().upper() == "FALCON"
+    )
+
+
+def _is_falcon_paper_epoch_position(position: Any, epoch_id: str) -> bool:
+    return (
+        isinstance(position, dict)
+        and str(position.get("bot") or "").strip().upper() == "FALCON"
+        and str(position.get("mode") or "").strip().upper() == "PAPER"
+        and isinstance(epoch_id, str)
+        and bool(epoch_id.strip())
+        and position.get("paper_epoch_id") == epoch_id
+    )
+
+
+def _falcon_epoch_outcome_stats_are_valid(stats: Any, epoch_id: str) -> bool:
+    if not isinstance(stats, dict) or stats.get("falcon_paper_epoch_id") != epoch_id:
+        return False
+    by_bot = stats.get("by_bot", {})
+    if not isinstance(by_bot, dict) or any(
+        str(bot).strip().upper() != "FALCON" for bot in by_bot
+    ):
+        return False
+    for field in ("evaluated_trade_ids", "evaluated_closed_execution_keys"):
+        values = stats.get(field, [])
+        if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+            return False
+    markers = stats.get("evaluated_closed_executions", [])
+    if not isinstance(markers, list):
+        return False
+    for marker in markers:
+        if not isinstance(marker, dict):
+            return False
+        identity_record = marker.get("identity_record")
+        if (
+            not isinstance(identity_record, dict)
+            or str(identity_record.get("bot") or "").strip().upper() != "FALCON"
+        ):
+            return False
+    return True
 
 
 def _now_br() -> str:
@@ -110,11 +171,19 @@ def _outcome_event_id(outcome: Dict[str, Any]) -> str:
     ).strip()
     if not identity:
         raise ValueError("closed outcome is missing a stable identity")
-    source = f"{VERSION}|PAPER_OUTCOME_EVALUATED|{identity}"
+    epoch_id = outcome.get("paper_epoch_id")
+    epoch_scope = (
+        f"|PAPER_EPOCH|{epoch_id}"
+        if isinstance(epoch_id, str) and epoch_id.strip()
+        else ""
+    )
+    source = f"{VERSION}|PAPER_OUTCOME_EVALUATED{epoch_scope}|{identity}"
     return hashlib.sha256(source.encode("utf-8")).hexdigest()
 
 
-def _existing_outcome_event_ids(path: Path) -> set[str]:
+def _existing_outcome_event_ids(
+    path: Path, *, expected_epoch_id: str | None = None
+) -> set[str]:
     """Read event IDs once per evaluation, deriving IDs for legacy rows too."""
     if not paper_data_mount_verified(path):
         raise OSError("PAPER_DATA_MOUNT_NOT_VERIFIED")
@@ -126,9 +195,25 @@ def _existing_outcome_event_ids(path: Path) -> set[str]:
             try:
                 event = json.loads(line)
             except Exception:
+                if expected_epoch_id is not None:
+                    raise ValueError("FALCON_PAPER_EPOCH_OUTCOME_LOG_INVALID")
                 continue
             if not isinstance(event, dict):
+                if expected_epoch_id is not None:
+                    raise ValueError("FALCON_PAPER_EPOCH_OUTCOME_LOG_INVALID")
                 continue
+            if expected_epoch_id is not None:
+                outcome = event.get("outcome")
+                if (
+                    event.get("event") != "PAPER_OUTCOME_EVALUATED"
+                    or event.get("paper_epoch_id") != expected_epoch_id
+                    or event.get("mode") != "PAPER"
+                    or str(event.get("bot") or "").strip().upper() != "FALCON"
+                    or not isinstance(outcome, dict)
+                    or str(outcome.get("bot") or "").strip().upper() != "FALCON"
+                    or outcome.get("paper_epoch_id") not in (None, expected_epoch_id)
+                ):
+                    raise ValueError("FALCON_PAPER_EPOCH_OUTCOME_LOG_OWNERSHIP_INVALID")
             event_id = event.get("event_id")
             if isinstance(event_id, str) and event_id:
                 event_ids.add(event_id)
@@ -140,6 +225,8 @@ def _existing_outcome_event_ids(path: Path) -> set[str]:
                 try:
                     event_ids.add(_outcome_event_id(outcome))
                 except Exception:
+                    if expected_epoch_id is not None:
+                        raise ValueError("FALCON_PAPER_EPOCH_OUTCOME_LOG_INVALID")
                     continue
     return event_ids
 
@@ -547,7 +634,13 @@ def outcome_evaluator_health() -> Dict[str, Any]:
     state_files_valid = state_files_status == "PAPER_STATE_FILES_PRESENT"
     if not state_files_valid:
         positions = []
-    closed = [p for p in positions if isinstance(p, dict) and p.get("status") == "CLOSED"]
+    epoch_configured = _falcon_paper_epoch_selection_present()
+    closed = [
+        p for p in positions
+        if isinstance(p, dict)
+        and p.get("status") == "CLOSED"
+        and not _is_quarantined_legacy_falcon_position(p)
+    ]
     stats = _read_json(
         OUTCOME_STATS_FILE,
         {
@@ -574,8 +667,85 @@ def outcome_evaluator_health() -> Dict[str, Any]:
         ):
             pending.append(trade)
 
+    epoch_context = None
+    epoch_state_status = "NOT_CONFIGURED"
+    epoch_state_valid = not epoch_configured
+    epoch_closed = []
+    epoch_pending = []
+    epoch_identity_blocked = []
+    epoch_stats = {}
+    if epoch_configured:
+        try:
+            if not callable(load_configured_active_falcon_paper_epoch_context):
+                raise ImportError("FALCON_PAPER_EPOCH_HELPER_UNAVAILABLE")
+            epoch_context = load_configured_active_falcon_paper_epoch_context(
+                data_root=DATA_DIR
+            )
+            if epoch_context is None:
+                epoch_state_status = "FALCON_PAPER_EPOCH_CONTEXT_UNAVAILABLE"
+            else:
+                epoch_positions_path = epoch_context.state_path("paper_positions")
+                epoch_stats_path = epoch_context.state_path("outcome_stats")
+                epoch_log_path = epoch_context.state_path("outcome_log")
+                epoch_positions, epoch_state_status = read_paper_positions_state(
+                    epoch_positions_path
+                )
+                epoch_state_valid = (
+                    epoch_state_status == "PAPER_STATE_FILES_PRESENT"
+                    and isinstance(epoch_positions, list)
+                    and all(
+                        _is_falcon_paper_epoch_position(pos, epoch_context.epoch_id)
+                        for pos in epoch_positions
+                    )
+                    and paper_data_mount_verified(epoch_stats_path)
+                    and paper_data_mount_verified(epoch_log_path)
+                )
+                if epoch_state_status == "PAPER_STATE_FILES_PRESENT" and not epoch_state_valid:
+                    epoch_state_status = "FALCON_PAPER_EPOCH_STATE_INVALID"
+                if epoch_state_valid:
+                    default_epoch_stats = {
+                        "falcon_paper_epoch_id": epoch_context.epoch_id,
+                        "evaluated_trade_ids": [],
+                        "evaluated_closed_execution_keys": [],
+                        "evaluated_closed_executions": [],
+                    }
+                    epoch_stats = _read_json(epoch_stats_path, default_epoch_stats)
+                    if not paper_file_exists(epoch_stats_path):
+                        epoch_stats = default_epoch_stats
+                    if not _falcon_epoch_outcome_stats_are_valid(
+                        epoch_stats, epoch_context.epoch_id
+                    ):
+                        epoch_stats = {}
+                        epoch_state_valid = False
+                        epoch_state_status = "FALCON_PAPER_EPOCH_OUTCOME_STATS_INVALID"
+                    else:
+                        epoch_closed = [
+                            pos for pos in epoch_positions if pos.get("status") == "CLOSED"
+                        ]
+                        epoch_ambiguous_ids = _legacy_marker_ambiguous_trade_ids(
+                            epoch_positions, epoch_stats
+                        )
+                        for trade in epoch_closed:
+                            evaluation_state = _closed_execution_evaluation_state(
+                                trade, epoch_stats, epoch_ambiguous_ids
+                            )
+                            if evaluation_state.get("status") == "BLOCKED":
+                                epoch_identity_blocked.append(trade)
+                            elif (
+                                not trade.get("outcome_evaluated")
+                                and evaluation_state.get("status") == "PENDING"
+                            ):
+                                epoch_pending.append(trade)
+        except Exception as exc:
+            epoch_state_status = f"FALCON_PAPER_EPOCH_STATE_READ_FAILED:{type(exc).__name__}"
+            epoch_state_valid = False
+
+    route_ready = not epoch_configured or (
+        epoch_context is not None and epoch_state_valid
+    )
+
     return {
-        "ok": bool(not OUTCOME_EVALUATOR_ENABLED or (mount_verified and state_files_valid)),
+        "ok": bool(not OUTCOME_EVALUATOR_ENABLED or (mount_verified and state_files_valid and route_ready)),
         "module": "outcome_evaluator",
         "loaded": True,
         "version": VERSION,
@@ -585,9 +755,18 @@ def outcome_evaluator_health() -> Dict[str, Any]:
         "state_files_valid": state_files_valid,
         "state_files_status": state_files_status,
         "data_mount_verified": mount_verified,
-        "closed_positions": len(closed) if state_files_valid else None,
-        "pending_evaluation": len(pending) if state_files_valid else None,
-        "identity_blocked": len(identity_blocked) if state_files_valid else None,
+        "closed_positions": len(closed) + len(epoch_closed) if state_files_valid and route_ready else None,
+        "pending_evaluation": len(pending) + len(epoch_pending) if state_files_valid and route_ready else None,
+        "identity_blocked": len(identity_blocked) + len(epoch_identity_blocked) if state_files_valid and route_ready else None,
+        "quarantined_legacy_falcon_closed_positions": sum(
+            1 for pos in positions if _is_quarantined_legacy_falcon_position(pos)
+            and pos.get("status") == "CLOSED"
+        ) if state_files_valid else None,
+        "falcon_paper_epoch_routing_status": epoch_state_status,
+        "falcon_paper_epoch_routing_ready": bool(route_ready) if epoch_configured else None,
+        "falcon_paper_epoch_id": getattr(epoch_context, "epoch_id", None) if epoch_context is not None else None,
+        "falcon_paper_epoch_closed_positions": len(epoch_closed) if epoch_configured and epoch_state_valid else None,
+        "falcon_paper_epoch_pending_evaluation": len(epoch_pending) if epoch_configured and epoch_state_valid else None,
         "closed_identity_helpers_available": CLOSED_IDENTITY_HELPERS_AVAILABLE,
         "files": {
             "paper_positions": str(PAPER_POSITIONS_FILE),
@@ -602,7 +781,15 @@ def outcome_evaluator_health() -> Dict[str, Any]:
     }
 
 
-def _evaluate_closed_paper_trades_locked(force: bool = False) -> Dict[str, Any]:
+def _evaluate_closed_paper_trades_locked(
+    force: bool = False,
+    *,
+    positions_path: Path | None = None,
+    stats_path: Path | None = None,
+    log_path: Path | None = None,
+    epoch_falcon_store: bool = False,
+    epoch_id: str | None = None,
+) -> Dict[str, Any]:
     if not OUTCOME_EVALUATOR_ENABLED:
         return {
             "ok": False,
@@ -611,11 +798,15 @@ def _evaluate_closed_paper_trades_locked(force: bool = False) -> Dict[str, Any]:
             "version": VERSION,
         }
 
+    positions_path = Path(positions_path) if positions_path is not None else PAPER_POSITIONS_FILE
+    stats_path = Path(stats_path) if stats_path is not None else OUTCOME_STATS_FILE
+    log_path = Path(log_path) if log_path is not None else OUTCOME_LOG_FILE
+
     if not (
         paper_data_mount_verified(DATA_DIR)
-        and paper_data_mount_verified(PAPER_POSITIONS_FILE)
-        and paper_data_mount_verified(OUTCOME_STATS_FILE)
-        and paper_data_mount_verified(OUTCOME_LOG_FILE)
+        and paper_data_mount_verified(positions_path)
+        and paper_data_mount_verified(stats_path)
+        and paper_data_mount_verified(log_path)
     ):
         return {
             "ok": False,
@@ -637,7 +828,7 @@ def _evaluate_closed_paper_trades_locked(force: bool = False) -> Dict[str, Any]:
         "evaluated_closed_executions": [],
     }
     try:
-        positions_file_present = paper_file_exists(PAPER_POSITIONS_FILE)
+        positions_file_present = paper_file_exists(positions_path)
     except OSError:
         positions_file_present = False
     if not positions_file_present:
@@ -650,12 +841,12 @@ def _evaluate_closed_paper_trades_locked(force: bool = False) -> Dict[str, Any]:
         }
     try:
         positions = _read_state_json(
-            PAPER_POSITIONS_FILE, [], required=True
+            positions_path, [], required=True
         )
         stats = _read_state_json(
-            OUTCOME_STATS_FILE,
+            stats_path,
             default_stats,
-            required=paper_file_exists(OUTCOME_STATS_FILE),
+            required=paper_file_exists(stats_path),
         )
     except Exception as exc:
         return {
@@ -674,6 +865,32 @@ def _evaluate_closed_paper_trades_locked(force: bool = False) -> Dict[str, Any]:
             "version": VERSION,
         }
 
+    if epoch_falcon_store:
+        if not isinstance(epoch_id, str) or not epoch_id.strip():
+            return {
+                "ok": False,
+                "status": "FALCON_PAPER_EPOCH_ID_REQUIRED",
+                "generated_at": _now_br(),
+                "version": VERSION,
+            }
+        if paper_file_exists(stats_path):
+            if not _falcon_epoch_outcome_stats_are_valid(stats, epoch_id):
+                return {
+                    "ok": False,
+                    "status": "FALCON_PAPER_EPOCH_OUTCOME_STATS_INVALID",
+                    "generated_at": _now_br(),
+                    "version": VERSION,
+                }
+        else:
+            stats["falcon_paper_epoch_id"] = epoch_id
+        if any(not _is_falcon_paper_epoch_position(pos, epoch_id) for pos in positions):
+            return {
+                "ok": False,
+                "status": "FALCON_PAPER_EPOCH_STATE_OWNERSHIP_INVALID",
+                "generated_at": _now_br(),
+                "version": VERSION,
+            }
+
     evaluated_ids = set(str(x) for x in stats.get("evaluated_trade_ids", []))
     evaluated_execution_keys = set(
         str(x)
@@ -683,6 +900,7 @@ def _evaluate_closed_paper_trades_locked(force: bool = False) -> Dict[str, Any]:
     evaluated_now = []
     pending_outcome_events = []
     skipped = []
+    quarantined_falcon_count = 0
     legacy_ambiguous_trade_ids = _legacy_marker_ambiguous_trade_ids(
         positions, stats
     )
@@ -691,6 +909,19 @@ def _evaluate_closed_paper_trades_locked(force: bool = False) -> Dict[str, Any]:
         if not isinstance(pos, dict):
             continue
         if pos.get("status") != "CLOSED":
+            continue
+        if epoch_falcon_store and not _is_falcon_paper_epoch_position(pos, epoch_id):
+            skipped.append({
+                "trade_id": str(pos.get("trade_id") or "") or None,
+                "reason": "FALCON_PAPER_EPOCH_STATE_OWNERSHIP_INVALID",
+            })
+            continue
+        if not epoch_falcon_store and _is_quarantined_legacy_falcon_position(pos):
+            quarantined_falcon_count += 1
+            skipped.append({
+                "trade_id": str(pos.get("trade_id") or "") or None,
+                "reason": "FALCON_PAPER_EPOCH_RUNTIME_INTEGRATION_INCOMPLETE",
+            })
             continue
 
         trade_id = str(pos.get("trade_id") or "")
@@ -751,6 +982,8 @@ def _evaluate_closed_paper_trades_locked(force: bool = False) -> Dict[str, Any]:
             "source": "PAPER",
             "evaluated_at": _now_br(),
         }
+        if epoch_falcon_store:
+            outcome["paper_epoch_id"] = epoch_id
 
         stats["global"] = _update_bucket(stats.get("global") or _empty_bucket(), outcome)
 
@@ -794,12 +1027,33 @@ def _evaluate_closed_paper_trades_locked(force: bool = False) -> Dict[str, Any]:
             "epoch": time.time(),
             "outcome": outcome,
         }
+        if epoch_falcon_store:
+            event["paper_epoch_id"] = epoch_id
+            event["mode"] = "PAPER"
+            event["bot"] = "FALCON"
         event["event_id"] = _outcome_event_id(outcome)
         pending_outcome_events.append(event)
         evaluated_now.append(outcome)
 
-    stats["updated_at"] = _now_br()
-    if not _write_json(PAPER_POSITIONS_FILE, positions):
+    if evaluated_now:
+        stats["updated_at"] = _now_br()
+    existing_event_ids = set()
+    if pending_outcome_events:
+        try:
+            existing_event_ids = _existing_outcome_event_ids(
+                log_path,
+                expected_epoch_id=epoch_id if epoch_falcon_store else None,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "status": "OUTCOME_STATE_INVALID",
+                "stage": "outcome_log",
+                "error_type": type(exc).__name__,
+                "generated_at": _now_br(),
+                "version": VERSION,
+            }
+    if evaluated_now and not _write_json(positions_path, positions):
         return {
             "ok": False,
             "status": "OUTCOME_PERSISTENCE_FAILED",
@@ -809,11 +1063,10 @@ def _evaluate_closed_paper_trades_locked(force: bool = False) -> Dict[str, Any]:
         }
     if pending_outcome_events:
         try:
-            existing_event_ids = _existing_outcome_event_ids(OUTCOME_LOG_FILE)
             for event in pending_outcome_events:
                 if event["event_id"] in existing_event_ids:
                     continue
-                _append_jsonl(OUTCOME_LOG_FILE, event)
+                _append_jsonl(log_path, event)
                 existing_event_ids.add(event["event_id"])
         except Exception as exc:
             return {
@@ -825,7 +1078,7 @@ def _evaluate_closed_paper_trades_locked(force: bool = False) -> Dict[str, Any]:
                 "generated_at": _now_br(),
                 "version": VERSION,
             }
-    if not _write_json(OUTCOME_STATS_FILE, stats):
+    if evaluated_now and not _write_json(stats_path, stats):
         return {
             "ok": False,
             "status": "OUTCOME_PERSISTENCE_PARTIAL",
@@ -842,19 +1095,235 @@ def _evaluate_closed_paper_trades_locked(force: bool = False) -> Dict[str, Any]:
         "generated_at": _now_br(),
         "evaluated_count": len(evaluated_now),
         "skipped_count": len(skipped),
+        "quarantined_legacy_falcon_count": quarantined_falcon_count,
         "evaluated": evaluated_now,
         "skipped": skipped[:50],
         "stats": stats,
     }
 
 
-def evaluate_closed_paper_trades(force: bool = False) -> Dict[str, Any]:
+def evaluate_closed_paper_trades(
+    force: bool = False, *, epoch_only: bool = False
+) -> Dict[str, Any]:
     """Serialize evaluation with the other writers of the PAPER positions ledger."""
     with PAPER_STATE_LOCK:
-        return _evaluate_closed_paper_trades_locked(force=force)
+        if not _falcon_paper_epoch_selection_present():
+            if epoch_only:
+                return {
+                    "ok": False,
+                    "status": "FALCON_PAPER_EPOCH_NOT_CONFIGURED",
+                    "generated_at": _now_br(),
+                    "version": VERSION,
+                }
+            return _evaluate_closed_paper_trades_locked(force=force)
+
+        try:
+            if not callable(load_configured_active_falcon_paper_epoch_context):
+                raise ImportError("FALCON_PAPER_EPOCH_HELPER_UNAVAILABLE")
+            epoch_context = load_configured_active_falcon_paper_epoch_context(
+                data_root=DATA_DIR
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "status": "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID",
+                "error_type": type(exc).__name__,
+                "generated_at": _now_br(),
+                "version": VERSION,
+            }
+        if epoch_context is None:
+            return {
+                "ok": False,
+                "status": "FALCON_PAPER_EPOCH_CONFIGURATION_INCOMPLETE",
+                "generated_at": _now_br(),
+                "version": VERSION,
+            }
+
+        try:
+            epoch_positions_path = epoch_context.state_path("paper_positions")
+            epoch_stats_path = epoch_context.state_path("outcome_stats")
+            epoch_log_path = epoch_context.state_path("outcome_log")
+            epoch_positions, epoch_state_status = read_paper_positions_state(
+                epoch_positions_path
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "status": "FALCON_PAPER_EPOCH_STATE_READ_FAILED",
+                "error_type": type(exc).__name__,
+                "generated_at": _now_br(),
+                "version": VERSION,
+            }
+        if epoch_state_status != "PAPER_STATE_FILES_PRESENT":
+            return {
+                "ok": False,
+                "status": "FALCON_PAPER_EPOCH_STATE_UNAVAILABLE",
+                "epoch_state_status": epoch_state_status,
+                "generated_at": _now_br(),
+                "version": VERSION,
+            }
+        if not isinstance(epoch_positions, list) or any(
+            not _is_falcon_paper_epoch_position(position, epoch_context.epoch_id)
+            for position in epoch_positions
+        ):
+            return {
+                "ok": False,
+                "status": "FALCON_PAPER_EPOCH_STATE_OWNERSHIP_INVALID",
+                "generated_at": _now_br(),
+                "version": VERSION,
+            }
+
+        epoch_result = _evaluate_closed_paper_trades_locked(
+            force=force,
+            positions_path=epoch_positions_path,
+            stats_path=epoch_stats_path,
+            log_path=epoch_log_path,
+            epoch_falcon_store=True,
+            epoch_id=epoch_context.epoch_id,
+        )
+        if not epoch_result.get("ok"):
+            return {
+                "ok": False,
+                "status": "FALCON_PAPER_EPOCH_OUTCOME_EVALUATION_FAILED",
+                "epoch_result": epoch_result,
+                "generated_at": _now_br(),
+                "version": VERSION,
+            }
+
+        if epoch_only:
+            return {
+                "ok": True,
+                "status": "FALCON_PAPER_EPOCH_OUTCOME_EVALUATION_DONE",
+                "version": VERSION,
+                "generated_at": _now_br(),
+                "evaluated_count": epoch_result.get("evaluated_count", 0),
+                "skipped_count": epoch_result.get("skipped_count", 0),
+                "evaluated": epoch_result.get("evaluated", []),
+                "skipped": epoch_result.get("skipped", [])[:50],
+                "stats": {
+                    "falcon_paper_epoch_id": epoch_context.epoch_id,
+                    "falcon_epoch": epoch_result.get("stats"),
+                },
+            }
+
+        shared_result = _evaluate_closed_paper_trades_locked(force=force)
+        if not shared_result.get("ok"):
+            return {
+                "ok": False,
+                "status": "PAPER_OUTCOME_EVALUATION_PARTIAL",
+                "falcon_epoch_result": epoch_result,
+                "shared_result": shared_result,
+                "generated_at": _now_br(),
+                "version": VERSION,
+            }
+        evaluated = list(epoch_result.get("evaluated") or []) + list(
+            shared_result.get("evaluated") or []
+        )
+        skipped = list(epoch_result.get("skipped") or []) + list(
+            shared_result.get("skipped") or []
+        )
+        return {
+            "ok": True,
+            "status": "OUTCOME_EVALUATION_DONE",
+            "version": VERSION,
+            "generated_at": _now_br(),
+            "evaluated_count": len(evaluated),
+            "skipped_count": len(skipped),
+            "quarantined_legacy_falcon_count": shared_result.get(
+                "quarantined_legacy_falcon_count", 0
+            ),
+            "evaluated": evaluated,
+            "skipped": skipped[:50],
+            "stats": {
+                "falcon_paper_epoch_id": epoch_context.epoch_id,
+                "falcon_epoch": epoch_result.get("stats"),
+                **shared_result.get("stats", {}),
+            },
+        }
 
 
 def get_outcome_stats() -> Dict[str, Any]:
+    epoch_configured = _falcon_paper_epoch_selection_present()
+    if epoch_configured:
+        if not (
+            paper_data_mount_verified(DATA_DIR)
+            and paper_data_mount_verified(OUTCOME_STATS_FILE)
+        ):
+            return {
+                "ok": False,
+                "status": "PAPER_DATA_MOUNT_NOT_VERIFIED",
+                "generated_at": _now_br(),
+                "stats": None,
+            }
+        legacy_present = paper_file_exists(OUTCOME_STATS_FILE)
+        if legacy_present:
+            try:
+                stats = json.loads(read_paper_text(OUTCOME_STATS_FILE, encoding="utf-8"))
+            except Exception:
+                return {
+                    "ok": False,
+                    "status": "OUTCOME_STATS_INVALID",
+                    "generated_at": _now_br(),
+                    "stats": None,
+                }
+            if not isinstance(stats, dict):
+                return {
+                    "ok": False,
+                    "status": "OUTCOME_STATS_INVALID",
+                    "generated_at": _now_br(),
+                    "stats": None,
+                }
+        else:
+            stats = {
+                "version": VERSION,
+                "updated_at": None,
+                "global": _empty_bucket(),
+                "by_bot": {},
+                "by_setup": {},
+                "by_symbol": {},
+                "by_side": {},
+                "evaluated_trade_ids": [],
+                "evaluated_closed_execution_keys": [],
+                "evaluated_closed_executions": [],
+            }
+        try:
+            if not callable(load_configured_active_falcon_paper_epoch_context):
+                raise ImportError("FALCON_PAPER_EPOCH_HELPER_UNAVAILABLE")
+            context = load_configured_active_falcon_paper_epoch_context(
+                data_root=DATA_DIR
+            )
+            if context is None:
+                raise ValueError("FALCON_PAPER_EPOCH_CONTEXT_UNAVAILABLE")
+            epoch_stats_path = context.state_path("outcome_stats")
+            if (
+                not paper_data_mount_verified(epoch_stats_path)
+                or not paper_file_exists(epoch_stats_path)
+            ):
+                raise OSError("FALCON_PAPER_EPOCH_OUTCOME_STATS_UNAVAILABLE")
+            epoch_stats = json.loads(
+                read_paper_text(epoch_stats_path, encoding="utf-8")
+            )
+            if not _falcon_epoch_outcome_stats_are_valid(epoch_stats, context.epoch_id):
+                raise ValueError("FALCON_PAPER_EPOCH_OUTCOME_STATS_INVALID")
+        except Exception as exc:
+            return {
+                "ok": False,
+                "status": "FALCON_PAPER_EPOCH_OUTCOME_STATS_INVALID",
+                "error_type": type(exc).__name__,
+                "generated_at": _now_br(),
+                "stats": None,
+            }
+        stats["falcon_paper_epoch"] = epoch_stats
+        return {
+            "ok": True,
+            "status": "OUTCOME_STATS_PRESENT_WITH_FALCON_EPOCH",
+            "legacy_stats_status": (
+                "OUTCOME_STATS_PRESENT" if legacy_present else "OUTCOME_STATS_MISSING"
+            ),
+            "generated_at": _now_br(),
+            "stats": stats,
+        }
+
     if not (
         paper_data_mount_verified(DATA_DIR)
         and paper_data_mount_verified(OUTCOME_STATS_FILE)
@@ -897,6 +1366,7 @@ def get_outcome_stats() -> Dict[str, Any]:
 
 
 def read_outcome_log(limit: int = 20) -> Dict[str, Any]:
+    epoch_configured = _falcon_paper_epoch_selection_present()
     if not paper_data_mount_verified(OUTCOME_LOG_FILE):
         return {
             "ok": False,
@@ -905,7 +1375,8 @@ def read_outcome_log(limit: int = 20) -> Dict[str, Any]:
             "count": None,
             "items": None,
         }
-    if not paper_file_exists(OUTCOME_LOG_FILE):
+    legacy_log_present = paper_file_exists(OUTCOME_LOG_FILE)
+    if not legacy_log_present and not epoch_configured:
         return {
             "ok": True,
             "status": "OUTCOME_LOG_MISSING",
@@ -914,7 +1385,11 @@ def read_outcome_log(limit: int = 20) -> Dict[str, Any]:
             "items": [],
         }
     try:
-        lines = read_paper_text(OUTCOME_LOG_FILE, encoding="utf-8").splitlines()
+        lines = (
+            read_paper_text(OUTCOME_LOG_FILE, encoding="utf-8").splitlines()
+            if legacy_log_present
+            else []
+        )
     except Exception:
         return {
             "ok": False,
@@ -923,18 +1398,75 @@ def read_outcome_log(limit: int = 20) -> Dict[str, Any]:
             "count": None,
             "items": None,
         }
-    selected = lines[-max(1, int(limit)):]
-
     items = []
-    for line in selected:
+    for line in lines:
         try:
-            items.append(json.loads(line))
+            event = json.loads(line)
         except Exception:
             continue
+        if not isinstance(event, dict):
+            continue
+        event_outcome = event.get("outcome")
+        if epoch_configured and (
+            str(event.get("bot") or "").strip().upper() == "FALCON"
+            or (
+                isinstance(event_outcome, dict)
+                and str(event_outcome.get("bot") or "").strip().upper() == "FALCON"
+            )
+        ):
+            continue
+        items.append(event)
+
+    if _falcon_paper_epoch_selection_present():
+        try:
+            if not callable(load_configured_active_falcon_paper_epoch_context):
+                raise ImportError("FALCON_PAPER_EPOCH_HELPER_UNAVAILABLE")
+            context = load_configured_active_falcon_paper_epoch_context(
+                data_root=DATA_DIR
+            )
+            if context is None:
+                raise ValueError("FALCON_PAPER_EPOCH_CONTEXT_UNAVAILABLE")
+            epoch_log_path = context.state_path("outcome_log")
+            if not paper_data_mount_verified(epoch_log_path):
+                raise OSError("PAPER_DATA_MOUNT_NOT_VERIFIED")
+            if not paper_file_exists(epoch_log_path):
+                raise FileNotFoundError("FALCON_PAPER_EPOCH_OUTCOME_LOG_MISSING")
+            epoch_lines = read_paper_text(epoch_log_path, encoding="utf-8").splitlines()
+            for line in epoch_lines:
+                try:
+                    event = json.loads(line)
+                except Exception as exc:
+                    raise ValueError("FALCON_PAPER_EPOCH_OUTCOME_LOG_INVALID") from exc
+                outcome = event.get("outcome") if isinstance(event, dict) else None
+                if (
+                    not isinstance(event, dict)
+                    or event.get("paper_epoch_id") != context.epoch_id
+                    or event.get("mode") != "PAPER"
+                    or str(event.get("bot") or "").strip().upper() != "FALCON"
+                    or not isinstance(outcome, dict)
+                    or outcome.get("paper_epoch_id") not in (None, context.epoch_id)
+                    or str(outcome.get("bot") or "").strip().upper() != "FALCON"
+                ):
+                    raise ValueError("FALCON_PAPER_EPOCH_OUTCOME_LOG_OWNERSHIP_INVALID")
+                items.append(event)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "status": "FALCON_PAPER_EPOCH_OUTCOME_LOG_INVALID",
+                "error_type": type(exc).__name__,
+                "generated_at": _now_br(),
+                "count": None,
+                "items": None,
+            }
+
+    items = items[-max(1, int(limit)):]
 
     return {
         "ok": True,
         "status": "OUTCOME_LOG_PRESENT",
+        "legacy_log_status": (
+            "OUTCOME_LOG_PRESENT" if legacy_log_present else "OUTCOME_LOG_MISSING"
+        ),
         "generated_at": _now_br(),
         "count": len(items),
         "items": items,

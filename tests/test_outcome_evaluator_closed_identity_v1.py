@@ -86,6 +86,84 @@ def test_outcome_event_append_flushes_and_fsyncs(evaluator, monkeypatch):
     assert len(fsync_calls) == 1
 
 
+def test_epoch_outcome_event_ids_are_scoped_to_epoch(evaluator):
+    first = {
+        "trade_id": "FALCON-SAME-TRADE-ID",
+        "closed_execution_key": "same-close-key",
+        "paper_epoch_id": "paper-epoch-one",
+    }
+    second = {**first, "paper_epoch_id": "paper-epoch-two"}
+
+    assert evaluator._outcome_event_id(first) != evaluator._outcome_event_id(second)
+
+
+def test_epoch_outcome_log_rejects_foreign_epoch_event(evaluator, tmp_path):
+    path = tmp_path / "epoch-outcomes.jsonl"
+    event = {
+        "event": "PAPER_OUTCOME_EVALUATED",
+        "paper_epoch_id": "foreign-epoch",
+        "mode": "PAPER",
+        "bot": "FALCON",
+        "outcome": {"bot": "FALCON", "trade_id": "foreign"},
+    }
+    path.write_text(json.dumps(event) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="OWNERSHIP_INVALID"):
+        evaluator._existing_outcome_event_ids(
+            path, expected_epoch_id="active-epoch"
+        )
+
+
+def test_epoch_stats_and_log_remain_readable_without_legacy_ledgers(
+    evaluator, monkeypatch, tmp_path
+):
+    epoch_id = "paper-epoch-read-only"
+    epoch_stats = tmp_path / "epoch-outcome-stats.json"
+    epoch_log = tmp_path / "epoch-outcome-log.jsonl"
+    epoch_stats.write_text(
+        json.dumps(
+            {
+                "falcon_paper_epoch_id": epoch_id,
+                "global": evaluator._empty_bucket(),
+                "by_bot": {},
+                "evaluated_trade_ids": [],
+                "evaluated_closed_execution_keys": [],
+                "evaluated_closed_executions": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    epoch_log.write_text("", encoding="utf-8")
+
+    class EpochContext:
+        epoch_id = "paper-epoch-read-only"
+
+        @staticmethod
+        def state_path(name):
+            return {
+                "outcome_stats": epoch_stats,
+                "outcome_log": epoch_log,
+            }[name]
+
+    monkeypatch.setenv("CENTRAL_FALCON_PAPER_EPOCH_ID", epoch_id)
+    monkeypatch.setenv("CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT", "a" * 40)
+    monkeypatch.setattr(
+        evaluator,
+        "load_configured_active_falcon_paper_epoch_context",
+        lambda **_kwargs: EpochContext(),
+    )
+
+    stats = evaluator.get_outcome_stats()
+    log = evaluator.read_outcome_log()
+
+    assert stats["ok"] is True
+    assert stats["legacy_stats_status"] == "OUTCOME_STATS_MISSING"
+    assert stats["stats"]["falcon_paper_epoch"]["falcon_paper_epoch_id"] == epoch_id
+    assert log["ok"] is True
+    assert log["legacy_log_status"] == "OUTCOME_LOG_MISSING"
+    assert log["items"] == []
+
+
 def test_same_trade_id_distinct_lifecycles_are_evaluated_independently(
     evaluator,
 ):

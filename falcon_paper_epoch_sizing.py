@@ -1,0 +1,141 @@
+"""Build a sizing plan for the isolated Falcon PAPER epoch only.
+
+The simulated notional is deliberately separate from every LIVE sizing
+setting. This module does not submit orders or write state.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+from typing import Any
+
+from falcon_signal_identity import (
+    falcon_signal_identity_receipt,
+    validate_falcon_signal_epoch_freshness,
+)
+
+
+PAPER_NOTIONAL_ENV = "FALCON_PAPER_NOTIONAL_USDT"
+DEFAULT_PAPER_NOTIONAL_USDT = 10.0
+_SAFE_EPOCH_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
+
+
+def _finite_positive(value: Any, error_code: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(error_code)
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(error_code) from exc
+    if not math.isfinite(number) or number <= 0:
+        raise ValueError(error_code)
+    return number
+
+
+def falcon_paper_notional_usdt() -> float:
+    """Return explicit PAPER notional; never read or fall back to LIVE config."""
+    configured = os.environ.get(PAPER_NOTIONAL_ENV)
+    if configured is None:
+        return DEFAULT_PAPER_NOTIONAL_USDT
+    return _finite_positive(configured, "FALCON_PAPER_NOTIONAL_INVALID")
+
+
+def build_falcon_paper_epoch_plan(
+    signal: Any,
+    *,
+    paper_epoch_id: Any,
+    signal_candle_cutoff_ms: Any,
+    notional_usdt: Any = None,
+) -> dict[str, Any]:
+    """Create an in-memory executor plan from one validated PAPER signal.
+
+    Quantity is linear-contract quote notional divided by entry price. Exchange
+    precision/minimums are intentionally not queried because this is simulation
+    only. The caller must still validate active epoch authority and persistence.
+    """
+    if not isinstance(signal, dict):
+        raise ValueError("FALCON_PAPER_SIGNAL_INVALID")
+    if str(signal.get("bot") or "").strip().upper() != "FALCON":
+        raise ValueError("FALCON_PAPER_SIGNAL_OWNER_INVALID")
+    if not isinstance(paper_epoch_id, str) or not _SAFE_EPOCH_ID.fullmatch(
+        paper_epoch_id
+    ):
+        raise ValueError("FALCON_PAPER_EPOCH_ID_INVALID")
+
+    signal_id = (
+        signal.get("signal_id")
+        if "signal_id" in signal
+        else signal.get("id")
+    )
+    if not isinstance(signal_id, str) or not signal_id.strip() or len(signal_id) > 256:
+        raise ValueError("FALCON_PAPER_SIGNAL_ID_INVALID")
+    freshness = validate_falcon_signal_epoch_freshness(
+        signal, signal_candle_cutoff_ms
+    )
+    if freshness.get("ok") is not True:
+        raise ValueError(str(freshness.get("status") or "FALCON_PAPER_SIGNAL_IDENTITY_INVALID"))
+    identity_receipt = falcon_signal_identity_receipt(signal)
+    if identity_receipt is None:
+        raise ValueError("FALCON_PAPER_SIGNAL_IDENTITY_INVALID")
+    symbol = signal.get("symbol")
+    setup = signal.get("setup")
+    if not isinstance(symbol, str) or not symbol.strip():
+        raise ValueError("FALCON_PAPER_SYMBOL_INVALID")
+    if not isinstance(setup, str) or not setup.strip():
+        raise ValueError("FALCON_PAPER_SETUP_INVALID")
+
+    raw_side = str(signal.get("side") or "").strip().upper()
+    side = {"BUY": "LONG", "SELL": "SHORT"}.get(raw_side, raw_side)
+    if side not in {"LONG", "SHORT"}:
+        raise ValueError("FALCON_PAPER_SIDE_INVALID")
+
+    entry = _finite_positive(signal.get("entry"), "FALCON_PAPER_ENTRY_INVALID")
+    stop = _finite_positive(
+        signal.get("stop", signal.get("initial_stop")),
+        "FALCON_PAPER_STOP_INVALID",
+    )
+    tp50 = _finite_positive(signal.get("tp50"), "FALCON_PAPER_TP50_INVALID")
+    if side == "LONG" and stop >= entry:
+        raise ValueError("FALCON_PAPER_STOP_GEOMETRY_INVALID")
+    if side == "SHORT" and stop <= entry:
+        raise ValueError("FALCON_PAPER_STOP_GEOMETRY_INVALID")
+    if side == "LONG" and tp50 <= entry:
+        raise ValueError("FALCON_PAPER_TP50_GEOMETRY_INVALID")
+    if side == "SHORT" and tp50 >= entry:
+        raise ValueError("FALCON_PAPER_TP50_GEOMETRY_INVALID")
+
+    notional = (
+        falcon_paper_notional_usdt()
+        if notional_usdt is None
+        else _finite_positive(notional_usdt, "FALCON_PAPER_NOTIONAL_INVALID")
+    )
+    requested_qty = notional / entry
+    if not math.isfinite(requested_qty) or requested_qty <= 0:
+        raise ValueError("FALCON_PAPER_QUANTITY_INVALID")
+
+    return {
+        "status": "READY_FOR_EXECUTION",
+        "idempotency_key": (
+            "FALCON-PAPER-EPOCH:" + paper_epoch_id + ":" + signal_id.strip()
+        ),
+        "requested_qty": requested_qty,
+        "capital_allocated": notional,
+        "payload": {
+            "bot": "FALCON",
+            "symbol": symbol.strip().upper().replace("/", "").replace(":USDT", ""),
+            "side": side,
+            "setup": setup.strip(),
+            "entry": entry,
+            "sl": stop,
+            "tp50": tp50,
+            "risk_pct": signal.get("risk_pct"),
+            "ny_date": signal.get("ny_date"),
+            "signal_id": signal_id.strip(),
+            "paper_epoch_id": paper_epoch_id,
+            "signal_identity_receipt": identity_receipt,
+            "execution_mode": "PAPER",
+            "paper_notional_usdt": notional,
+        },
+    }

@@ -1,0 +1,448 @@
+"""Read-only loader for an explicitly staged Falcon PAPER epoch.
+
+This module does not create or activate epochs and never mutates a Registry.
+The active context binds the unchanged historical latch and a pre-existing
+epoch Registry; Falcon PAPER positions, management and outcomes use the
+isolated integrated-paper file ledger. Generic Central Registry sync excludes
+epoch Falcon by design, so that Registry is not the authority for epoch
+execution and must not be presented as containing its trades.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import hashlib
+import json
+import os
+import re
+import sys
+import threading
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from types import ModuleType
+
+from paper_state_storage import paper_data_mount_verified, paper_file_exists, read_paper_text
+from paper_state_storage import resolve_paper_data_dir
+
+
+MANIFEST_VERSION = "FALCON_PAPER_EPOCH_AUTHORITY_V2"
+ACTIVATION_RECEIPT_VERSION = "FALCON_PAPER_EPOCH_ACTIVATION_V1"
+PERSISTENCE_LATCH_VERSION = "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1"
+MANIFEST_FILENAME = "manifest.json"
+ACTIVATION_RECEIPT_FILENAME = "activation_receipt.json"
+REGISTRY_FILENAME = "trade_registry.json"
+LEGACY_LATCH_FILENAME = "falcon_paper_persistence_reconciliation.json"
+EPOCHS_DIRECTORY = "paper_epochs"
+REGISTRY_MODULE_FILENAME = "trade_registry.py"
+MANIFEST_MAX_BYTES = 16 * 1024
+LEGACY_LATCH_MAX_BYTES = 16 * 1024
+EPOCH_ID_ENV = "CENTRAL_FALCON_PAPER_EPOCH_ID"
+EPOCH_SOURCE_COMMIT_ENV = "CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT"
+_TRUE_ENV_VALUES = frozenset({"1", "true", "yes", "sim", "on"})
+_FALSE_ENV_VALUES = frozenset({"0", "false", "no", "off"})
+EPOCH_STATE_FILES = {
+    "paper_positions": "paper_integrated_positions.json",
+    "paper_seen": "paper_integrated_seen.json",
+    "paper_log": "paper_integrated_executor_log.jsonl",
+    "lifecycle_log": "paper_lifecycle_log.jsonl",
+    "outcome_log": "outcome_evaluator_log.jsonl",
+    "outcome_stats": "outcome_stats.json",
+    "reconciliation_latch": "falcon_paper_epoch_reconciliation.json",
+}
+EPOCH_REDIS_KEYS = {
+    "falcon:positions": "positions",
+    "falcon:signals": "signals",
+    "falcon:trades": "trades",
+    "falcon:events": "events",
+    "falcon:funnel": "funnel",
+    "falcon:last_scanned_candles_by_symbol": "last_scanned_candles_by_symbol",
+    "falcon:cooldowns": "cooldowns",
+    "falcon:management_alert_guard:v1": "management_alert_guard_v1",
+    "falcon:central_only_reconcile:tombstones:v1": "central_only_reconcile_tombstones_v1",
+}
+
+_SAFE_EPOCH_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_GIT_SHA = re.compile(r"^[0-9a-f]{40}$")
+_MODULE_CACHE: dict[tuple[str, str], ModuleType] = {}
+_MODULE_CACHE_LOCK = threading.RLock()
+
+
+def _validate_manifest(
+    payload: object,
+    epoch_id: str,
+    expected_source_commit: str,
+    *,
+    expected_status: str,
+) -> dict:
+    if not isinstance(payload, dict):
+        raise ValueError("FALCON_PAPER_EPOCH_MANIFEST_INVALID")
+    if (
+        payload.get("version") != MANIFEST_VERSION
+        or payload.get("epoch_id") != epoch_id
+        or payload.get("status") != expected_status
+        or payload.get("legacy_history_status") != "QUARANTINED_UNRECONCILED"
+    ):
+        raise ValueError("FALCON_PAPER_EPOCH_MANIFEST_INVALID")
+
+    latch_digest = payload.get("legacy_latch_sha256")
+    source_commit = payload.get("source_commit")
+    if not isinstance(latch_digest, str) or not _SHA256.fullmatch(latch_digest):
+        raise ValueError("FALCON_PAPER_EPOCH_MANIFEST_INVALID")
+    if (
+        not isinstance(source_commit, str)
+        or not _GIT_SHA.fullmatch(source_commit)
+        or source_commit != expected_source_commit
+    ):
+        raise ValueError("FALCON_PAPER_EPOCH_SOURCE_COMMIT_MISMATCH")
+    if expected_status == "ACTIVE":
+        activation = payload.get("activation")
+        activated_at = activation.get("activated_at_utc") if isinstance(activation, dict) else None
+        try:
+            parsed_activated_at = datetime.fromisoformat(
+                str(activated_at).replace("Z", "+00:00")
+            )
+        except (TypeError, ValueError):
+            parsed_activated_at = None
+        if (
+            not isinstance(activation, dict)
+            or activation.get("version") != ACTIVATION_RECEIPT_VERSION
+            or activation.get("epoch_id_confirmation") != epoch_id
+            or activation.get("source_commit_confirmation") != source_commit
+            or not isinstance(activation.get("pre_activation_manifest_sha256"), str)
+            or not _SHA256.fullmatch(activation["pre_activation_manifest_sha256"])
+            or parsed_activated_at is None
+            or parsed_activated_at.tzinfo is None
+        ):
+            raise ValueError("FALCON_PAPER_EPOCH_ACTIVATION_RECEIPT_INVALID")
+    signal_candle_cutoff_ms = payload.get("signal_candle_cutoff_ms")
+    if (
+        isinstance(signal_candle_cutoff_ms, bool)
+        or not isinstance(signal_candle_cutoff_ms, int)
+        or signal_candle_cutoff_ms <= 0
+    ):
+        raise ValueError("FALCON_PAPER_EPOCH_SIGNAL_CUTOFF_INVALID")
+    return payload
+
+
+def _validate_legacy_latch(root: Path, manifest: dict) -> None:
+    latch_path = root / LEGACY_LATCH_FILENAME
+    _assert_regular_path(
+        latch_path, missing_error="FALCON_PAPER_EPOCH_LEGACY_LATCH_MISSING"
+    )
+    try:
+        latch_text = read_paper_text(
+            latch_path, encoding="utf-8", max_bytes=LEGACY_LATCH_MAX_BYTES
+        )
+        latch = json.loads(latch_text)
+    except Exception as exc:
+        raise ValueError("FALCON_PAPER_EPOCH_LEGACY_LATCH_INVALID") from exc
+    if (
+        not isinstance(latch, dict)
+        or latch.get("version") != "FALCON_PAPER_PERSISTENCE_LATCH_V1"
+        or latch.get("reconciliation_required") is not True
+    ):
+        raise ValueError("FALCON_PAPER_EPOCH_LEGACY_LATCH_INVALID")
+    actual_digest = hashlib.sha256(latch_text.encode("utf-8")).hexdigest()
+    if actual_digest != manifest.get("legacy_latch_sha256"):
+        raise ValueError("FALCON_PAPER_EPOCH_LEGACY_LATCH_MISMATCH")
+
+
+def _assert_regular_path(path: Path, *, missing_error: str) -> None:
+    if path.is_symlink():
+        raise OSError("FALCON_PAPER_EPOCH_SYMLINK_REJECTED")
+    if not paper_data_mount_verified(path):
+        raise OSError("PAPER_DATA_MOUNT_NOT_VERIFIED")
+    if not paper_file_exists(path):
+        raise FileNotFoundError(missing_error)
+
+
+def _load_registry_module(epoch_id: str, registry_path: Path, module_path: Path) -> ModuleType:
+    cache_key = (epoch_id, str(registry_path))
+    with _MODULE_CACHE_LOCK:
+        cached = _MODULE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+        module_name = "_falcon_paper_epoch_registry_" + re.sub(
+            r"[^a-zA-Z0-9_]", "_", f"{epoch_id}_{abs(hash(str(registry_path)))}"
+        )
+        spec = importlib.util.spec_from_file_location(module_name, module_path)
+        if spec is None or spec.loader is None:
+            raise ImportError("FALCON_PAPER_EPOCH_REGISTRY_MODULE_UNAVAILABLE")
+        module = importlib.util.module_from_spec(spec)
+        # The alias receives its own Registry lock and storage globals. The
+        # legacy path is set equal to the epoch path, so load_registry cannot
+        # copy or migrate the central/legacy Registry into this epoch.
+        module.DATA_DIR = str(registry_path.parent)
+        module.TRADE_REGISTRY_FILE = str(registry_path)
+        module.TRADE_REGISTRY_LEGACY_FILE = str(registry_path)
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+            # exec_module initializes the module globals from source; reapply
+            # the isolated paths before any Registry API can run.
+            module.DATA_DIR = str(registry_path.parent)
+            module.TRADE_REGISTRY_FILE = str(registry_path)
+            module.TRADE_REGISTRY_LEGACY_FILE = str(registry_path)
+            snapshot = module.load_registry_read_only()
+            if not isinstance(snapshot, dict):
+                raise ValueError("FALCON_PAPER_EPOCH_REGISTRY_INVALID")
+        except Exception:
+            sys.modules.pop(module_name, None)
+            raise
+        _MODULE_CACHE[cache_key] = module
+        return module
+
+
+def _load_falcon_paper_epoch_registry(
+    epoch_id: str,
+    *,
+    expected_source_commit: str,
+    data_root: Path | str | None = None,
+    require_empty_registry: bool = False,
+    expected_status: str,
+) -> ModuleType:
+    """Load an already-staged epoch Registry without creating storage.
+
+    The manifest must explicitly quarantine the unreconciled legacy history,
+    bind the epoch to the expected code commit, and be accompanied by an
+    already-existing Registry file. Any missing file, malformed manifest,
+    symlink or unverified storage mount fails closed. No legacy Registry
+    fallback or automatic empty-file initialization is permitted here. Set
+    ``require_empty_registry=True`` only while validating the initial staging
+    state; normal runtime reloads must allow the Registry to contain trades
+    written by this epoch.
+    """
+    if not isinstance(epoch_id, str) or not _SAFE_EPOCH_ID.fullmatch(epoch_id):
+        raise ValueError("FALCON_PAPER_EPOCH_ID_INVALID")
+    if not isinstance(expected_source_commit, str) or not _GIT_SHA.fullmatch(
+        expected_source_commit
+    ):
+        raise ValueError("FALCON_PAPER_EPOCH_SOURCE_COMMIT_INVALID")
+
+    root = Path(data_root) if data_root is not None else resolve_paper_data_dir(__file__)
+    if root.is_symlink():
+        raise OSError("FALCON_PAPER_EPOCH_SYMLINK_REJECTED")
+    try:
+        root = root.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise OSError("FALCON_PAPER_EPOCH_DATA_ROOT_UNAVAILABLE") from exc
+    if not root.is_dir() or root.is_symlink() or not paper_data_mount_verified(root):
+        raise OSError("PAPER_DATA_MOUNT_NOT_VERIFIED")
+
+    epochs_root = root / EPOCHS_DIRECTORY
+    epoch_dir = epochs_root / epoch_id
+    if epochs_root.is_symlink() or epoch_dir.is_symlink():
+        raise OSError("FALCON_PAPER_EPOCH_SYMLINK_REJECTED")
+    try:
+        resolved_epochs = epochs_root.resolve(strict=True)
+        resolved_epoch = epoch_dir.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise FileNotFoundError("FALCON_PAPER_EPOCH_DIRECTORY_MISSING") from exc
+    if resolved_epoch.parent != resolved_epochs or not resolved_epoch.is_dir():
+        raise OSError("FALCON_PAPER_EPOCH_PATH_INVALID")
+
+    manifest_path = resolved_epoch / MANIFEST_FILENAME
+    registry_path = resolved_epoch / REGISTRY_FILENAME
+    _assert_regular_path(
+        manifest_path, missing_error="FALCON_PAPER_EPOCH_MANIFEST_MISSING"
+    )
+    _assert_regular_path(
+        registry_path, missing_error="FALCON_PAPER_EPOCH_REGISTRY_MISSING"
+    )
+
+    try:
+        manifest_text = read_paper_text(
+            manifest_path, encoding="utf-8", max_bytes=MANIFEST_MAX_BYTES
+        )
+        manifest = json.loads(manifest_text)
+    except Exception as exc:
+        raise ValueError("FALCON_PAPER_EPOCH_MANIFEST_INVALID") from exc
+    _validate_manifest(
+        manifest,
+        epoch_id,
+        expected_source_commit,
+        expected_status=expected_status,
+    )
+    if expected_status == "ACTIVE":
+        receipt_path = resolved_epoch / ACTIVATION_RECEIPT_FILENAME
+        _assert_regular_path(
+            receipt_path, missing_error="FALCON_PAPER_EPOCH_ACTIVATION_RECEIPT_MISSING"
+        )
+        try:
+            receipt = json.loads(
+                read_paper_text(
+                    receipt_path, encoding="utf-8", max_bytes=MANIFEST_MAX_BYTES
+                )
+            )
+        except Exception as exc:
+            raise ValueError("FALCON_PAPER_EPOCH_ACTIVATION_RECEIPT_INVALID") from exc
+        activation = manifest["activation"]
+        if (
+            not isinstance(receipt, dict)
+            or receipt.get("version") != ACTIVATION_RECEIPT_VERSION
+            or receipt.get("epoch_id") != epoch_id
+            or receipt.get("source_commit") != expected_source_commit
+            or receipt.get("legacy_latch_sha256") != manifest["legacy_latch_sha256"]
+            or receipt.get("pre_activation_manifest_sha256")
+            != activation.get("pre_activation_manifest_sha256")
+            or receipt.get("activated_at_utc") != activation.get("activated_at_utc")
+            or receipt.get("epoch_id_confirmation") != epoch_id
+            or receipt.get("source_commit_confirmation") != expected_source_commit
+        ):
+            raise ValueError("FALCON_PAPER_EPOCH_ACTIVATION_RECEIPT_INVALID")
+    _validate_legacy_latch(root, manifest)
+
+    module_path = Path(__file__).resolve().with_name(REGISTRY_MODULE_FILENAME)
+    if module_path.is_symlink() or not module_path.is_file():
+        raise ImportError("FALCON_PAPER_EPOCH_REGISTRY_MODULE_UNAVAILABLE")
+    module = _load_registry_module(epoch_id, registry_path, module_path)
+    module.FALCON_PAPER_EPOCH_SIGNAL_CANDLE_CUTOFF_MS = manifest[
+        "signal_candle_cutoff_ms"
+    ]
+    if require_empty_registry:
+        snapshot = module.load_registry_read_only()
+        if (
+            not isinstance(snapshot, dict)
+            or not isinstance(snapshot.get("open_trades"), dict)
+            or snapshot["open_trades"]
+            or not isinstance(snapshot.get("closed_trades"), list)
+            or snapshot["closed_trades"]
+        ):
+            raise ValueError("FALCON_PAPER_EPOCH_REGISTRY_NOT_EMPTY")
+    return module
+
+
+def load_prepared_falcon_paper_epoch_registry(
+    epoch_id: str,
+    *,
+    expected_source_commit: str,
+    data_root: Path | str | None = None,
+    require_empty_registry: bool = False,
+) -> ModuleType:
+    """Load a staged, non-active epoch for local validation only."""
+    return _load_falcon_paper_epoch_registry(
+        epoch_id,
+        expected_source_commit=expected_source_commit,
+        data_root=data_root,
+        require_empty_registry=require_empty_registry,
+        expected_status="PREPARED",
+    )
+
+
+@dataclass(frozen=True)
+class FalconPaperEpochContext:
+    """Validated active epoch paths and its isolated Registry module.
+
+    Constructing a context never creates files or changes the legacy latch.
+    Callers remain responsible for validating every state reader and writer.
+    """
+
+    epoch_id: str
+    epoch_dir: Path
+    registry: ModuleType
+    signal_candle_cutoff_ms: int
+
+    def state_path(self, name: str) -> Path:
+        filename = EPOCH_STATE_FILES.get(name)
+        if filename is None:
+            raise ValueError("FALCON_PAPER_EPOCH_STATE_NAME_INVALID")
+        return self.epoch_dir / filename
+
+    def redis_key(self, legacy_key: str) -> str:
+        suffix = EPOCH_REDIS_KEYS.get(legacy_key)
+        if suffix is None:
+            raise ValueError("FALCON_PAPER_EPOCH_REDIS_KEY_NOT_ISOLATABLE")
+        return f"falcon:paper_epochs:{self.epoch_id}:{suffix}"
+
+
+def load_active_falcon_paper_epoch_context(
+    epoch_id: str,
+    *,
+    expected_source_commit: str,
+    data_root: Path | str | None = None,
+    require_empty_registry: bool = False,
+) -> FalconPaperEpochContext:
+    """Load an explicitly ACTIVE epoch; PREPARED epochs remain unusable."""
+    registry = _load_falcon_paper_epoch_registry(
+        epoch_id,
+        expected_source_commit=expected_source_commit,
+        data_root=data_root,
+        require_empty_registry=require_empty_registry,
+        expected_status="ACTIVE",
+    )
+    root = Path(data_root) if data_root is not None else resolve_paper_data_dir(__file__)
+    epoch_dir = (root.resolve(strict=True) / EPOCHS_DIRECTORY / epoch_id).resolve(
+        strict=True
+    )
+    return FalconPaperEpochContext(
+        epoch_id=epoch_id,
+        epoch_dir=epoch_dir,
+        registry=registry,
+        signal_candle_cutoff_ms=int(
+            registry.FALCON_PAPER_EPOCH_SIGNAL_CANDLE_CUTOFF_MS
+        ),
+    )
+
+
+def load_configured_active_falcon_paper_epoch_context(
+    *, data_root: Path | str | None = None
+) -> FalconPaperEpochContext | None:
+    """Resolve an explicitly configured PAPER epoch without changing mode.
+
+    No epoch configuration preserves the existing runtime selection. Partial
+    configuration, an invalid/absent ACTIVE manifest, or any LIVE-capable
+    mode/flag fails closed. The returned context does not itself establish
+    end-to-end routing; callers must integrate every reader and writer.
+    """
+    epoch_id = os.environ.get(EPOCH_ID_ENV)
+    source_commit = os.environ.get(EPOCH_SOURCE_COMMIT_ENV)
+    if not epoch_id and not source_commit:
+        return None
+    if not epoch_id or not source_commit:
+        raise ValueError("FALCON_PAPER_EPOCH_CONFIGURATION_INCOMPLETE")
+
+    falcon_mode = os.environ.get("FALCON_MODE", "paper").strip().upper()
+    if falcon_mode != "PAPER":
+        raise ValueError("FALCON_PAPER_EPOCH_REQUIRES_PAPER_MODE")
+    paper_enabled = os.environ.get(
+        "CENTRAL_PAPER_EXECUTION_ENABLED", "false"
+    ).strip().lower()
+    if paper_enabled not in _TRUE_ENV_VALUES:
+        raise ValueError("FALCON_PAPER_EPOCH_REQUIRES_PAPER_EXECUTION")
+    if os.environ.get("BROKER_DRY_RUN", "true").strip().lower() not in _TRUE_ENV_VALUES:
+        raise ValueError("FALCON_PAPER_EPOCH_REQUIRES_BROKER_DRY_RUN")
+    for variable in (
+        "ENABLE_REAL_TRADING",
+        "CENTRAL_REAL_EXECUTION_ENABLED",
+        "CENTRAL_REAL_PILOT_ENABLED",
+    ):
+        raw_value = os.environ.get(variable)
+        if raw_value is None:
+            raise ValueError("FALCON_PAPER_EPOCH_REAL_CAPABILITY_SETTING_INVALID")
+        normalized_value = raw_value.strip().lower()
+        if normalized_value in _TRUE_ENV_VALUES:
+            raise ValueError("FALCON_PAPER_EPOCH_REJECTS_LIVE_CAPABILITY")
+        if normalized_value not in _FALSE_ENV_VALUES:
+            raise ValueError("FALCON_PAPER_EPOCH_REAL_CAPABILITY_SETTING_INVALID")
+
+    return load_active_falcon_paper_epoch_context(
+        epoch_id,
+        expected_source_commit=source_commit,
+        data_root=data_root,
+    )
+
+
+__all__ = [
+    "MANIFEST_FILENAME",
+    "MANIFEST_VERSION",
+    "PERSISTENCE_LATCH_VERSION",
+    "LEGACY_LATCH_FILENAME",
+    "REGISTRY_FILENAME",
+    "FalconPaperEpochContext",
+    "load_active_falcon_paper_epoch_context",
+    "load_configured_active_falcon_paper_epoch_context",
+    "load_prepared_falcon_paper_epoch_registry",
+]

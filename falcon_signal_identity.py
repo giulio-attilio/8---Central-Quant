@@ -248,6 +248,42 @@ def falcon_signal_identity_receipt(signal: Any) -> dict[str, str] | None:
     return {"version": FALCON_SIGNAL_IDENTITY_VERSION, "sha256": digest}
 
 
+def validate_falcon_signal_epoch_freshness(
+    signal: Any, signal_candle_cutoff_ms: Any
+) -> dict[str, Any]:
+    """Check identity receipt shape and closed-candle epoch freshness.
+
+    This is a structural/replay-boundary check, not a digital signature or
+    proof of an external historical source. Callers must keep their other
+    admission and state-routing gates in force.
+    """
+    cutoff = signal_candle_cutoff_ms
+    if isinstance(cutoff, bool) or not isinstance(cutoff, int) or cutoff <= 0:
+        return {"ok": False, "status": "FALCON_PAPER_EPOCH_SIGNAL_CUTOFF_INVALID"}
+
+    if not isinstance(signal, Mapping):
+        return {"ok": False, "status": "FALCON_SIGNAL_IDENTITY_MISSING"}
+    if not signal.get("signal_id") and not signal.get("signal_identity_version"):
+        return {"ok": False, "status": "FALCON_SIGNAL_IDENTITY_MISSING"}
+    receipt = falcon_signal_identity_receipt(signal)
+    if receipt is None:
+        return {"ok": False, "status": "FALCON_SIGNAL_IDENTITY_INVALID"}
+
+    signal_ts = signal.get("signal_ts")
+    if isinstance(signal_ts, bool) or not isinstance(signal_ts, int) or signal_ts <= 0:
+        return {"ok": False, "status": "FALCON_SIGNAL_CANDLE_TIMESTAMP_INVALID"}
+    if signal_ts <= cutoff:
+        return {"ok": False, "status": "FALCON_SIGNAL_CANDLE_PRECEDES_EPOCH_CUTOFF"}
+
+    return {
+        "ok": True,
+        "status": "FALCON_SIGNAL_IDENTITY_AND_EPOCH_FRESHNESS_VALIDATED",
+        "identity_receipt_version": receipt["version"],
+        "signal_ts": signal_ts,
+        "signal_candle_cutoff_ms": cutoff,
+    }
+
+
 __all__ = [
     "FALCON_SIGNAL_BIRTH_BASIS",
     "FalconSignalIdentityConstructionError",
@@ -259,4 +295,5 @@ __all__ = [
     "build_falcon_signal_identity",
     "canonical_falcon_signal_identity_material",
     "falcon_signal_identity_receipt",
+    "validate_falcon_signal_epoch_freshness",
 ]

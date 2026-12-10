@@ -1,7 +1,7 @@
 """Run the existing Falcon safety regressions without external access.
 
 Usage: python3 -I tests/run_falcon_pilot_minimal_offline.py
-       [--upstash-sdk-contract|--account-client-order-authority|--live-position-risk-gate|--position-snapshot-reuse|--paper-registry-source-preview|--paper-registry-source-capture|--falcon-telegram-command-auth|--telegram-command-auth|--central-telegram-command-auth|--history-memory-state-io|--history-render-rewrite-guard|--lifecycle-shadow-bridge-storage-guard|--central-runtime-lock-guard|--paper-main-storage-guard|--data-status-lock-guard|--arb-tail-storage-guard|--policy-storage-guard|--journal-learning-storage-guard|--memory-profiler-storage-guard|--paper-integrated-disk-guard-no-flask|--predator-daily-summary-storage-guard|--personal-lifecycle-completeness|--personal-lifecycle-no-ccxt|--falcon-signal-identity]
+       [--upstash-sdk-contract|--account-client-order-authority|--live-position-risk-gate|--position-snapshot-reuse|--paper-registry-source-preview|--paper-registry-source-capture|--falcon-telegram-command-auth|--telegram-command-auth|--central-telegram-command-auth|--history-memory-state-io|--history-render-rewrite-guard|--lifecycle-shadow-bridge-storage-guard|--central-runtime-lock-guard|--paper-main-storage-guard|--data-status-lock-guard|--arb-tail-storage-guard|--policy-storage-guard|--journal-learning-storage-guard|--memory-profiler-storage-guard|--paper-integrated-disk-guard-no-flask|--paper-seen-ledger-missing|--paper-executor-idempotency|--predator-daily-summary-storage-guard|--market-data-throttle|--personal-lifecycle-completeness|--personal-lifecycle-no-ccxt|--falcon-signal-identity|--falcon-paper-epoch|--falcon-paper-epoch-staging|--falcon-paper-epoch-integration|--falcon-management-safety|--falcon-events-redis|--personal-http-auth|--risk-registry-epoch-check]
 Some tests import main.py, so runtime auto-start is disabled before collection.
 Pytest is loaded only after network, subprocess and .env-file access are denied.
 """
@@ -291,6 +291,7 @@ if __name__ == "__main__":
         )
     elif sys.argv[1:] == ["--market-data-throttle"]:
         cases = (
+            "test_exchange_ohlcv_candle_cache_v1.py",
             "test_exchange_manager_throttle_v1.py",
             "test_exchange_ohlcv_rate_limit_v1.py",
             "test_exchange_throttle_policy_v1.py",
@@ -326,6 +327,8 @@ if __name__ == "__main__":
         )
     elif sys.argv[1:] == ["--paper-integrated-disk-guard-no-flask"]:
         cases = (
+            "test_falcon_management_safety_v1.py",
+            "test_falcon_paper_epoch_registry_offline.py",
             "test_paper_executor_integrated_idempotency_v1.py",
             "test_paper_executor_data_dir_resolution_v1.py",
             "test_execution_pipeline_status_paper_state_v1.py",
@@ -337,6 +340,11 @@ if __name__ == "__main__":
             "test_trade_close_outcome_semantic_recurrence_v1.py",
             "test_trade_lifecycle_shadow_storage_guard_v1.py",
         )
+    elif sys.argv[1:] == ["--paper-seen-ledger-missing"]:
+        cases = ("test_paper_executor_integrated_idempotency_v1.py",)
+        filters = ["-k", "test_missing_seen_ledger_blocks_without_initializing_or_logging"]
+    elif sys.argv[1:] == ["--paper-executor-idempotency"]:
+        cases = ("test_paper_executor_integrated_idempotency_v1.py",)
     elif sys.argv[1:] == ["--paper-lifecycle-disk-failures"]:
         cases = ("test_timeline_single_writer.py",)
         filters = ["-k", "paper_lifecycle"]
@@ -351,6 +359,23 @@ if __name__ == "__main__":
         cases = ("test_trading_mode_defaults_fail_closed_v1.py",)
     elif sys.argv[1:] == ["--falcon-signal-identity"]:
         cases = ("test_falcon_signal_identity_v2_7a_1.py",)
+    elif sys.argv[1:] == ["--falcon-paper-epoch"]:
+        cases = (
+            "test_falcon_paper_epoch_registry_offline.py",
+            "test_falcon_paper_epoch_sizing_offline.py",
+            "test_main_falcon_paper_epoch_exposure_isolation_offline.py",
+        )
+    elif sys.argv[1:] == ["--falcon-paper-epoch-integration"]:
+        cases = ("test_falcon_management_safety_v1.py",)
+        filters = ["-k", "falcon_epoch_scanner"]
+    elif sys.argv[1:] == ["--falcon-paper-epoch-staging"]:
+        cases = ("test_falcon_paper_epoch_staging_offline.py",)
+    elif sys.argv[1:] == ["--falcon-paper-epoch-activation"]:
+        cases = ("test_falcon_paper_epoch_activation_offline.py",)
+    elif sys.argv[1:] == ["--falcon-management-safety"]:
+        cases = ("test_falcon_management_safety_v1.py",)
+    elif sys.argv[1:] == ["--falcon-events-redis"]:
+        cases = ("test_falcon_events_redis_bounded_storage_v1.py",)
     elif sys.argv[1:] == ["--personal-http-auth"]:
         cases = (
             "test_personal_http_auth_gate_v1.py",
@@ -358,6 +383,8 @@ if __name__ == "__main__":
             "test_falcon_central_only_reconciliation.py",
             "test_falcon_manual_close_outcome_reconciliation_v1.py",
         )
+    elif sys.argv[1:] == ["--risk-registry-epoch-check"]:
+        cases = ("test_personal_http_auth_gate_v1.py",)
     elif sys.argv[1:] == ["--learning-cursor-guard"]:
         cases = ("test_executive_policy_learning_cursor_guard_v1.py",)
     elif sys.argv[1:] == ["--telegram-notification-policy"]:
@@ -535,6 +562,10 @@ if __name__ == "__main__":
         filters = []
     elif sys.argv[1:] == ["--paper-integrated-disk-guard"]:
         filters = []
+    elif sys.argv[1:] == ["--paper-seen-ledger-missing"]:
+        filters = ["-k", "test_missing_seen_ledger_blocks_without_initializing_or_logging"]
+    elif sys.argv[1:] == ["--paper-executor-idempotency"]:
+        filters = []
     elif sys.argv[1:] == ["--paper-lifecycle-disk-failures"]:
         filters = ["-k", "paper_lifecycle"]
     elif sys.argv[1:] == ["--paper-lifecycle-integration"]:
@@ -547,8 +578,25 @@ if __name__ == "__main__":
         filters = []
     elif sys.argv[1:] == ["--falcon-signal-identity"]:
         filters = []
+    elif sys.argv[1:] == ["--falcon-paper-epoch"]:
+        filters = []
+    elif sys.argv[1:] == ["--falcon-paper-epoch-integration"]:
+        filters = ["-k", "falcon_epoch_scanner"]
+    elif sys.argv[1:] == ["--falcon-paper-epoch-staging"]:
+        filters = []
+    elif sys.argv[1:] == ["--falcon-paper-epoch-activation"]:
+        filters = []
+    elif sys.argv[1:] == ["--falcon-management-safety"]:
+        filters = []
+    elif sys.argv[1:] == ["--falcon-events-redis"]:
+        filters = []
     elif sys.argv[1:] == ["--personal-http-auth"]:
         filters = []
+    elif sys.argv[1:] == ["--risk-registry-epoch-check"]:
+        filters = [
+            "-k",
+            "risk_registry_check_only_syncs or risk_registry_check_distinguishes_quarantined",
+        ]
     elif sys.argv[1:] == ["--learning-cursor-guard"]:
         filters = []
     elif sys.argv[1:] == ["--telegram-notification-policy"]:
@@ -621,6 +669,8 @@ if __name__ == "__main__":
         ["--c3-dormant-startup"],
         ["--c3-dormant-startup-verbose"],
         ["--can-open-risk"],
+        ["--paper-seen-ledger-missing"],
+        ["--paper-executor-idempotency"],
         ["--paper-integrated-disk-guard"],
         ["--paper-integrated-disk-guard-no-flask"],
         ["--policy-storage-guard"],

@@ -1,0 +1,142 @@
+# Revalidação de prontidão pessoal — 2026-12-10
+
+## Resumo
+
+O trabalho local de isolamento Falcon PAPER continua separado da produção. Não houve commit, push, deploy, reinício, escrita em storage remoto, leitura de segredos ou ordem de exchange. PAPER operacional e LIVE não estão certificados.
+
+## Checkout e correção
+
+- Branch: `codex/personal-falcon-safe-release-20261203`.
+- HEAD comprometido: `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6`.
+- As alterações rastreadas e não rastreadas existentes foram preservadas.
+- A bateria de autenticação encontrou `NameError` em `falcon_project_manual_close_outcome` quando o contexto de teste isolado não inclui a constante de epoch. A função agora usa leitura defensiva do contexto global; quando epoch está configurada, continua exigindo identidade de epoch e modo PAPER no outcome.
+
+## Testes locais offline após a correção
+
+| Ambiente/comando | Resultado |
+|---|---:|
+| Windows — `py -3.14 -I tests/run_falcon_pilot_minimal_offline.py --personal-http-auth` | 253 passed |
+| Windows — `py -3.14 -I tests/run_falcon_pilot_minimal_offline.py --paper-integrated-disk-guard-no-flask` | 392 passed, 13 skipped, 1 deselected, 19 subtests passed |
+| Windows — `py -3.14 -I tests/run_falcon_pilot_minimal_offline.py --falcon-paper-epoch` | 77 passed |
+| Windows — `py -3.14 -I tests/run_falcon_pilot_minimal_offline.py --falcon-paper-epoch-integration` | 2 passed, 177 deselected |
+| WSL Ubuntu — `python3 -I tests/run_falcon_pilot_minimal_offline.py --paper-integrated-disk-guard-no-flask` | 405 passed, 1 deselected, 19 subtests passed |
+| Pytest — outcome evaluator closed identity | 16 passed, 2 skipped; focused epoch selection 3 passed |
+| `py_compile` dos módulos alterados e `git -c core.whitespace=cr-at-eol diff --check` | passaram |
+
+As baterias offline usam fixtures/estado temporário; não provam health persistido no Render, feed de mercado, operação em conta Demo ou prontidão LIVE.
+
+## Render — consulta somente-leitura
+
+- Workspace confirmado: Central Quant (`tea-d8gnnuojo6nc73ep3lg0`).
+- Serviço: `central-robos-bingx` (`srv-d8rtuv9o3t8c73ehav5g`), branch `codex/prod-wsgi-20261125`.
+- Auto-Deploy: Off; uma instância; plano Standard; disco persistente `/data` de 4 GB; health check `/healthz`.
+- Deploy Live consultado: `dep-dcbkmv59fdbs73btf8cg`, SHA `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6`, igual ao HEAD comprometido. Os módulos locais de epoch continuam fora desse deploy.
+- A integração Render não disponibiliza Shell nem Billing. Portanto não foram lidos o health PAPER autenticado, os valores atuais dos modos ou o Billing/custo de publicação. Nenhuma variável ou segredo foi consultado.
+- A aba autenticada do Dashboard aberta no painel do Codex não ficou controlável nesta sessão: a inicialização de Computer Use falhou com `failed to write kernel assets`. A captura enviada é apenas uma imagem; ela não concede leitura/cliques na página. O acesso atual continua limitado às ferramentas Render disponíveis, sem Shell ou Billing.
+- A listagem de variáveis retornou somente nomes, nunca valores; os seletores `CENTRAL_FALCON_PAPER_EPOCH_ID` e `CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT` não estão entre os nomes declarados diretamente no serviço. A ferramenta não lista variáveis herdadas de grupos. O deploy Live segue no commit anterior aos módulos locais da epoch; portanto não há evidência de epoch configurada/operante em produção, mesmo sem inferir os valores atuais dos modos.
+- Smoke test HTTP anônimo, sem ler corpos nem usar credenciais: `/healthz=200`, `/livestatus=401`, `/paper_integrated/health=401`. Isso confirma somente liveness e bloqueio anônimo das duas rotas privadas, não a saúde/admissão PAPER nem os modos atuais.
+- Métricas de CPU, memória e instâncias em 13 amostras de cinco minutos na última hora: 1 instância em todas as amostras, CPU de 0,17 a 0,41 vCPU e memória de 0,78 a 0,97 GB. Esse recorte curto não prova atividade do scanner, integridade do estado PAPER ou estabilidade prolongada.
+- Reconsulta pelo Render MCP confirmou o mesmo deploy Live `dep-dcbkmv59fdbs73btf8cg`/SHA `1ecfa8a`, Auto-Deploy `off`, uma instância, plano Standard, `/data` de 4 GB e health check `/healthz`. Uma consulta adicional mostrou p95 de latência entre 3 e 113 ms nos quatro pontos disponíveis. Os cinco logs de erro retornados são HTTP 502 em `/` ou `/healthz`, entre 2026-12-05 e 2026-12-08, próximos a deploys; não provam falha atual. GET público sem ler corpos nem enviar credenciais retornou `/healthz=200`, `/livestatus=401` e `/paper_integrated/health=401` em 2026-12-10.
+
+## Revisão local do isolamento do Registry — 2026-12-10
+
+Na inspeção de `bots/falcon.py`, com epoch configurada e válida o binding do Falcon usa o módulo Registry isolado; com configuração parcial ou inválida, fica `None`, sem fallback ao Registry legado. `main.sync_trade_registry_from_open_positions()` exclui Falcon quando qualquer seletor de epoch está presente, evita usar seu snapshot para sincronizar/marcar ausentes e preserva os demais bots. A suíte `--registry-writers` (102 passaram) inclui fixtures que verificam que o registro Falcon legado não muda e que outro bot continua sincronizando.
+
+O health ainda registra `falcon_paper_epoch_registry_authoritative=false` / `ISOLATED_REGISTRY_READ_ONLY_NOT_PROJECTED`: não há evidência de projeção da epoch no Registry central genérico. Isso evita contaminar o histórico compartilhado, mas ainda exige revisar as rotas e relatórios genéricos que só leem esse Registry antes de considerar completa a superfície de leitura da epoch; não alterei essa semântica nesta auditoria.
+
+## Gates que continuam abertos
+
+1. Readback recente, sanitizado e autenticado do health PAPER, dos seis controles de modo e do estado persistido no serviço.
+2. Confirmar estado atual de posições/ordens na conta Demo e completar um exercício PAPER controlado (feed, entrada/fill simulado, stop, fechamento e reconciliação).
+3. Revisar/versionar o artefato da epoch e só depois avaliar publicação; custo atual e janela de interrupção precisam ser confirmados antes de qualquer alteração externa.
+4. Preservar o latch e o histórico legado em quarentena; não afirmar reconciliação histórica nem criar estado flat para contornar o bloqueio.
+5. Manter `ENABLE_REAL_TRADING=false`, `BROKER_DRY_RUN=true`, `FALCON_MODE=PAPER`; não ativar LIVE nem enviar ordem real.
+
+## Progresso
+
+### Reexecução de regressão local — 2026-12-10
+
+Reexecutei as suítes principais no checkout atual, em isolamento offline, após confirmar branch, HEAD e status. Todos os processos terminaram com código zero:
+
+| Suíte | Resultado desta rodada |
+|---|---:|
+| `--personal-http-auth` | 253 passed |
+| `--falcon-paper-epoch` | 77 passed |
+| `--falcon-paper-epoch-integration` | 2 passed, 177 deselected |
+| `--registry-writers` | 102 passed |
+| `--paper-integrated-disk-guard-no-flask` | 392 passed, 13 skipped, 1 deselected, 19 subtests passed |
+| `--c3-dormant-startup` | 24 passed, 3 subtests passed |
+
+Essa rodada reforça apenas evidência local/offline; não muda o estado publicado nem fecha os gates operacionais de produção ou Demo. Nenhuma edição de código, commit, push, deploy, escrita remota, leitura de segredo ou mudança de modo foi feita nesta rodada.
+
+Na métrica de seis gates de prontidão definidos em `PERSONAL_READINESS_REVALIDATION_20261209.md`, a evidência local dos gates de validação, C3 e isolamento permanece **3/6 (50%)**. A correção e reexecução desta rodada reforçam o primeiro gate, mas não fecham os três gates operacionais. O percentual de conclusão do projeto inteiro continua **não estimável** sem inventário versionado de todo o escopo. Sem readback de produção, custo confirmado e exercício Demo, a Central Quant não está operacionalizada para trading PAPER e LIVE permanece fora do escopo.
+
+### Correção local do snapshot de exposição PAPER por epoch — continuação 2026-12-10
+
+A revisão da cadeia de risco encontrou que `get_open_positions_central()` priorizava linhas Falcon do Registry legado e podia não compor o ledger ativo da epoch; o caminho genérico de admissão também não exigia o health/integration gate completo da epoch. Isso podia contaminar contagens com posições históricas em quarentena, ou subcontar a epoch. Corrigi localmente `main.py`: com epoch selecionada, posições Falcon do Registry/snapshot legado são filtradas, as posições Falcon abertas são lidas somente do ledger epoch validado e combinadas às posições dos outros bots; falha, configuração parcial, identidade ou ownership inválidos tornam o snapshot indisponível e a decisão genérica bloqueia novas entradas. O endpoint genérico Falcon PAPER agora exige `paper_execution_enabled=true`, `real_execution_enabled=false`, admission e runtime integration prontos e ID correspondente. Nenhuma escrita ou projeção é feita no Registry compartilhado; modo legado sem seletor conserva o caminho anterior.
+
+Foram adicionados testes offline de composição, contagens, fallback, ownership, falha fechada e gate genérico em `tests/test_main_falcon_paper_epoch_exposure_isolation_offline.py`, incluídos em `--falcon-paper-epoch`. O teste estrutural existente de reuso de snapshot foi ajustado para selecionar a primeira definição de `can_open_trade_decision` por nome, sem um limite fixo de número de linha.
+
+Validação desta continuação: `--falcon-paper-epoch` **85 passed**; `--position-snapshot-reuse` **3 passed**; nova suíte focal via pytest **8 passed**. A tentativa completa `--live-position-risk-gate` executou **47 passed e 1 falhou** somente porque o teste de seleção da função usava o limite fixo `lineno < 20000`; removi esse limite e a suíte afetada `--position-snapshot-reuse` passou, mas a bateria completa não foi repetida. `git diff --check` sem a regra de CRLF sinaliza trailing whitespace preexistente em `tests/test_falcon_events_redis_bounded_storage_v1.py`; verificar com `core.whitespace=cr-at-eol` e não normalizar arquivos alheios. A mudança segue não commitada/não publicada, não foi exercitada em conta Demo nem no Render. O gate amplo de isolamento permanece aberto até concluir a revisão das demais rotas/relatórios e validar o release exato.
+
+### Diagnóstico da rota de consistência do Registry — continuação 2026-12-10
+
+`/risk/registry/check` comparava a exposição combinada com a contagem bruta do Registry compartilhado e exigia exclusivamente `source=trade_registry`. Com epoch Falcon ativa, isso não distinguia linhas Falcon legadas em quarentena das posições da epoch; além disso, `None` era convertido em zero e podia produzir uma conclusão enganosa. Ajustei a rota para validar contadores estritamente, exigir snapshot `ok=true`, aceitar apenas a fonte coerente com a seleção da epoch e comparar a exposição com a contagem efetiva (Registry legado menos Falcon legado em quarentena, mais Falcon da epoch quando selecionada). A resposta agora detalha contagem legada em quarentena e contagem ativa separadamente; nenhum dado compartilhado é escrito.
+
+Teste reproduzível com rede/subprocesso bloqueados: `py -3.14 -I tests/run_falcon_pilot_minimal_offline.py --risk-registry-epoch-check` — **4 passed, 170 deselected**. O diagnóstico trata `FALCON` ausente em snapshot epoch válido como zero posições, mas não como zero quando `exposure.ok` é falso. Código e relatório continuam somente locais e sujos; sem commit, push, deploy, alteração remota ou mudança de modo.
+
+### Rotas de leitura de posições — continuação 2026-12-10
+
+`/positions/central` e `/central/positions` agora rotulam a resposta como composição Registry + epoch quando aplicável e identificam explicitamente que o Falcon legado está em quarentena; no modo sem epoch, não alegam que o Registry seja a única fonte. Erro na leitura da fonte retorna `ok=false`, HTTP 503 e contagens/linhas `null`, sem apresentar zero nem esconder o erro.
+
+Na primeira repetição da suíte `--falcon-paper-epoch`, os testes falharam porque o harness AST recém-expandido tentou executar o decorador Flask sem `app`. Corrigi o harness para retirar decoradores nas funções compiladas isoladamente; os dois testes focais da rota passaram, e a repetição integral da suíte terminou com **87 passed** (rede/subprocesso bloqueados pelo runner). Nenhuma ação externa foi realizada.
+
+### Fluxos de epoch e superfície autenticada — revalidação após rotas — 2026-12-10
+
+Após as mudanças nas rotas, as baterias offline concluíram com código zero: `--risk-registry-epoch-check` **4 passed**; `--personal-http-auth` **255 passed**; `--falcon-paper-epoch-staging` **9 passed**; `--falcon-paper-epoch-activation` **14 passed**; `--falcon-paper-epoch-integration` **2 passed, 177 deselected**; `--falcon-management-safety` **179 passed**. `py_compile` e `git -c core.whitespace=cr-at-eol diff --check` também passaram; permanece somente o aviso conhecido de normalização LF/CRLF de `outcome_evaluator.py`, sem reformatá-lo.
+
+Isso prova contratos locais/offline, inclusive staging, ativação sintética e gating do manager; não cria epoch ativa nem prova storage/health persistidos, conta Demo ou isolamento em Render. Branch continua `codex/personal-falcon-safe-release-20261203`, HEAD comprometido `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6`; todas as alterações permanecem no worktree. Custo atual de deploy não confirmado, então não houve commit, push ou deploy.
+
+Revalidação posterior dos campos de rota: `--falcon-paper-epoch` **88 passed**; `--personal-http-auth` **256 passed**. As rotas `/traderegistry`, `/trade_registry/health`, `/health`, `/central` e `/systemdebug` passam a indicar que a visão de Registry é do `SHARED_LEGACY_REGISTRY`, se há seletores da epoch e que o ledger epoch não é projetado nesse Registry. A flag descreve presença de seletor, não prontidão/ativação. As rotas combinadas de posições continuam separando epoch ativa e histórico Falcon em quarentena.
+
+Validação posterior do ciclo e armazenamento PAPER: `--paper-executor-idempotency` **72 passed, 19 subtests passed**; `--falcon-lifecycle-projection` **34 passed**; `--paper-integrated-disk-guard-no-flask` **392 passed, 13 skipped, 1 deselected, 19 subtests passed**. Combinado com os resultados acima de registry/epoch, staging/ativação sintéticos, manager e outcome evaluator, isso sustenta os contratos offline locais da epoch. Não substitui o boot em `/data`, Redis/Upstash de produção, leitura autenticada do health real nem um ciclo na conta Demo. O latch/histórico antigo continuam sem reconciliação, PAPER não pode ser admitido em produção sem um bootstrap auditável de epoch e LIVE segue explicitamente desativado.
+
+### Revalidação de produção pelo Render MCP — 2026-12-10
+
+Consulta atual somente-leitura: workspace `tea-d8gnnuojo6nc73ep3lg0`, serviço `srv-d8rtuv9o3t8c73ehav5g`, deploy Live `dep-dcbkmv59fdbs73btf8cg`, commit `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6`. Auto-Deploy segue Off, serviço não suspenso, uma instância, Standard, disco `/data` de 4 GB, health check `/healthz`; não houve novo deploy. A enumeração devolveu nomes de variáveis de nível do serviço, sem valores; os seletores da epoch não aparecem nessa lista, mas variáveis herdadas de grupos não são listadas, portanto não concluo que estejam ausentes do ambiente efetivo.
+
+O Render MCP continua sem ferramenta de Billing/uso de pipeline; custo/minutos disponíveis não foram verificados. Enviei feedback de funcionalidade ausente à equipe Render. Não li credenciais/valores, não fiz Shell, escrita, deploy ou mudança de modo. Isso mantém abertos os gates de health real, ativação controlada da epoch e custo confirmado.
+
+### Continuação — reexecução focal e estado Render — 2026-12-10
+
+Checkout confirmado novamente antes da validação: branch `codex/personal-falcon-safe-release-20261203`, HEAD `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6`; alterações rastreadas e não rastreadas preservadas.
+
+Reexecução do runner offline isolado: `--falcon-paper-epoch` **88 passed**; `--falcon-paper-epoch-staging` **9 passed**; `--falcon-paper-epoch-activation` **14 passed**; `--falcon-paper-epoch-integration` **2 passed, 177 deselected**; `--risk-registry-epoch-check` **4 passed, 170 deselected**. `py_compile` dos módulos alterados e `git -c core.whitespace=cr-at-eol diff --check` passaram (com aviso de normalização LF/CRLF já conhecido em `outcome_evaluator.py`). Estes resultados usam o harness/fixtures offline; não criam ou ativam epoch persistente e não provam uma operação em Render ou Demo.
+
+Nova consulta somente-leitura ao Render confirmou serviço `central-robos-bingx` ativo, branch `codex/prod-wsgi-20261125`, Auto-Deploy Off, plano Standard, uma instância, `/data` de 4 GB e allowlist `0.0.0.0/0`; o deploy mais recente segue `dep-dcbkmv59fdbs73btf8cg`, status Live, commit `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6`. Não iniciei deploy nem fiz requisições ao app. O Render MCP não oferece Billing/uso de pipeline; custo de qualquer publicação permanece sem confirmação. A visualização da aba Render no painel do Codex não deu acesso operacional nesta sessão: a inicialização do controle do navegador falhou antes de inspecionar a página.
+
+Conclusão permanece inalterada: progresso local na validação isolada, mas prontidão operacional não comprovada. Continuam pendentes o bootstrap de epoch auditável no storage real preservando o latch legado, health/modes sanitizados autenticados, ciclo controlado na conta Demo e confirmação de custo/rollback antes de qualquer publicação. PAPER de produção permanece bloqueado até essas verificações; LIVE não está autorizado.
+
+### Evidência adicional para manter C3 fora do caminho crítico — 2026-12-10
+
+Inventário Render somente-leitura do workspace Central Quant retornou um único serviço (`central-robos-bingx`), sem Key Value nem Postgres Render. O serviço permanece com uma instância. No código, `gunicorn.conf.py` fixa `workers = 1`, usa `gthread` com 16 threads, e `on_starting` aborta se houver mais de um worker ou `preload_app`; o `post_worker_init` inicia o runtime uma vez em thread separada. `main.py` usa `CENTRAL_RUNTIME_LOCK`/`CENTRAL_RUNTIME_STARTED`, e `trade_registry.py` protege mutações por `_lock = threading.RLock()` e mantém o lock ao longo do ciclo load-modify-save dos mutadores centrais. Os módulos dos bots ainda geram concorrência entre threads, portanto a proteção intra-processo continua necessária; isso não é motivo isolado para signer/coordenação distribuída C3.
+
+Resultado da decisão limitada à evidência disponível: manter C3 dormente é coerente com um serviço e uma instância, worker único e coordenação local, sem indicação atual de um segundo writer Render compartilhando o Registry. A listagem não alcança processos fora deste workspace, ferramentas locais, outro provedor ou escritores externos com acesso independente; não prova que tais writers sejam impossíveis. A suíte `--registry-writers` previamente registrada (102 passed) e `--c3-dormant-startup` (24 passed, 3 subtests) são validações offline do código, não descoberta de writers remotos. Não habilitei C3 nem alterei startup.
+
+Reexecução nesta continuação, sempre no runner offline: `--c3-dormant-startup` **24 passed, 3 subtests passed em 505,91 s**; `--registry-writers` **102 passed em 269,11 s**; `py -3.14 -I -m pytest -q -p no:cacheprovider tests/test_gunicorn_runtime_bootstrap_v1.py` **8 passed em 0,38 s**. O runner nega rede, subprocessos e leitura de `.env`; o teste Gunicorn é de configuração/hook local e usa mocks. Isso confirma os contratos locais de worker único, startup C3 default-off e exclusão mútua dos writers cobertos; não substitui observação de processos externos não listados.
+
+Consulta adicional de logs pelo Render MCP, filtrada somente para `FALCON_PAPER_EPOCH` e sem expor linhas ao relatório/contexto, falhou com HTTP 503 do serviço Loki: `log retrieval is currently unavailable`. Nenhum resultado de log foi usado como evidência de saúde, modo, atividade do scanner ou ausência de falhas; permanece necessária leitura autenticada pelo Shell/uma consulta de logs funcional.
+
+Alternativa consultada: o histórico filtrado de eventos do mesmo serviço desde 2026-12-08 retornou quatro eventos de build/deploy, todos com resultado `succeeded`, encerrando deploy em `2026-12-08T00:15:22.150194Z`. Nenhum evento `server_restarted` ou `server_failed` foi retornado nesse intervalo/filtro. Isso confirma o resultado do deploy observado, mas não substitui application logs, health autenticado, estado PAPER ou uptime contínuo.
+
+Releitura da configuração pelo Render MCP: a lista contém **163 nomes** de variáveis definidas diretamente no serviço. Os seletores `CENTRAL_FALCON_PAPER_EPOCH_ID` e `CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT` não aparecem; os nomes dos seis controles de modo aparecem. Valores não foram lidos. O próprio conector informa que variáveis vindas de Environment Groups não estão incluídas; não há ferramenta segura nesta sessão para obter os nomes herdados sem trazer valores. Também não existe integração Upstash/Redis disponível e o workspace não contém Render Key Value. Portanto não se confirma epoch efetiva, health, modos nem estado do latch a partir dessas listas.
+
+### Reexecução da regressão pessoal completa — continuação 2026-12-10
+
+Checkout revalidado antes da execução: branch `codex/personal-falcon-safe-release-20261203`, HEAD comprometido `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6`. O runner `tests/run_falcon_pilot_minimal_offline.py --personal-execution-safety` foi executado no ambiente existente `..\\.offline-envs\\cq-ccxt-4.5.88` com `python -I`; terminou com código 0: **545 passed em 1.149,21 s**. Nenhum processo Python/pytest estava ativo antes da execução.
+
+Essa regressão reforça somente a validação local/offline do checkout e dos arquivos atualmente modificados. Não valida Render, Redis/Upstash, persistência `/data`, conta Demo, custo, nem autorização LIVE. Não houve alteração de código, commit, push, deploy, leitura de segredos, escrita remota ou mudança de modo; as alterações rastreadas e não rastreadas pré-existentes foram preservadas.
+
+### Reconsulta final do deploy pelo Render MCP — 2026-12-10
+
+Leitura somente de metadados: o workspace segue com um único serviço, `central-robos-bingx` (`srv-d8rtuv9o3t8c73ehav5g`). O deploy Live mais recente continua `dep-dcbkmv59fdbs73btf8cg`, commit `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6`, publicado em 2026-12-08; não foi iniciado novo deploy. Portanto, a suíte de 545 testes valida o checkout local, mas não os módulos de epoch em produção. Custo de publicação, health autenticado, modos e estado persistido continuam sem confirmação; nenhuma credencial ou valor de variável foi consultado.
