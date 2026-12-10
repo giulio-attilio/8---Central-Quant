@@ -366,8 +366,17 @@ if __name__ == "__main__":
             "test_main_falcon_paper_epoch_exposure_isolation_offline.py",
         )
     elif sys.argv[1:] == ["--falcon-paper-epoch-integration"]:
-        cases = ("test_falcon_management_safety_v1.py",)
-        filters = ["-k", "falcon_epoch_scanner"]
+        cases = (
+            "test_falcon_management_safety_v1.py",
+            "test_paper_executor_integrated_idempotency_v1.py",
+        )
+        filters = [
+            "-k",
+            "falcon_epoch_scanner or epoch_manager_uses_only_integrated_ledger "
+            "or epoch_manager_fails_closed_on_invalid_owner_or_epoch "
+            "or management_loop_routes_epoch_cycles_without_legacy_redis "
+            "or falcon_epoch_executor_lifecycle_outcome_round_trip_isolated",
+        ]
     elif sys.argv[1:] == ["--falcon-paper-epoch-staging"]:
         cases = ("test_falcon_paper_epoch_staging_offline.py",)
     elif sys.argv[1:] == ["--falcon-paper-epoch-activation"]:
@@ -581,7 +590,13 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["--falcon-paper-epoch"]:
         filters = []
     elif sys.argv[1:] == ["--falcon-paper-epoch-integration"]:
-        filters = ["-k", "falcon_epoch_scanner"]
+        filters = [
+            "-k",
+            "falcon_epoch_scanner or epoch_manager_uses_only_integrated_ledger "
+            "or epoch_manager_fails_closed_on_invalid_owner_or_epoch "
+            "or management_loop_routes_epoch_cycles_without_legacy_redis "
+            "or falcon_epoch_executor_lifecycle_outcome_round_trip_isolated",
+        ]
     elif sys.argv[1:] == ["--falcon-paper-epoch-staging"]:
         filters = []
     elif sys.argv[1:] == ["--falcon-paper-epoch-activation"]:
@@ -671,6 +686,7 @@ if __name__ == "__main__":
         ["--can-open-risk"],
         ["--paper-seen-ledger-missing"],
         ["--paper-executor-idempotency"],
+        ["--falcon-paper-epoch-integration"],
         ["--paper-integrated-disk-guard"],
         ["--paper-integrated-disk-guard-no-flask"],
         ["--policy-storage-guard"],
