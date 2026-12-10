@@ -214,3 +214,9 @@ Reconsulta Render MCP somente-leitura: o serviço segue ativo, Auto-Deploy Off, 
 ### Escopo exato da candidata frente à branch publicada — rechecagem
 
 `git ls-remote --heads origin codex/prod-wsgi-20261125 codex/personal-falcon-safe-release-20261203` confirmou remotamente a branch de produção em `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6`; a branch candidata ainda não existe no remoto. No grafo local, a candidata é fast-forwardável a partir desse SHA e contém **11 commits** à frente, com **33 arquivos**, aproximadamente **13.498 inserções e 398 remoções**. O escopo inclui mudanças substanciais em `bots/falcon.py`, `main.py`, executor PAPER, lifecycle, evaluator, módulos de staging/ativação/Registry/sizing e testes — não é apenas a nova rota de leitura. Render está com Auto-Deploy Off, então um push não inicia sozinho um deploy; ainda assim, não fiz push porque o conector GitHub não tem permissão de escrita e o Billing/custo de publicação permanece sem confirmação.
+
+### Revalidação externa — continuação 2026-12-10
+
+Checkout atual: branch `codex/personal-falcon-safe-release-20261203`, HEAD `5a167ccd65e190ef0f7b5d06a208b37ec54fb1f7`; apenas o arquivo não rastreado preexistente `docs/PERSONAL_READINESS_UPDATE_20261204.md` permanece fora do controle de versão. `git ls-remote` confirmou novamente a branch remota de produção em `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6` e nenhum ref remoto para a candidata.
+
+Render MCP confirmou `central-robos-bingx` ativo, branch `codex/prod-wsgi-20261125`, Auto-Deploy Off, Starter build plan, uma instância Standard, disco `/data` de 4 GB e deploy Live `dep-dcbkmv59fdbs73btf8cg` no SHA `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6`. Não há ferramenta de Billing no MCP; custo continua não verificado. Feedback feature-request ao Render sobre leitura de Billing/minutos de pipeline foi aceito. Nenhuma variável, credencial, Shell, escrita, push, restart ou deploy foi consultado/executado.
