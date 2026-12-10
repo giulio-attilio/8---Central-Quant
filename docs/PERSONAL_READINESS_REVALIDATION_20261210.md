@@ -148,3 +148,7 @@ Após a regressão de 545 testes e `git diff --cached --check` com a configuraç
 ### Revalidação de permissão GitHub — continuação 2026-12-10
 
 A integração GitHub conectada confirma o repositório `giulio-attilio/8---Central-Quant` como **público**, branch padrão `main`, não arquivado; a identidade dessa integração tem permissões `pull=true`, `push=false`. O `git ls-remote` não encontrou a branch candidata `codex/personal-falcon-safe-release-20261203`. Não fiz push por outro canal nem usei credenciais locais de longa duração. A publicação remota requer que o operador conceda à integração a permissão mínima de escrita ou faça o push manualmente após revisar o commit; isso só publica a branch candidata e não aciona o deploy Render (auto-deploy está Off). Custo de qualquer execução externa continua sujeito à verificação e aos limites já descritos.
+
+### Smoke test público e deploy — revalidação 2026-12-10
+
+GETs sem autenticação, sem ler os corpos: `GET /healthz` retornou **200**, `GET /livestatus` **401** e `GET /paper_integrated/health` **401**. A listagem atual de deploys confirma `dep-dcbkmv59fdbs73btf8cg`, status `live`, SHA `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6`, finalizado em 2026-12-08. Isso comprova liveness e rejeição anônima, mas não health/admissão PAPER autenticados, modos, posições, latch, scanner ou epoch. Nenhum dado de segredo foi usado; sem Shell e Billing, esses gates permanecem abertos.
