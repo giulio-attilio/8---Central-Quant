@@ -14766,11 +14766,19 @@ def falcon_paper_epoch_state_route():
         "Expires": "0",
     }
     try:
-        return get_falcon_paper_epoch_state(), 200, headers
+        state = get_falcon_paper_epoch_state()
+        if not isinstance(state, dict):
+            raise TypeError("epoch state must be a mapping")
+        response = dict(state)
+        response["read_scope"] = "PERSISTED_EPOCH_LEDGER_ONLY"
+        response["runtime_admission_evaluated"] = False
+        return response, 200, headers
     except Exception as exc:
         return {
             "ok": False,
             "status": f"FALCON_PAPER_EPOCH_STATE_READ_FAILED:{type(exc).__name__}",
+            "read_scope": "PERSISTED_EPOCH_LEDGER_ONLY",
+            "runtime_admission_evaluated": False,
             "falcon_paper_epoch_id": None,
             "count": None,
             "positions": None,

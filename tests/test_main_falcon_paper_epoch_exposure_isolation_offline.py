@@ -249,7 +249,11 @@ def test_dedicated_epoch_state_route_reads_isolated_ledger_without_registry_acce
     response, status, headers = namespace["falcon_paper_epoch_state_route"]()
 
     assert status == 200
-    assert response == state
+    assert response == {
+        **state,
+        "read_scope": "PERSISTED_EPOCH_LEDGER_ONLY",
+        "runtime_admission_evaluated": False,
+    }
     assert headers["Cache-Control"] == "no-store, no-cache, must-revalidate, max-age=0"
     assert headers["Pragma"] == "no-cache"
     assert response["falcon_paper_epoch_id"] == "paper-20261210-a"
@@ -265,6 +269,8 @@ def test_dedicated_epoch_state_route_fails_closed_when_ledger_read_raises():
     assert status == 503
     assert response["ok"] is False
     assert response["status"] == "FALCON_PAPER_EPOCH_STATE_READ_FAILED:OSError"
+    assert response["read_scope"] == "PERSISTED_EPOCH_LEDGER_ONLY"
+    assert response["runtime_admission_evaluated"] is False
     assert response["positions"] is None
     assert headers["Cache-Control"] == "no-store, no-cache, must-revalidate, max-age=0"
 
