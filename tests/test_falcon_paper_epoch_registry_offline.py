@@ -494,6 +494,113 @@ def test_falcon_runtime_epoch_key_map_routes_only_declared_paper_keys():
     assert all(value.startswith("falcon:paper_epochs:") for value in mapped.values())
 
 
+def test_falcon_redis_key_inventory_requires_explicit_epoch_classification():
+    source_path = Path(__file__).resolve().parents[1] / "bots" / "falcon.py"
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    literal_keys = {}
+    for node in tree.body:
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        target = node.targets[0]
+        value = node.value
+        if (
+            isinstance(target, ast.Name)
+            and target.id.endswith(("_KEY", "_PREFIX"))
+            and isinstance(value, ast.Constant)
+            and isinstance(value.value, str)
+            and value.value.startswith("falcon:")
+        ):
+            literal_keys[target.id] = value.value
+
+    expected_literal_keys = {
+        "POSITIONS_KEY": "falcon:positions",
+        "SIGNALS_KEY": "falcon:signals",
+        "TRADES_KEY": "falcon:trades",
+        "EVENTS_KEY": "falcon:events",
+        "COOLDOWN_KEY": "falcon:cooldowns",
+        "DAILY_SUMMARY_KEY": "falcon:daily_summary_sent",
+        "MONTHLY_SUMMARY_KEY": "falcon:monthly_summary_sent",
+        "LAST_CANDLES_KEY": "falcon:last_scanned_candles_by_symbol",
+        "FUNNEL_KEY": "falcon:funnel",
+        "FALCON_MANAGEMENT_ALERT_GUARD_KEY": "falcon:management_alert_guard:v1",
+        "FALCON_CENTRAL_ONLY_TOMBSTONES_KEY": (
+            "falcon:central_only_reconcile:tombstones:v1"
+        ),
+        "FALCON_TERMINAL_STOP_RECOVERY_KEY": (
+            "falcon:terminal_stop_emergency_recovery:v1"
+        ),
+        "FALCON_TERMINAL_STOP_LIFECYCLE_LOCK_PREFIX": (
+            "falcon:terminal_stop_emergency_lifecycle_lock:v2"
+        ),
+        "FALCON_INITIAL_STOP_FAILURE_LIVE_ENTRIES_LOCK_KEY": (
+            "falcon:initial_stop_failure_containment:v1:live_entries_lock"
+        ),
+        "FALCON_TERMINAL_ACK_REQUIRED_KEY": (
+            "falcon:engine_unknown_terminal_recovery:v1:ack_required"
+        ),
+    }
+    assert literal_keys == expected_literal_keys
+
+    epoch_paper_key_names = {
+        "POSITIONS_KEY",
+        "SIGNALS_KEY",
+        "TRADES_KEY",
+        "EVENTS_KEY",
+        "COOLDOWN_KEY",
+        "LAST_CANDLES_KEY",
+        "FUNNEL_KEY",
+        "FALCON_MANAGEMENT_ALERT_GUARD_KEY",
+        "FALCON_CENTRAL_ONLY_TOMBSTONES_KEY",
+    }
+    assert set(epoch_registry.EPOCH_REDIS_KEYS) == {
+        expected_literal_keys[name] for name in epoch_paper_key_names
+    }
+    assert not set(epoch_registry.EPOCH_REDIS_KEYS).intersection(
+        expected_literal_keys[name]
+        for name in expected_literal_keys.keys() - epoch_paper_key_names
+    )
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        "bots/falcon.py",
+        "paper_executor_integrated.py",
+        "paper_lifecycle.py",
+        "outcome_evaluator.py",
+    ],
+)
+def test_falcon_paper_runtime_does_not_bypass_redis_wrappers(relative_path):
+    source_path = Path(__file__).resolve().parents[1] / relative_path
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    redis_methods = {
+        "get",
+        "set",
+        "lpush",
+        "rpush",
+        "lrange",
+        "delete",
+        "expire",
+        "hset",
+        "hget",
+        "pipeline",
+        "incr",
+        "sadd",
+        "smembers",
+        "exists",
+    }
+    direct_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in redis_methods
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id in {"redis", "redis_client"}
+    ]
+    assert direct_calls == []
+
+
 def test_configured_epoch_is_opt_in_and_unconfigured_runtime_is_unchanged(
     monkeypatch, tmp_path
 ):
