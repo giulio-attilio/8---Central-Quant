@@ -156,6 +156,39 @@ def test_missing_legacy_latch_creates_nothing(tmp_path):
     assert not (root / epoch_registry.EPOCHS_DIRECTORY).exists()
 
 
+def test_render_staging_rejects_source_commit_not_running_deploy_before_writes(
+    tmp_path, monkeypatch
+):
+    root, latch_path, original = _root_with_legacy_latch(tmp_path)
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.setenv("RENDER_GIT_COMMIT", "b" * 40)
+
+    with pytest.raises(
+        staging.EpochPreparationError,
+        match="FALCON_PAPER_EPOCH_RUNTIME_SOURCE_COMMIT_MISMATCH",
+    ):
+        staging.prepare_falcon_paper_epoch(
+            data_root=root,
+            epoch_id=EPOCH_ID,
+            source_commit=SOURCE_COMMIT,
+            signal_candle_cutoff_ms=1_800_000_000_000,
+        )
+
+    assert latch_path.read_bytes() == original
+    assert not (root / epoch_registry.EPOCHS_DIRECTORY).exists()
+
+
+def test_render_source_commit_match_requires_exact_deployed_sha(monkeypatch):
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.setenv("RENDER_GIT_COMMIT", SOURCE_COMMIT)
+
+    assert epoch_registry.render_source_commit_matches(SOURCE_COMMIT) is True
+    assert epoch_registry.render_source_commit_matches("b" * 40) is False
+
+    monkeypatch.delenv("RENDER_GIT_COMMIT")
+    assert epoch_registry.render_source_commit_matches(SOURCE_COMMIT) is False
+
+
 def test_interrupted_stage_leaves_no_manifest_and_does_not_delete_partial_evidence(
     tmp_path, monkeypatch
 ):

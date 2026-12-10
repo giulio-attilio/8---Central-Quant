@@ -15002,6 +15002,7 @@ def _trade_registry_report_conflicts(open_trades):
 def build_trade_registry_report():
     """Relatório humano do Trade Registry central."""
     snap = central_trade_registry_snapshot(include_trades=True)
+    scope = _central_trade_registry_scope_metadata()
     open_trades = _trade_registry_report_iter_trades(snap.get("open_trades", []))
     closed_trades = _trade_registry_report_iter_trades(snap.get("closed_trades", []))
 
@@ -15064,6 +15065,16 @@ def build_trade_registry_report():
     lines = [
         "📒 TRADE REGISTRY — CENTRAL QUANT",
         f"Data/hora: {data_hora_sp_str()}",
+        f"Escopo do snapshot: {scope.get('registry_scope')}",
+        "- Posições da epoch Falcon PAPER incluídas neste relatório: não",
+        *(
+            [
+                "- A epoch Falcon PAPER é isolada deste Registry; as linhas Falcon legadas permanecem históricas e são excluídas da exposição ativa.",
+                "- Consulte /positions/central para a exposição efetiva e /paper_integrated/falcon_epoch/state para o ledger isolado.",
+            ]
+            if scope.get("falcon_paper_epoch_selector_present")
+            else []
+        ),
         "",
         "Resumo:",
         f"- OK: {snap.get('ok')}",
@@ -15139,6 +15150,14 @@ def build_trade_registry_report():
             and bool(closed_identity_audit.get("safe_to_commit", True))
         ),
         "updated_at": data_hora_sp_str(),
+        "registry_scope": scope.get("registry_scope"),
+        "falcon_paper_epoch_selector_present": scope.get(
+            "falcon_paper_epoch_selector_present"
+        ),
+        "falcon_paper_epoch_positions_included": False,
+        "falcon_legacy_rows_quarantined_from_epoch_exposure": scope.get(
+            "falcon_legacy_rows_quarantined_from_epoch_exposure"
+        ),
         "open_count": open_count,
         "closed_count": closed_count,
         "by_bot": by_bot,

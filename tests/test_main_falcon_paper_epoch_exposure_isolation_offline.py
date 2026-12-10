@@ -65,6 +65,7 @@ def _namespace(*, epoch=False, registry=None, snapshot=None, state=None):
         "central_positions_route",
         "trade_registry_route",
         "trade_registry_health_route",
+        "build_trade_registry_report",
         "falcon_paper_epoch_state_route",
     }
     selected = [
@@ -231,6 +232,47 @@ def test_shared_registry_routes_label_legacy_scope_without_projecting_epoch_rows
         {"include_trades": False},
         {"include_trades": False},
     ]
+
+
+def test_trade_registry_report_discloses_legacy_scope_and_epoch_exclusion():
+    namespace = _namespace(epoch=True)
+    namespace.update({
+        "central_trade_registry_snapshot": lambda **_kwargs: {
+            "ok": True,
+            "loaded": True,
+            "open_count": 1,
+            "closed_count": 0,
+            "open_trades": [_position(bot="FALCON", trade_id="legacy-historical")],
+            "closed_trades": [],
+            "trade_registry_file": "/data/trade_registry.json",
+            "data_dir": "/data",
+        },
+        "_trade_registry_report_iter_trades": lambda rows: rows,
+        "_trade_registry_report_count": lambda _rows, _key: {},
+        "_trade_registry_report_duplicates": lambda *_args, **_kwargs: [],
+        "_trade_registry_report_integrity": lambda *_args: {
+            "score": 100,
+            "problems_count": 0,
+        },
+        "_trade_registry_report_conflicts": lambda *_args: {
+            "opposite_side": [],
+            "multi_bot": [],
+            "concentration": [],
+        },
+        "_merge_closed_trade_records_v1": lambda _rows: {"diagnostics": {}},
+        "data_hora_sp_str": lambda: "2026-12-10 18:00:00",
+    })
+
+    result = namespace["build_trade_registry_report"]()
+
+    assert result["registry_scope"] == "SHARED_LEGACY_REGISTRY"
+    assert result["falcon_paper_epoch_selector_present"] is True
+    assert result["falcon_paper_epoch_positions_included"] is False
+    assert result["falcon_legacy_rows_quarantined_from_epoch_exposure"] is True
+    assert "Posições da epoch Falcon PAPER incluídas neste relatório: não" in result["text"]
+    assert "linhas Falcon legadas permanecem históricas" in result["text"]
+    assert "/positions/central" in result["text"]
+    assert "/paper_integrated/falcon_epoch/state" in result["text"]
 
 
 def test_dedicated_epoch_state_route_reads_isolated_ledger_without_registry_access():

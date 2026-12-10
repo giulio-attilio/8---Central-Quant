@@ -30,6 +30,7 @@ from falcon_paper_epoch_registry import (
     _assert_regular_path,
     load_active_falcon_paper_epoch_context,
     load_prepared_falcon_paper_epoch_registry,
+    render_source_commit_matches,
 )
 from paper_state_storage import (
     _open_parent_under_root,
@@ -314,6 +315,10 @@ def inspect_falcon_paper_epoch_activation(
         raise EpochActivationError("FALCON_PAPER_EPOCH_ID_INVALID")
     if not isinstance(source_commit, str) or not _GIT_SHA.fullmatch(source_commit):
         raise EpochActivationError("FALCON_PAPER_EPOCH_SOURCE_COMMIT_INVALID")
+    if not render_source_commit_matches(source_commit):
+        raise EpochActivationError(
+            "FALCON_PAPER_EPOCH_RUNTIME_SOURCE_COMMIT_MISMATCH"
+        )
     _validate_paper_environment()
     root = _resolve_root(data_root)
     _verify_single_active_epoch(root, epoch_id)

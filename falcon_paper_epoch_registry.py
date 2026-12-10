@@ -69,6 +69,18 @@ _MODULE_CACHE: dict[tuple[str, str], ModuleType] = {}
 _MODULE_CACHE_LOCK = threading.RLock()
 
 
+def render_source_commit_matches(source_commit: str) -> bool:
+    """Require Render epoch operations to name the commit actually deployed."""
+    if os.environ.get("RENDER", "").strip().lower() != "true":
+        return True
+    deployed_commit = str(os.environ.get("RENDER_GIT_COMMIT") or "").strip()
+    return bool(
+        _GIT_SHA.fullmatch(source_commit)
+        and _GIT_SHA.fullmatch(deployed_commit)
+        and deployed_commit == source_commit
+    )
+
+
 def _validate_manifest(
     payload: object,
     epoch_id: str,
@@ -366,6 +378,8 @@ def load_active_falcon_paper_epoch_context(
     require_empty_registry: bool = False,
 ) -> FalconPaperEpochContext:
     """Load an explicitly ACTIVE epoch; PREPARED epochs remain unusable."""
+    if not render_source_commit_matches(expected_source_commit):
+        raise ValueError("FALCON_PAPER_EPOCH_RUNTIME_SOURCE_COMMIT_MISMATCH")
     registry = _load_falcon_paper_epoch_registry(
         epoch_id,
         expected_source_commit=expected_source_commit,

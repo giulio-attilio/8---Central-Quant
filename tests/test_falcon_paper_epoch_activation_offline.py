@@ -88,6 +88,29 @@ def test_preflight_is_read_only_and_activation_requires_typed_confirmation(
         )
 
 
+def test_render_activation_rejects_source_commit_not_running_deploy_before_writes(
+    monkeypatch, tmp_path
+):
+    _set_safe_env(monkeypatch)
+    root, legacy_latch, epoch_dir = _prepared_epoch(tmp_path)
+    before_manifest = (epoch_dir / registry.MANIFEST_FILENAME).read_bytes()
+    before_latch = legacy_latch.read_bytes()
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.setenv("RENDER_GIT_COMMIT", "b" * 40)
+
+    with pytest.raises(
+        activation.EpochActivationError,
+        match="FALCON_PAPER_EPOCH_RUNTIME_SOURCE_COMMIT_MISMATCH",
+    ):
+        activation.inspect_falcon_paper_epoch_activation(
+            data_root=root, epoch_id=EPOCH_ID, source_commit=SOURCE_COMMIT
+        )
+
+    assert (epoch_dir / registry.MANIFEST_FILENAME).read_bytes() == before_manifest
+    assert legacy_latch.read_bytes() == before_latch
+    assert not (root / registry.EPOCHS_DIRECTORY / activation._GLOBAL_ACTIVATION_GUARD_FILENAME).exists()
+
+
 def test_explicit_activation_writes_receipt_and_only_promotes_manifest(
     monkeypatch, tmp_path
 ):

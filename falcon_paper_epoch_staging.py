@@ -27,6 +27,7 @@ from falcon_paper_epoch_registry import (
     MANIFEST_VERSION,
     PERSISTENCE_LATCH_VERSION,
     REGISTRY_FILENAME,
+    render_source_commit_matches,
 )
 from paper_state_storage import (
     _open_fd_under_root,
@@ -57,6 +58,10 @@ def _validate_inputs(
         raise EpochPreparationError("FALCON_PAPER_EPOCH_ID_INVALID")
     if not isinstance(source_commit, str) or not _GIT_SHA.fullmatch(source_commit):
         raise EpochPreparationError("FALCON_PAPER_EPOCH_SOURCE_COMMIT_INVALID")
+    if not render_source_commit_matches(source_commit):
+        raise EpochPreparationError(
+            "FALCON_PAPER_EPOCH_RUNTIME_SOURCE_COMMIT_MISMATCH"
+        )
     if signal_candle_cutoff_ms is None:
         signal_candle_cutoff_ms = int(time.time() * 1000)
     if (

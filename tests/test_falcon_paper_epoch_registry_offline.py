@@ -731,3 +731,55 @@ def test_configured_active_epoch_requires_valid_active_manifest_and_preserves_la
     assert (tmp_path / epoch_registry.LEGACY_LATCH_FILENAME).read_bytes() == latch_before
     assert (epoch_dir / epoch_registry.REGISTRY_FILENAME).read_bytes() == registry_before
     assert not context.state_path("paper_positions").exists()
+
+
+def test_configured_render_epoch_rejects_runtime_source_mismatch_before_storage(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv(epoch_registry.EPOCH_ID_ENV, "epoch-runtime-sha")
+    monkeypatch.setenv(epoch_registry.EPOCH_SOURCE_COMMIT_ENV, EXPECTED_COMMIT)
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.setenv("RENDER_GIT_COMMIT", "b" * 40)
+    monkeypatch.setenv("FALCON_MODE", "paper")
+    monkeypatch.setenv("CENTRAL_PAPER_EXECUTION_ENABLED", "true")
+    monkeypatch.setenv("BROKER_DRY_RUN", "true")
+    monkeypatch.setenv("ENABLE_REAL_TRADING", "false")
+    monkeypatch.setenv("CENTRAL_REAL_EXECUTION_ENABLED", "false")
+    monkeypatch.setenv("CENTRAL_REAL_PILOT_ENABLED", "false")
+
+    with pytest.raises(ValueError, match="RUNTIME_SOURCE_COMMIT_MISMATCH"):
+        epoch_registry.load_configured_active_falcon_paper_epoch_context(
+            data_root=tmp_path
+        )
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_active_render_epoch_accepts_exact_runtime_source_commit(
+    monkeypatch, tmp_path
+):
+    epoch_id = "epoch-runtime-match"
+    epoch_dir = tmp_path / epoch_registry.EPOCHS_DIRECTORY / epoch_id
+    epoch_dir.mkdir(parents=True)
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.setenv("RENDER_GIT_COMMIT", EXPECTED_COMMIT)
+    fake_registry = type(
+        "RegistryFixture",
+        (),
+        {"FALCON_PAPER_EPOCH_SIGNAL_CANDLE_CUTOFF_MS": 1786281300000},
+    )()
+    monkeypatch.setattr(
+        epoch_registry,
+        "_load_falcon_paper_epoch_registry",
+        lambda *_args, **_kwargs: fake_registry,
+    )
+
+    context = epoch_registry.load_active_falcon_paper_epoch_context(
+        epoch_id,
+        expected_source_commit=EXPECTED_COMMIT,
+        data_root=tmp_path,
+    )
+
+    assert context is not None
+    assert context.epoch_id == epoch_id
+    assert context.epoch_dir == epoch_dir.resolve()
