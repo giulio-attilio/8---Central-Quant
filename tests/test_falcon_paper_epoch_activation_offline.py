@@ -126,6 +126,9 @@ def test_explicit_activation_writes_receipt_and_only_promotes_manifest(
     }
     manifest_before = (epoch_dir / registry.MANIFEST_FILENAME).read_bytes()
     registry_before = (epoch_dir / registry.REGISTRY_FILENAME).read_bytes()
+    staged_cutoff_ms = json.loads(manifest_before.decode("utf-8"))[
+        "signal_candle_cutoff_ms"
+    ]
 
     result = activation.activate_falcon_paper_epoch(
         data_root=root,
