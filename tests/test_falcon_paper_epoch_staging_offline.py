@@ -50,6 +50,48 @@ def test_preflight_is_read_only_and_reports_prepared_not_active(tmp_path):
     assert latch_path.read_bytes() == original
 
 
+def test_cutoff_must_be_explicit_before_any_staging_io(tmp_path):
+    root, latch_path, original = _root_with_legacy_latch(tmp_path)
+
+    with pytest.raises(
+        staging.EpochPreparationError,
+        match="FALCON_PAPER_EPOCH_SIGNAL_CUTOFF_INVALID",
+    ):
+        staging.inspect_falcon_paper_epoch_staging(
+            data_root=root,
+            epoch_id=EPOCH_ID,
+            source_commit=SOURCE_COMMIT,
+        )
+
+    with pytest.raises(
+        staging.EpochPreparationError,
+        match="FALCON_PAPER_EPOCH_SIGNAL_CUTOFF_INVALID",
+    ):
+        staging.prepare_falcon_paper_epoch(
+            data_root=root,
+            epoch_id=EPOCH_ID,
+            source_commit=SOURCE_COMMIT,
+        )
+
+    assert not (root / epoch_registry.EPOCHS_DIRECTORY).exists()
+    assert latch_path.read_bytes() == original
+
+    with pytest.raises(SystemExit) as error:
+        staging.main(
+            [
+                "--data-root",
+                str(root),
+                "--epoch-id",
+                EPOCH_ID,
+                "--source-commit",
+                SOURCE_COMMIT,
+            ]
+        )
+    assert error.value.code == 2
+    assert not (root / epoch_registry.EPOCHS_DIRECTORY).exists()
+    assert latch_path.read_bytes() == original
+
+
 def test_prepared_stage_creates_valid_empty_state_and_preserves_legacy_latch(tmp_path):
     root, latch_path, original = _root_with_legacy_latch(tmp_path)
     cutoff = 1_800_000_000_000

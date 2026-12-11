@@ -2,8 +2,8 @@
 
 ## Estado e correção local
 
-- Checkout: `codex/personal-falcon-safe-release-20261203`, HEAD `3505f58d382ff5bd930e3cfcdafb38739f8c7b2f` (revalidado em 2026-12-11).
-- A árvore rastreada está limpa. O arquivo não rastreado preexistente `docs/PERSONAL_READINESS_UPDATE_20261204.md` foi preservado e não incluído.
+- Checkout: `codex/personal-falcon-safe-release-20261203`; o SHA-base desta revalidação foi `8261fa3417479c4a2e7fa957e27397d3df9d3655` (após a correção de corte abaixo, o branch avançará por commits novos).
+- Antes desta atualização, os arquivos rastreados estavam limpos. O arquivo não rastreado preexistente `docs/PERSONAL_READINESS_UPDATE_20261204.md` foi preservado e não incluído.
 - O commit `5e4f000` faz a leitura de exposição da epoch exigir `load_registry_read_only()`. Se a leitura compartilhada estiver ausente, inválida ou falhar, a exposição retorna indisponível (`null`), sem declarar carteira vazia e sem cair em APIs que inicializam/migram o Registry. Falcon legado continua filtrado quando a epoch está selecionada.
 - Regressão focal no checkout: `tests/run_falcon_pilot_minimal_offline.py --falcon-paper-epoch` — **99 passed**, exit code 0. A suíte ampla `--personal-lifecycle-completeness` também foi executada na mesma árvore após a correção: **938 passed, 1 skipped**, exit code 0. O runner bloqueia rede, subprocessos e leitura de `.env`; são testes offline/fixture, não prova de comportamento integrado no Render, Redis ou conta Demo.
 - `git diff --check` passou antes do commit. O SHA local foi enviado em fast-forward à branch de revisão e confirmado por `git ls-remote`.
@@ -11,7 +11,7 @@
 ## PR e publicação
 
 - PR #12: branch de origem `codex/personal-falcon-safe-release-20261203`, base `codex/prod-wsgi-20261125`; aberto, draft, mergeável e não mesclado.
-- HEAD local e remoto confirmados: `3505f58d382ff5bd930e3cfcdafb38739f8c7b2f`; base/produção: `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6`.
+- HEAD local e remoto confirmados no início desta atualização: `8261fa3417479c4a2e7fa957e27397d3df9d3655`; base/produção: `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6`.
 - Metadados atuais do GitHub: 41 commits, 34 arquivos, +14.337/-400 linhas. Reviews e threads: zero. O diagnóstico anterior não retornou checks/statuses; o PR não tem aprovação nem validação de CI.
 - A descrição do PR segue desatualizada, com contagens e resultados da revisão anterior; este relatório registra os dados atuais, sem tratar o texto antigo como evidência do HEAD atual.
 - A alteração não foi enviada à branch de produção, mesclada nem implantada. Render continua servindo o SHA `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6` na leitura desta rodada.
@@ -56,3 +56,13 @@ Na revisão estática, encontrei que a CLI reportava `activation_performed=false
 - `--falcon-paper-epoch-activation`: **16 passed** em 2,81 s, incluindo regressão que simula escrita parcial seguida de exceção.
 - `ast.parse` dos dois arquivos alterados e `git diff --check`: passaram.
 - Esta evidência é local/offline; ainda não autoriza ativação no `/data` de produção.
+
+## Corte temporal explícito para staging — 2026-12-11
+
+A auditoria encontrou que o staging substituía um corte ausente pelo relógio local atual. Isso contradizia o procedimento documentado, que exige uma fronteira temporal obtida e revisada antes de criar uma epoch. Removi o preenchimento implícito; a CLI agora exige `--signal-candle-cutoff-ms`, e as APIs rejeitam `None` antes de tocar no diretório ou no latch. O teste verifica também que o comando CLI incompleto retorna erro sem criar arquivos.
+
+- Runner offline `--falcon-paper-epoch-staging`: **12 passed**; `--falcon-paper-epoch-activation`: **16 passed**.
+- Runner offline `--falcon-paper-epoch`: **99 passed em 57,13 s**.
+- `py_compile` e `git diff --check`: passaram.
+- Limite: o teste usa cutoff sintético e não prova origem independente ou estado flat. Um número explícito ainda precisa de evidência operacional legítima; nenhum manifesto/cutoff foi criado no Render e o gate operacional permanece fechado.
+- A tentativa de substituir a descrição desatualizada do PR #12 foi recusada pela API GitHub com HTTP 403 (`Resource not accessible by integration`). Não houve tentativa de contornar a permissão; a descrição do PR segue antiga, enquanto este relatório atualizado está no branch fonte.

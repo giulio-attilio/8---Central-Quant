@@ -16,7 +16,6 @@ import os
 from pathlib import Path
 import re
 import sys
-import time
 from typing import Any
 
 from falcon_paper_epoch_registry import (
@@ -62,8 +61,6 @@ def _validate_inputs(
         raise EpochPreparationError(
             "FALCON_PAPER_EPOCH_RUNTIME_SOURCE_COMMIT_MISMATCH"
         )
-    if signal_candle_cutoff_ms is None:
-        signal_candle_cutoff_ms = int(time.time() * 1000)
     if (
         isinstance(signal_candle_cutoff_ms, bool)
         or not isinstance(signal_candle_cutoff_ms, int)
@@ -301,7 +298,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-root", required=True)
     parser.add_argument("--epoch-id", required=True)
     parser.add_argument("--source-commit", required=True)
-    parser.add_argument("--signal-candle-cutoff-ms", type=int)
+    parser.add_argument("--signal-candle-cutoff-ms", type=int, required=True)
     parser.add_argument(
         "--apply",
         action="store_true",
