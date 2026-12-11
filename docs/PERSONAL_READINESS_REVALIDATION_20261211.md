@@ -2,7 +2,7 @@
 
 ## Estado e correção local
 
-- Checkout: `codex/personal-falcon-safe-release-20261203`, HEAD `5e4f0001c3783840f1640ccf4c9e493208b09900`.
+- Checkout: `codex/personal-falcon-safe-release-20261203`, HEAD `3505f58d382ff5bd930e3cfcdafb38739f8c7b2f` (revalidado em 2026-12-11).
 - A árvore rastreada está limpa. O arquivo não rastreado preexistente `docs/PERSONAL_READINESS_UPDATE_20261204.md` foi preservado e não incluído.
 - O commit `5e4f000` faz a leitura de exposição da epoch exigir `load_registry_read_only()`. Se a leitura compartilhada estiver ausente, inválida ou falhar, a exposição retorna indisponível (`null`), sem declarar carteira vazia e sem cair em APIs que inicializam/migram o Registry. Falcon legado continua filtrado quando a epoch está selecionada.
 - Regressão focal no checkout: `tests/run_falcon_pilot_minimal_offline.py --falcon-paper-epoch` — **99 passed**, exit code 0. A suíte ampla `--personal-lifecycle-completeness` também foi executada na mesma árvore após a correção: **938 passed, 1 skipped**, exit code 0. O runner bloqueia rede, subprocessos e leitura de `.env`; são testes offline/fixture, não prova de comportamento integrado no Render, Redis ou conta Demo.
@@ -10,26 +10,27 @@
 
 ## PR e publicação
 
-- PR #12: branch de origem `codex/personal-falcon-safe-release-20261203`, base `codex/prod-wsgi-20261125`.
-- HEAD da branch remota confirmado: `5e4f0001c3783840f1640ccf4c9e493208b09900`.
-- Na consulta ao GitHub, o diagnóstico do HEAD não retornou checks/statuses; não há reviews nem threads. Portanto, o PR não está aprovado nem validado por CI.
+- PR #12: branch de origem `codex/personal-falcon-safe-release-20261203`, base `codex/prod-wsgi-20261125`; aberto, draft, mergeável e não mesclado.
+- HEAD local e remoto confirmados: `3505f58d382ff5bd930e3cfcdafb38739f8c7b2f`; base/produção: `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6`.
+- Metadados atuais do GitHub: 41 commits, 34 arquivos, +14.337/-400 linhas. Reviews e threads: zero. O diagnóstico anterior não retornou checks/statuses; o PR não tem aprovação nem validação de CI.
+- A descrição do PR segue desatualizada, com contagens e resultados da revisão anterior; este relatório registra os dados atuais, sem tratar o texto antigo como evidência do HEAD atual.
 - A alteração não foi enviada à branch de produção, mesclada nem implantada. Render continua servindo o SHA `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6` na leitura desta rodada.
 
 ## Render — leitura somente-leitura em 2026-12-11
 
-Leitura no Shell autenticado, sem credenciais impressas ou estado alterado:
+Leitura atual no Shell autenticado em 2026-12-11, sem credenciais impressas ou estado alterado:
 
 - SHA do runtime: `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6`.
-- `paper_integrated_health`: `ok=false`, `admission_ready=false`, `PAPER_STATE_FILES_MISSING`; arquivos PAPER legados ausentes/inválidos e posições, outcomes pendentes e contador como `null`.
+- `paper_integrated_health`, gerado em `11/12/2026 03:51:13`: `ok=false`, `admission_ready=false`, `PAPER_STATE_FILES_MISSING`; arquivos PAPER legados ausentes/inválidos e posições, outcomes pendentes e contador como `null`.
 - Latch em `/data`: montagem verificada, arquivo presente, JSON/versão válidos, `reconciliation_required=true`, motivo de reconciliação de sinal aceito e sem recibo de identidade.
 - Modos observados: `ENABLE_REAL_TRADING=false`, `BROKER_DRY_RUN=true`, `FALCON_MODE=paper`, PAPER habilitado, execução real e piloto real desabilitados.
 - Esta leitura não prova que a conta Demo esteja sem posições; os contadores nulos indicam estado indisponível, não carteira flat. Latch e histórico legado permanecem intactos.
 
-## Billing — observado na mesma sessão
+## Billing — releitura atual em 2026-12-11
 
-- Acumulado de dezembro: **US$ 19,67**; projeção exibida: **US$ 54,00**.
-- Banda: **44,91 GB / 25 GB** incluídos; pipeline: **2 / 1.000 minutos** e US$ 0,00 lançado em pipeline.
-- A projeção está US$ 46 abaixo do teto de US$ 100 informado pelo usuário, mas é variável e não é um limite rígido nem garantia do total final. Nenhuma configuração de plano, limite ou recurso foi alterada.
+- Acumulado de dezembro: **US$ 19,60**; projeção exibida: **US$ 54,00**.
+- Banda: **44,72 GB / 25 GB** incluídos, com **US$ 3,00** lançados; serviços **US$ 8,46**; assinatura **US$ 8,14**; pipeline **2 / 1.000 minutos**, **US$ 0,00** lançado.
+- A projeção deixa US$ 46 até o teto informado de US$ 100, mas é variável, não um limite rígido nem garantia da fatura final. A banda já superou a franquia. Nenhum plano, limite, recurso ou deploy foi alterado.
 
 ## Gates restantes
 
