@@ -114,7 +114,6 @@ def test_can_open_trade_wires_the_same_snapshot_to_both_position_views():
         node for node in tree.body
         if isinstance(node, ast.FunctionDef)
         and node.name == "can_open_trade_decision"
-        and node.lineno < 20000
     )
     calls = [
         node for node in ast.walk(base)

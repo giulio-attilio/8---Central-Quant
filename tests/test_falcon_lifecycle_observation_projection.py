@@ -682,8 +682,30 @@ def test_paper_entry_stays_latched_if_latch_writer_raises_or_returns_invalid_res
     for behavior, expected_status in (("raise", expected_statuses[0]), ("invalid", expected_statuses[1])):
         events = []
         health = {}
+        latch_signals = []
+        signal = attach_falcon_signal_identity(
+            {
+                "setup": "FALCON15",
+                "symbol": "SOLUSDT",
+                "side": "SHORT",
+                "timeframe": "15m",
+                "ny_date": "2026-11-15",
+            },
+            birth_facts={
+                "closed_candle_ts": 1794768000000,
+                "closed_candle_high": 72.0,
+                "closed_candle_low": 70.0,
+                "closed_candle_close": 71.0,
+                "orb_range_high": 71.5,
+                "orb_range_low": 69.5,
+                "orb_range_minutes": 15,
+                "orb_range_start_ny": "09:30",
+                "orb_range_end_ny": "09:45",
+            },
+        )
 
         def latch_writer(_reason, *, signal=None):
+            latch_signals.append(signal)
             if behavior == "raise":
                 raise OSError("simulated disk write failure")
             return None
@@ -717,11 +739,19 @@ def test_paper_entry_stays_latched_if_latch_writer_raises_or_returns_invalid_res
             },
         )
 
-        allowed, decision = process(
-            {"id": f"PAPER-{behavior}", "execution_mode": "PAPER"}, {}
-        )
+        accepted_signal = {
+            **signal,
+            "id": f"PAPER-{behavior}",
+            "execution_mode": "PAPER",
+        }
+        allowed, decision = process(accepted_signal, {})
 
         assert allowed is False
+        assert len(latch_signals) == 1
+        assert latch_signals[0] is accepted_signal
+        assert falcon_signal_identity_receipt(latch_signals[0]) == (
+            falcon_signal_identity_receipt(accepted_signal)
+        )
         assert decision["status"] == "FALCON_PAPER_PERSISTENCE_RECONCILIATION_REQUIRED"
         assert decision["persistence_latch_status"] == expected_status
         assert health["falcon_paper_persistence_reconciliation_required"] is True

@@ -2101,7 +2101,9 @@ def test_risk_registry_check_only_syncs_registry_on_post():
         "request": SimpleNamespace(method="GET"),
         "autosync_trade_registry": lambda **kwargs: sync_calls.append(kwargs),
         "central_exposure_snapshot": lambda: {
+            "ok": True,
             "source": "trade_registry",
+            "falcon_paper_epoch_included": False,
             "total_positions_open": 0,
             "long_positions_open": 0,
             "short_positions_open": 0,
@@ -2127,6 +2129,99 @@ def test_risk_registry_check_only_syncs_registry_on_post():
     assert post_result["status"] == "OK"
     assert post_result["registry_sync"] == {"attempted": True, "error": None}
     assert sync_calls == [{"reason": "risk_registry_check"}]
+
+
+@pytest.mark.parametrize(
+    ("exposure", "registry", "expected_status", "expected_comparable"),
+    [
+        (
+            {
+                "ok": True,
+                "source": "trade_registry_plus_falcon_paper_epoch",
+                "falcon_paper_epoch_included": True,
+                "total_positions_open": 3,
+                "long_positions_open": 2,
+                "short_positions_open": 1,
+                "by_bot": {"FALCON": {"total": 1}},
+            },
+            {
+                "loaded": True,
+                "ok": True,
+                "open_count": 4,
+                "by_bot": {"FALCON": 2, "DONKEY": 2},
+                "updated_at": None,
+                "trade_registry_file": "synthetic-only",
+            },
+            "OK",
+            3,
+        ),
+        (
+            {
+                "ok": False,
+                "source": "falcon_paper_epoch_or_registry",
+                "falcon_paper_epoch_included": True,
+                "total_positions_open": None,
+                "long_positions_open": None,
+                "short_positions_open": None,
+            },
+            {
+                "loaded": True,
+                "ok": True,
+                "open_count": 0,
+                "by_bot": {},
+                "updated_at": None,
+                "trade_registry_file": "synthetic-only",
+            },
+            "ALERTA",
+            None,
+        ),
+        (
+            {
+                "ok": True,
+                "source": "trade_registry_plus_falcon_paper_epoch",
+                "falcon_paper_epoch_included": True,
+                "total_positions_open": 2,
+                "long_positions_open": 1,
+                "short_positions_open": 1,
+                "by_bot": {"TURTLE": {"total": 2}},
+            },
+            {
+                "loaded": True,
+                "ok": True,
+                "open_count": 4,
+                "by_bot": {"FALCON": 2, "TURTLE": 2},
+                "updated_at": None,
+                "trade_registry_file": "synthetic-only",
+            },
+            "OK",
+            2,
+        ),
+    ],
+)
+def test_risk_registry_check_distinguishes_quarantined_legacy_falcon_from_epoch(
+    exposure, registry, expected_status, expected_comparable
+):
+    node = copy.deepcopy(
+        next(
+            item
+            for item in _TREE.body
+            if isinstance(item, ast.FunctionDef)
+            and item.name == "risk_registry_check_route"
+        )
+    )
+    node.decorator_list = []
+    namespace = {
+        "request": SimpleNamespace(method="GET"),
+        "central_exposure_snapshot": lambda: copy.deepcopy(exposure),
+        "central_trade_registry_snapshot": lambda **kwargs: copy.deepcopy(registry),
+    }
+    module = ast.Module(body=[node], type_ignores=[])
+    exec(compile(ast.fix_missing_locations(module), str(SOURCE), "exec"), namespace)
+
+    result = namespace["risk_registry_check_route"]()
+
+    assert result["status"] == expected_status
+    assert result["registry"]["comparable_open_count"] == expected_comparable
 
 
 def test_risk_registry_only_syncs_registry_on_post():

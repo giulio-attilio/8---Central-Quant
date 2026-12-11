@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import ast
 import copy
+import json
+import os
+import threading
 from pathlib import Path
 
 import pytest
@@ -13,7 +16,9 @@ from falcon_signal_identity import (
     attach_falcon_signal_identity,
     canonical_falcon_signal_identity_material,
     falcon_signal_identity_receipt,
+    validate_falcon_signal_epoch_freshness,
 )
+import paper_state_storage
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,6 +69,94 @@ def _birth_facts(**overrides):
     }
     facts.update(overrides)
     return facts
+
+
+def _load_paper_latch_writer(*, write_result=True):
+    writes = []
+    health = {}
+
+    def write_json_atomically(path, payload):
+        writes.append((path, copy.deepcopy(payload)))
+        return write_result
+
+    tree = ast.parse(FALCON_SOURCE.read_text(encoding="utf-8"))
+    names = {
+        "falcon_paper_persistence_latch_path",
+        "falcon_persist_paper_persistence_latch",
+    }
+    functions = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in names
+    ]
+    assert {node.name for node in functions} == names
+    namespace = {
+        "os": os,
+        "HEALTH": health,
+        "FALCON_PAPER_PERSISTENCE_LATCH_VERSION": "FALCON_PAPER_PERSISTENCE_LATCH_V1",
+        "PAPER_STATE_LOCK": threading.RLock(),
+        "paper_data_mount_verified": lambda _path: True,
+        "data_hora_sp_str": lambda: "2026-12-07 12:00:00",
+        "write_json_atomically": write_json_atomically,
+        "falcon_signal_identity_receipt": falcon_signal_identity_receipt,
+    }
+    module = ast.Module(body=functions, type_ignores=[])
+    exec(compile(module, str(FALCON_SOURCE), "exec"), namespace)
+    return namespace, health, writes
+
+
+def _load_epoch_latch_functions(tmp_path, *, payload=None):
+    epoch_id = "falcon-epoch-latch-test"
+    epoch_latch_path = tmp_path / "falcon_paper_epoch_reconciliation.json"
+    if payload is not None:
+        epoch_latch_path.write_text(json.dumps(payload), encoding="utf-8")
+    legacy_latch_path = tmp_path / "falcon_paper_persistence_reconciliation.json"
+    legacy_bytes = b"legacy-quarantine-preserved\n"
+    legacy_latch_path.write_bytes(legacy_bytes)
+    health = {}
+    epoch_value = epoch_id
+
+    class EpochContext:
+        epoch_id = epoch_value
+
+        @staticmethod
+        def state_path(name):
+            assert name == "reconciliation_latch"
+            return epoch_latch_path
+
+    tree = ast.parse(FALCON_SOURCE.read_text(encoding="utf-8"))
+    names = {
+        "falcon_paper_persistence_latch_path",
+        "falcon_paper_persistence_reconciliation_required",
+        "falcon_persist_paper_persistence_latch",
+    }
+    functions = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in names
+    ]
+    assert {node.name for node in functions} == names
+    namespace = {
+        "os": os,
+        "json": json,
+        "HEALTH": health,
+        "FALCON_PAPER_PERSISTENCE_LATCH_VERSION": "FALCON_PAPER_PERSISTENCE_LATCH_V1",
+        "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_VERSION": (
+            "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1"
+        ),
+        "FALCON_PAPER_EPOCH_CONFIGURED": True,
+        "FALCON_PAPER_EPOCH_CONTEXT": EpochContext(),
+        "PAPER_STATE_LOCK": threading.RLock(),
+        "paper_data_mount_verified": paper_state_storage.paper_data_mount_verified,
+        "paper_file_exists": paper_state_storage.paper_file_exists,
+        "read_paper_text": paper_state_storage.read_paper_text,
+        "write_json_atomically": paper_state_storage.write_json_atomically,
+        "data_hora_sp_str": lambda: "2026-12-08 12:00:00",
+        "falcon_signal_identity_receipt": falcon_signal_identity_receipt,
+    }
+    module = ast.Module(body=functions, type_ignores=[])
+    exec(compile(module, str(FALCON_SOURCE), "exec"), namespace)
+    return namespace, health, epoch_latch_path, legacy_latch_path, legacy_bytes
 
 
 def _expected_v1_signal(created_at):
@@ -257,6 +350,166 @@ def test_signal_identity_receipt_is_minimal_and_requires_consistent_provenance()
         },
     )
     assert all(falcon_signal_identity_receipt(item) is None for item in mismatches)
+
+
+def test_epoch_freshness_requires_valid_identity_and_a_candle_after_cutoff():
+    cutoff = 1786281300000
+    fresh = attach_falcon_signal_identity(
+        _signal(signal_ts=cutoff + 1),
+        birth_facts=_birth_facts(closed_candle_ts=cutoff + 1),
+    )
+    assert validate_falcon_signal_epoch_freshness(fresh, cutoff) == {
+        "ok": True,
+        "status": "FALCON_SIGNAL_IDENTITY_AND_EPOCH_FRESHNESS_VALIDATED",
+        "identity_receipt_version": FALCON_SIGNAL_IDENTITY_VERSION,
+        "signal_ts": cutoff + 1,
+        "signal_candle_cutoff_ms": cutoff,
+    }
+
+    stale = attach_falcon_signal_identity(
+        _signal(signal_ts=cutoff), birth_facts=_birth_facts(closed_candle_ts=cutoff)
+    )
+    assert validate_falcon_signal_epoch_freshness(stale, cutoff) == {
+        "ok": False,
+        "status": "FALCON_SIGNAL_CANDLE_PRECEDES_EPOCH_CUTOFF",
+    }
+    assert validate_falcon_signal_epoch_freshness(_signal(), cutoff)["status"] == (
+        "FALCON_SIGNAL_IDENTITY_MISSING"
+    )
+    assert validate_falcon_signal_epoch_freshness(
+        {**fresh, "signal_ts": True}, cutoff
+    )["status"] == "FALCON_SIGNAL_CANDLE_TIMESTAMP_INVALID"
+    assert validate_falcon_signal_epoch_freshness(
+        {**fresh, "signal_id": "FALCON-SIGNAL-V2_7A_1:" + "0" * 64}, cutoff
+    )["status"] == "FALCON_SIGNAL_IDENTITY_INVALID"
+    for bad_cutoff in (True, 0, "1786281300000", None):
+        assert validate_falcon_signal_epoch_freshness(fresh, bad_cutoff)["status"] == (
+            "FALCON_PAPER_EPOCH_SIGNAL_CUTOFF_INVALID"
+        )
+
+
+def test_paper_latch_writer_persists_only_minimal_valid_signal_identity_receipt(monkeypatch):
+    monkeypatch.setenv("CENTRAL_DATA_DIR", "C:/offline-falcon-data")
+    namespace, health, writes = _load_paper_latch_writer()
+    signal = attach_falcon_signal_identity(_signal(), birth_facts=_birth_facts())
+
+    result = namespace["falcon_persist_paper_persistence_latch"](
+        "FALCON_ACCEPTED_SIGNAL_RECONCILIATION_REQUIRED",
+        signal=signal,
+    )
+
+    assert result == {"ok": True, "status": "PAPER_PERSISTENCE_LATCH_PERSISTED"}
+    assert len(writes) == 1
+    path, payload = writes[0]
+    assert path.endswith("falcon_paper_persistence_reconciliation.json")
+    assert payload["signal_identity_receipt"] == falcon_signal_identity_receipt(signal)
+    assert set(payload["signal_identity_receipt"]) == {"version", "sha256"}
+    assert not {"signal_id", "symbol", "side", "entry"}.intersection(payload)
+    assert health == {
+        "falcon_paper_persistence_reconciliation_required": True,
+        "falcon_paper_persistence_latch_status": "PERSISTED",
+    }
+
+
+def test_paper_latch_writer_omits_inconsistent_signal_identity_receipt(monkeypatch):
+    monkeypatch.setenv("CENTRAL_DATA_DIR", "C:/offline-falcon-data")
+    namespace, _health, writes = _load_paper_latch_writer()
+    signal = attach_falcon_signal_identity(_signal(), birth_facts=_birth_facts())
+    signal["signal_id"] = "FALCON-SIGNAL-V2_7A_1:" + "0" * 64
+
+    result = namespace["falcon_persist_paper_persistence_latch"](
+        "FALCON_ACCEPTED_SIGNAL_RECONCILIATION_REQUIRED",
+        signal=signal,
+    )
+
+    assert result["ok"] is True
+    assert len(writes) == 1
+    _path, payload = writes[0]
+    assert "signal_identity_receipt" not in payload
+    assert not {"signal_id", "symbol", "side", "entry"}.intersection(payload)
+
+
+def test_paper_latch_writer_failure_remains_fail_closed(monkeypatch):
+    monkeypatch.setenv("CENTRAL_DATA_DIR", "C:/offline-falcon-data")
+    namespace, health, writes = _load_paper_latch_writer(write_result=False)
+    signal = attach_falcon_signal_identity(_signal(), birth_facts=_birth_facts())
+
+    result = namespace["falcon_persist_paper_persistence_latch"](
+        "FALCON_ACCEPTED_SIGNAL_RECONCILIATION_REQUIRED",
+        signal=signal,
+    )
+
+    assert result == {
+        "ok": False,
+        "status": "PAPER_PERSISTENCE_LATCH_WRITE_FAILED",
+        "error_type": "OSError",
+    }
+    assert len(writes) == 1
+    assert health["falcon_paper_persistence_reconciliation_required"] is True
+    assert health["falcon_paper_persistence_latch_status"] == "WRITE_FAILED:OSError"
+
+
+def test_epoch_latch_isolated_from_legacy_and_survives_restart(tmp_path):
+    epoch_id = "falcon-epoch-latch-test"
+    initial_epoch_latch = {
+        "version": "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1",
+        "paper_epoch_id": epoch_id,
+        "reconciliation_required": False,
+    }
+    namespace, health, epoch_path, legacy_path, legacy_bytes = (
+        _load_epoch_latch_functions(tmp_path, payload=initial_epoch_latch)
+    )
+    required = namespace["falcon_paper_persistence_reconciliation_required"]
+    persist = namespace["falcon_persist_paper_persistence_latch"]
+
+    assert required() is False
+    assert health["falcon_paper_persistence_latch_status"] == "EPOCH_LATCH_CLEAR"
+    assert health["falcon_paper_legacy_latch_status"] == "QUARANTINED_UNRECONCILED"
+
+    signal = attach_falcon_signal_identity(_signal(), birth_facts=_birth_facts())
+    result = persist("FALCON_ACCEPTED_SIGNAL_RECONCILIATION_REQUIRED", signal=signal)
+    assert result == {"ok": True, "status": "FALCON_PAPER_EPOCH_LATCH_PERSISTED"}
+    payload = json.loads(epoch_path.read_text(encoding="utf-8"))
+    assert payload["version"] == "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1"
+    assert payload["paper_epoch_id"] == epoch_id
+    assert payload["reconciliation_required"] is True
+    assert payload["signal_identity_receipt"] == falcon_signal_identity_receipt(signal)
+    assert "signal_id" not in payload and "symbol" not in payload
+    assert legacy_path.read_bytes() == legacy_bytes
+
+    restarted, restarted_health, *_ = _load_epoch_latch_functions(
+        tmp_path, payload=payload
+    )
+    assert restarted["falcon_paper_persistence_reconciliation_required"]() is True
+    assert restarted_health["falcon_paper_persistence_latch_status"] == (
+        "EPOCH_RECONCILIATION_REQUIRED"
+    )
+    assert legacy_path.read_bytes() == legacy_bytes
+
+
+def test_epoch_latch_missing_or_wrong_authority_fails_closed(tmp_path):
+    missing, missing_health, missing_path, legacy_path, legacy_bytes = (
+        _load_epoch_latch_functions(tmp_path)
+    )
+    assert missing["falcon_paper_persistence_reconciliation_required"]() is True
+    assert missing_health["falcon_paper_persistence_latch_status"] == (
+        "EPOCH_LATCH_MISSING_FAIL_CLOSED"
+    )
+    assert not missing_path.exists()
+
+    wrong_authority = {
+        "version": "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1",
+        "paper_epoch_id": "another-epoch",
+        "reconciliation_required": False,
+    }
+    wrong, wrong_health, *_ = _load_epoch_latch_functions(
+        tmp_path, payload=wrong_authority
+    )
+    assert wrong["falcon_paper_persistence_reconciliation_required"]() is True
+    assert wrong_health["falcon_paper_persistence_latch_status"].startswith(
+        "EPOCH_LATCH_READ_FAILED_CLOSED:"
+    )
+    assert legacy_path.read_bytes() == legacy_bytes
 
 
 def test_identity_construction_failure_rejects_signal_before_execution():

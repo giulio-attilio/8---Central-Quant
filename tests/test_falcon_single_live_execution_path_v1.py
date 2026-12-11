@@ -665,6 +665,28 @@ def test_verify_and_paper_do_not_call_hostile_mutable_broker_even_with_live_flag
     assert verify_signal["verify_order"]["client_order_id"] is None
 
 
+def test_configured_paper_epoch_blocks_direct_falcon_entry_before_legacy_read():
+    namespace = {
+        "FALCON_MODE": "PAPER",
+        "FALCON_PAPER_EPOCH_CONFIGURED": True,
+        "HEALTH": {},
+        "get_positions": lambda: pytest.fail(
+            "epoch gate must run before reading legacy Falcon Redis positions"
+        ),
+    }
+    execute = _load_first_function(FALCON, "execute_signal_if_allowed", namespace)
+    signal = _signal()
+
+    allowed, decision = execute(signal, positions=None)
+
+    assert allowed is False
+    assert decision["decision"] == "DENY"
+    assert decision["status"] == "FALCON_PAPER_EPOCH_CONTEXT_UNAVAILABLE"
+    assert decision["send_attempted"] is False
+    assert decision["reconciliation_required"] is True
+    assert signal["execution_decision"] == decision
+
+
 def test_live_consumer_treats_unknown_engine_outcome_as_reconciliation_only():
     calls = {"unknown": 0}
 
