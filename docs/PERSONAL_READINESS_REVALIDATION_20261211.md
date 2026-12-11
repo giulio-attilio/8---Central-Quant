@@ -45,4 +45,5 @@ Com a evidência atual, a Central Quant **não está operacional para PAPER nem 
 
 - `--c3-dormant-startup`: **24 passed, 3 subtests passed** em 496,93 s.
 - `--risk-registry-epoch-check`: **4 passed, 170 deselected** em 21,94 s.
-- Ambas terminaram com exit code 0 no mesmo ambiente offline; não houve alterações de produção ou ativação de C3/epoch.
+- `--live-position-risk-gate`: **48 passed** em 591,22 s.
+- As três seleções terminaram com exit code 0 no mesmo ambiente offline; não houve alterações de produção ou ativação de C3/epoch.
