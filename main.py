@@ -3641,6 +3641,48 @@ def get_open_positions_central():
     def with_epoch(rows):
         return without_legacy_falcon(rows) + epoch_positions
 
+    if epoch_selected:
+        # Epoch reads must not enter Registry APIs that may initialize or
+        # migrate the shared legacy file. If the shared snapshot is unavailable
+        # or malformed, do not fall through to an apparently flat exposure.
+        reader = (
+            getattr(central_trade_registry, "load_registry_read_only", None)
+            if central_trade_registry is not None
+            else None
+        )
+        if not callable(reader):
+            raise RuntimeError("CENTRAL_TRADE_REGISTRY_READ_ONLY_UNAVAILABLE")
+        registry = reader()
+        if not isinstance(registry, dict) or registry.get("ok") is not True:
+            raise RuntimeError("CENTRAL_TRADE_REGISTRY_READ_ONLY_INVALID")
+        open_trades = registry.get("open_trades")
+        if isinstance(open_trades, dict):
+            trades = list(open_trades.values())
+        elif isinstance(open_trades, list):
+            trades = open_trades
+        else:
+            raise RuntimeError("CENTRAL_TRADE_REGISTRY_OPEN_TRADES_INVALID")
+        if any(not isinstance(row, dict) for row in trades):
+            raise RuntimeError("CENTRAL_TRADE_REGISTRY_OPEN_TRADE_INVALID")
+
+        trades = with_epoch(trades)
+        if trades:
+            return trades
+
+        # A valid empty shared snapshot may still need module-level fallback
+        # for non-Falcon bots. Skip central_trade_registry_snapshot here: it
+        # uses the mutating load_registry() path.
+        positions = list(epoch_positions)
+        for key, module in LOADED_BOTS.items():
+            if normalize_registry_bot(key) == "FALCON":
+                continue
+            for position in get_open_positions_from_module(module, key=key):
+                if isinstance(position, dict):
+                    position = dict(position)
+                    position.setdefault("bot", key)
+                    positions.append(position)
+        return positions
+
     # 1) Fonte oficial: Registry legado para os demais bots, epoch isolada
     # para Falcon quando selecionada.
     try:

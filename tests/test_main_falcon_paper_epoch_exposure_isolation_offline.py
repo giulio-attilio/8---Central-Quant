@@ -12,14 +12,20 @@ TREE = ast.parse(SOURCE.read_text(encoding="utf-8"))
 
 
 class _Registry:
-    def __init__(self, rows=None, error=None):
+    def __init__(self, rows=None, error=None, read_only_error=None):
         self.rows = rows or []
         self.error = error
+        self.read_only_error = read_only_error
 
     def load_registry(self):
         if self.error:
             raise self.error
         return {"open_trades": copy.deepcopy(self.rows)}
+
+    def load_registry_read_only(self):
+        if self.read_only_error:
+            raise self.read_only_error
+        return {"ok": True, "open_trades": copy.deepcopy(self.rows)}
 
 
 def _position(*, bot, trade_id, epoch_id=None):
@@ -110,7 +116,7 @@ def test_epoch_composes_active_falcon_with_nonfalcon_legacy_and_excludes_legacy_
     ]
 
 
-def test_epoch_fallback_snapshot_also_filters_legacy_falcon_and_adds_epoch_rows():
+def test_epoch_uses_read_only_registry_when_mutating_reader_fails():
     turtle = _position(bot="TURTLE", trade_id="turtle-1")
     snapshot = {
         "open_trades": [
@@ -123,7 +129,7 @@ def test_epoch_fallback_snapshot_also_filters_legacy_falcon_and_adds_epoch_rows(
     )
     namespace = _namespace(
         epoch=True,
-        registry=_Registry(error=OSError("fixture")),
+        registry=_Registry(rows=snapshot["open_trades"], error=OSError("fixture")),
         snapshot=snapshot,
         state=_epoch_state([epoch_falcon]),
     )
@@ -134,6 +140,27 @@ def test_epoch_fallback_snapshot_also_filters_legacy_falcon_and_adds_epoch_rows(
         ("TURTLE", "turtle-1"),
         ("FALCON", "paper-20261210-a:trade-1"),
     ]
+
+
+def test_epoch_fails_closed_if_read_only_registry_cannot_be_read():
+    epoch_falcon = _position(
+        bot="FALCON", trade_id="paper-20261210-a:trade-1", epoch_id="paper-20261210-a"
+    )
+    snapshot_calls = []
+    namespace = _namespace(
+        epoch=True,
+        registry=_Registry(read_only_error=OSError("fixture")),
+        state=_epoch_state([epoch_falcon]),
+    )
+    namespace["central_trade_registry_snapshot"] = lambda **_kwargs: (
+        snapshot_calls.append(True) or {"open_trades": []}
+    )
+
+    result = namespace["central_exposure_snapshot"]()
+
+    assert result["ok"] is False
+    assert result["total_positions_open"] is None
+    assert snapshot_calls == []
 
 
 def test_central_exposure_counts_epoch_positions_and_not_quarantined_legacy_rows():
