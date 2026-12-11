@@ -211,7 +211,7 @@ def _existing_outcome_event_ids(
                     or str(event.get("bot") or "").strip().upper() != "FALCON"
                     or not isinstance(outcome, dict)
                     or str(outcome.get("bot") or "").strip().upper() != "FALCON"
-                    or outcome.get("paper_epoch_id") not in (None, expected_epoch_id)
+                    or outcome.get("paper_epoch_id") != expected_epoch_id
                 ):
                     raise ValueError("FALCON_PAPER_EPOCH_OUTCOME_LOG_OWNERSHIP_INVALID")
             event_id = event.get("event_id")
@@ -1444,7 +1444,7 @@ def read_outcome_log(limit: int = 20) -> Dict[str, Any]:
                     or event.get("mode") != "PAPER"
                     or str(event.get("bot") or "").strip().upper() != "FALCON"
                     or not isinstance(outcome, dict)
-                    or outcome.get("paper_epoch_id") not in (None, context.epoch_id)
+                    or outcome.get("paper_epoch_id") != context.epoch_id
                     or str(outcome.get("bot") or "").strip().upper() != "FALCON"
                 ):
                     raise ValueError("FALCON_PAPER_EPOCH_OUTCOME_LOG_OWNERSHIP_INVALID")

@@ -114,6 +114,66 @@ def test_epoch_outcome_log_rejects_foreign_epoch_event(evaluator, tmp_path):
         )
 
 
+def test_epoch_outcome_log_rejects_missing_nested_epoch_identity(evaluator, tmp_path):
+    path = tmp_path / "epoch-outcomes.jsonl"
+    event = {
+        "event": "PAPER_OUTCOME_EVALUATED",
+        "paper_epoch_id": "active-epoch",
+        "mode": "PAPER",
+        "bot": "FALCON",
+        "outcome": {"bot": "FALCON", "trade_id": "unscoped"},
+    }
+    path.write_text(json.dumps(event) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="OWNERSHIP_INVALID"):
+        evaluator._existing_outcome_event_ids(
+            path, expected_epoch_id="active-epoch"
+        )
+
+
+def test_epoch_outcome_reader_rejects_missing_nested_epoch_identity(
+    evaluator, monkeypatch, tmp_path
+):
+    epoch_id = "paper-epoch-strict-log"
+    epoch_log = tmp_path / "epoch-outcomes.jsonl"
+    epoch_log.write_text(
+        json.dumps(
+            {
+                "event": "PAPER_OUTCOME_EVALUATED",
+                "paper_epoch_id": epoch_id,
+                "mode": "PAPER",
+                "bot": "FALCON",
+                "outcome": {"bot": "FALCON", "trade_id": "unscoped"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    class EpochContext:
+        epoch_id = "paper-epoch-strict-log"
+
+        @staticmethod
+        def state_path(name):
+            assert name == "outcome_log"
+            return epoch_log
+
+    monkeypatch.setenv("CENTRAL_FALCON_PAPER_EPOCH_ID", epoch_id)
+    monkeypatch.setenv("CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT", "a" * 40)
+    monkeypatch.setattr(
+        evaluator,
+        "load_configured_active_falcon_paper_epoch_context",
+        lambda **_kwargs: EpochContext(),
+    )
+
+    result = evaluator.read_outcome_log()
+
+    assert result["ok"] is False
+    assert result["status"] == "FALCON_PAPER_EPOCH_OUTCOME_LOG_INVALID"
+    assert result["count"] is None
+    assert result["items"] is None
+
+
 def test_epoch_stats_and_log_remain_readable_without_legacy_ledgers(
     evaluator, monkeypatch, tmp_path
 ):
