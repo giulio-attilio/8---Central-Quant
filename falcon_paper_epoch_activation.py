@@ -528,10 +528,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--confirm-epoch-id")
     parser.add_argument("--confirm-source-commit")
     args = parser.parse_args(argv)
+    activation_attempted = False
     try:
         if args.apply:
             if not args.confirm_epoch_id or not args.confirm_source_commit:
                 raise EpochActivationError("FALCON_PAPER_EPOCH_CONFIRMATION_REQUIRED")
+            activation_attempted = True
             result = activate_falcon_paper_epoch(
                 data_root=args.data_root,
                 epoch_id=args.epoch_id,
@@ -550,14 +552,23 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         print(json.dumps({
             "ok": False,
-            "status": "FALCON_PAPER_EPOCH_ACTIVATION_FAILED",
+            "status": (
+                "FALCON_PAPER_EPOCH_ACTIVATION_OUTCOME_UNKNOWN_REVIEW_REQUIRED"
+                if activation_attempted
+                else "FALCON_PAPER_EPOCH_ACTIVATION_FAILED"
+            ),
             "error_code": (
                 str(exc)[:120]
                 if isinstance(exc, EpochActivationError)
                 else type(exc).__name__
             ),
-            "activation_performed": False,
-            "writes_performed": False,
+            # Once the mutating function has been entered, it may have left a
+            # durable guard, attempt record, receipt, or active manifest before
+            # raising. Never claim that no write/activation occurred without a
+            # successful read-back of the persistent artifacts.
+            "activation_performed": None if activation_attempted else False,
+            "writes_performed": None if activation_attempted else False,
+            "review_required": activation_attempted,
         }, sort_keys=True))
         return 2
 

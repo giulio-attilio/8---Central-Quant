@@ -342,3 +342,35 @@ def test_active_loader_rejects_tampered_activation_receipt(monkeypatch, tmp_path
         registry.load_active_falcon_paper_epoch_context(
             EPOCH_ID, expected_source_commit=SOURCE_COMMIT, data_root=root
         )
+
+
+def test_cli_reports_unknown_write_state_after_activation_exception(
+    monkeypatch, tmp_path, capsys
+):
+    _set_safe_env(monkeypatch)
+    marker = tmp_path / "partial-activation-write"
+
+    def _write_then_fail(**_kwargs):
+        marker.write_text("durable partial evidence", encoding="utf-8")
+        raise activation.EpochActivationError("MANIFEST_ACTIVATION_WRITE_FAILED")
+
+    monkeypatch.setattr(activation, "activate_falcon_paper_epoch", _write_then_fail)
+    result_code = activation.main([
+        "--data-root", str(tmp_path),
+        "--epoch-id", EPOCH_ID,
+        "--source-commit", SOURCE_COMMIT,
+        "--apply",
+        "--confirm-epoch-id", EPOCH_ID,
+        "--confirm-source-commit", SOURCE_COMMIT,
+    ])
+
+    output = json.loads(capsys.readouterr().out)
+    assert marker.read_text(encoding="utf-8") == "durable partial evidence"
+    assert result_code == 2
+    assert output["ok"] is False
+    assert output["status"] == (
+        "FALCON_PAPER_EPOCH_ACTIVATION_OUTCOME_UNKNOWN_REVIEW_REQUIRED"
+    )
+    assert output["activation_performed"] is None
+    assert output["writes_performed"] is None
+    assert output["review_required"] is True

@@ -47,3 +47,11 @@ Com a evidência atual, a Central Quant **não está operacional para PAPER nem 
 - `--risk-registry-epoch-check`: **4 passed, 170 deselected** em 21,94 s.
 - `--live-position-risk-gate`: **48 passed** em 591,22 s.
 - As três seleções terminaram com exit code 0 no mesmo ambiente offline; não houve alterações de produção ou ativação de C3/epoch.
+
+## Correção adicional de diagnóstico da ativação
+
+Na revisão estática, encontrei que a CLI reportava `activation_performed=false` e `writes_performed=false` em qualquer exceção, inclusive depois de a ativação deixar guard, tentativa ou recibo durável. Ajustei a resposta: depois que o caminho mutável é chamado, uma exceção agora retorna resultado desconhecido (`null`) e `review_required=true`; falha antes da chamada mutável continua reportando sem escrita. O fluxo de ativação bem-sucedido não foi alterado.
+
+- `--falcon-paper-epoch-activation`: **16 passed** em 2,81 s, incluindo regressão que simula escrita parcial seguida de exceção.
+- `ast.parse` dos dois arquivos alterados e `git diff --check`: passaram.
+- Esta evidência é local/offline; ainda não autoriza ativação no `/data` de produção.
