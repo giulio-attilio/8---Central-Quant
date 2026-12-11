@@ -419,7 +419,14 @@ def activate_falcon_paper_epoch(
         # ambiguous activation attempt.
         raise
 
-    activated_at = datetime.now(timezone.utc).isoformat()
+    activated_at_dt = datetime.now(timezone.utc)
+    activated_at = activated_at_dt.isoformat()
+    # The staging cutoff can become stale while a candidate waits for review or
+    # deployment. Re-anchor it at the guarded activation instant so no candle
+    # that opened before this epoch became ACTIVE can pass the freshness gate.
+    activation_cutoff_ms = (
+        int(activated_at_dt.timestamp()) * 1000 + activated_at_dt.microsecond // 1000
+    )
     manifest_digest = hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()
     receipt = {
         "version": ACTIVATION_RECEIPT_VERSION,
@@ -428,6 +435,7 @@ def activate_falcon_paper_epoch(
         "legacy_latch_sha256": manifest["legacy_latch_sha256"],
         "pre_activation_manifest_sha256": manifest_digest,
         "activated_at_utc": activated_at,
+        "signal_candle_cutoff_ms": activation_cutoff_ms,
         "epoch_id_confirmation": confirm_epoch_id,
         "source_commit_confirmation": confirm_source_commit,
     }
@@ -442,10 +450,12 @@ def activate_falcon_paper_epoch(
         ) from exc
 
     manifest["status"] = "ACTIVE"
+    manifest["signal_candle_cutoff_ms"] = activation_cutoff_ms
     manifest["activation"] = {
         "version": ACTIVATION_RECEIPT_VERSION,
         "activated_at_utc": activated_at,
         "pre_activation_manifest_sha256": manifest_digest,
+        "signal_candle_cutoff_ms": activation_cutoff_ms,
         "epoch_id_confirmation": confirm_epoch_id,
         "source_commit_confirmation": confirm_source_commit,
     }
@@ -509,6 +519,7 @@ def activate_falcon_paper_epoch(
         "epoch_id": epoch_id,
         "source_commit": source_commit,
         "legacy_history_status": "QUARANTINED_UNRECONCILED",
+        "signal_candle_cutoff_ms": activation_cutoff_ms,
         "legacy_latch_modified": False,
         "state_ledgers_modified": False,
         "runtime_configuration_changed": False,

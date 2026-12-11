@@ -4,6 +4,7 @@ import hashlib
 import json
 import socket
 import ast
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,6 +24,11 @@ LATCH_TEXT = json.dumps(
 )
 LATCH_DIGEST = hashlib.sha256(LATCH_TEXT.encode("utf-8")).hexdigest()
 _FIXTURE_ACTIVATED_AT = "2026-12-09T00:00:00+00:00"
+_FIXTURE_ACTIVATED_AT_DT = datetime.fromisoformat(_FIXTURE_ACTIVATED_AT)
+_FIXTURE_ACTIVATION_CUTOFF_MS = (
+    int(_FIXTURE_ACTIVATED_AT_DT.timestamp()) * 1000
+    + _FIXTURE_ACTIVATED_AT_DT.microsecond // 1000
+)
 
 
 def _activate_fixture_manifest(epoch_dir: Path) -> None:
@@ -30,11 +36,14 @@ def _activate_fixture_manifest(epoch_dir: Path) -> None:
     manifest_text = manifest_path.read_text(encoding="utf-8")
     manifest = json.loads(manifest_text)
     prior_digest = hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()
+    cutoff_ms = _FIXTURE_ACTIVATION_CUTOFF_MS
     manifest["status"] = "ACTIVE"
+    manifest["signal_candle_cutoff_ms"] = cutoff_ms
     manifest["activation"] = {
         "version": epoch_registry.ACTIVATION_RECEIPT_VERSION,
         "activated_at_utc": _FIXTURE_ACTIVATED_AT,
         "pre_activation_manifest_sha256": prior_digest,
+        "signal_candle_cutoff_ms": cutoff_ms,
         "epoch_id_confirmation": manifest["epoch_id"],
         "source_commit_confirmation": manifest["source_commit"],
     }
@@ -46,6 +55,7 @@ def _activate_fixture_manifest(epoch_dir: Path) -> None:
             "legacy_latch_sha256": manifest["legacy_latch_sha256"],
             "pre_activation_manifest_sha256": prior_digest,
             "activated_at_utc": _FIXTURE_ACTIVATED_AT,
+            "signal_candle_cutoff_ms": cutoff_ms,
             "epoch_id_confirmation": manifest["epoch_id"],
             "source_commit_confirmation": manifest["source_commit"],
         }),
@@ -358,7 +368,7 @@ def test_active_context_requires_explicit_active_manifest_and_resolves_isolated_
     )
 
     assert context.epoch_id == epoch_id
-    assert context.signal_candle_cutoff_ms == 1786281300000
+    assert context.signal_candle_cutoff_ms == _FIXTURE_ACTIVATION_CUTOFF_MS
     assert context.epoch_dir == epoch_dir.resolve()
     assert context.registry.TRADE_REGISTRY_FILE == str(
         (epoch_dir / epoch_registry.REGISTRY_FILENAME).resolve()

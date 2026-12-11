@@ -124,8 +124,18 @@ def _validate_manifest(
             or activation.get("source_commit_confirmation") != source_commit
             or not isinstance(activation.get("pre_activation_manifest_sha256"), str)
             or not _SHA256.fullmatch(activation["pre_activation_manifest_sha256"])
+            or isinstance(activation.get("signal_candle_cutoff_ms"), bool)
+            or not isinstance(activation.get("signal_candle_cutoff_ms"), int)
+            or activation.get("signal_candle_cutoff_ms") <= 0
+            or activation.get("signal_candle_cutoff_ms")
+            != payload.get("signal_candle_cutoff_ms")
             or parsed_activated_at is None
             or parsed_activated_at.tzinfo is None
+            or (
+                int(parsed_activated_at.timestamp()) * 1000
+                + parsed_activated_at.microsecond // 1000
+            )
+            != activation.get("signal_candle_cutoff_ms")
         ):
             raise ValueError("FALCON_PAPER_EPOCH_ACTIVATION_RECEIPT_INVALID")
     signal_candle_cutoff_ms = payload.get("signal_candle_cutoff_ms")
@@ -301,6 +311,8 @@ def _load_falcon_paper_epoch_registry(
             or receipt.get("pre_activation_manifest_sha256")
             != activation.get("pre_activation_manifest_sha256")
             or receipt.get("activated_at_utc") != activation.get("activated_at_utc")
+            or receipt.get("signal_candle_cutoff_ms")
+            != activation.get("signal_candle_cutoff_ms")
             or receipt.get("epoch_id_confirmation") != epoch_id
             or receipt.get("source_commit_confirmation") != expected_source_commit
         ):

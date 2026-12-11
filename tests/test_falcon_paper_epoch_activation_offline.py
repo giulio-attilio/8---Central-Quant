@@ -94,6 +94,9 @@ def test_render_activation_rejects_source_commit_not_running_deploy_before_write
     _set_safe_env(monkeypatch)
     root, legacy_latch, epoch_dir = _prepared_epoch(tmp_path)
     before_manifest = (epoch_dir / registry.MANIFEST_FILENAME).read_bytes()
+    staged_cutoff_ms = json.loads(before_manifest.decode("utf-8"))[
+        "signal_candle_cutoff_ms"
+    ]
     before_latch = legacy_latch.read_bytes()
     monkeypatch.setenv("RENDER", "true")
     monkeypatch.setenv("RENDER_GIT_COMMIT", "b" * 40)
@@ -143,6 +146,12 @@ def test_explicit_activation_writes_receipt_and_only_promotes_manifest(
     assert result["legacy_latch_modified"] is False
     assert manifest["status"] == "ACTIVE"
     assert manifest["activation"]["version"] == registry.ACTIVATION_RECEIPT_VERSION
+    assert manifest["signal_candle_cutoff_ms"] == receipt["signal_candle_cutoff_ms"]
+    assert manifest["activation"]["signal_candle_cutoff_ms"] == receipt[
+        "signal_candle_cutoff_ms"
+    ]
+    assert result["signal_candle_cutoff_ms"] == receipt["signal_candle_cutoff_ms"]
+    assert receipt["signal_candle_cutoff_ms"] != staged_cutoff_ms
     assert receipt["epoch_id_confirmation"] == EPOCH_ID
     assert receipt["source_commit_confirmation"] == SOURCE_COMMIT
     assert receipt["pre_activation_manifest_sha256"] == hashlib.sha256(

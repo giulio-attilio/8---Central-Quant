@@ -2,27 +2,26 @@
 
 ## Estado e correção local
 
-- Checkout: `codex/personal-falcon-safe-release-20261203`; o SHA-base desta revalidação foi `8261fa3417479c4a2e7fa957e27397d3df9d3655` (após a correção de corte abaixo, o branch avançará por commits novos).
-- Antes desta atualização, os arquivos rastreados estavam limpos. O arquivo não rastreado preexistente `docs/PERSONAL_READINESS_UPDATE_20261204.md` foi preservado e não incluído.
+- Checkout: `codex/personal-falcon-safe-release-20261203`; HEAD: `59ae7f97b16e214f2df486e48fc4b4121edcbfc9` (`fix(falcon): require explicit epoch cutoff`). Na inspeção inicial, o código candidato estava limpo; depois acrescentei uma correção local do cutoff de ativação, sem commit/push. `docs/PERSONAL_READINESS_UPDATE_20261204.md` permanece não rastreado e preservado.
 - O commit `5e4f000` faz a leitura de exposição da epoch exigir `load_registry_read_only()`. Se a leitura compartilhada estiver ausente, inválida ou falhar, a exposição retorna indisponível (`null`), sem declarar carteira vazia e sem cair em APIs que inicializam/migram o Registry. Falcon legado continua filtrado quando a epoch está selecionada.
-- Regressão focal no checkout: `tests/run_falcon_pilot_minimal_offline.py --falcon-paper-epoch` — **99 passed**, exit code 0. A suíte ampla `--personal-lifecycle-completeness` também foi executada na mesma árvore após a correção: **938 passed, 1 skipped**, exit code 0. O runner bloqueia rede, subprocessos e leitura de `.env`; são testes offline/fixture, não prova de comportamento integrado no Render, Redis ou conta Demo.
+- Regressão focal no checkout: `tests/run_falcon_pilot_minimal_offline.py --falcon-paper-epoch` — **99 passed**, exit code 0. Nesta revalidação, `--personal-lifecycle-completeness` terminou com **938 passed, 1 skipped em 1058,84 s**, exit code 0, usando a virtualenv preexistente `\.venv-centralquant-ccxt-20261023` (ccxt 4.5.89). A tentativa inicial com o Python de sistema parou na coleta por não ter `ccxt`; nenhuma dependência foi instalada. O runner bloqueia rede, subprocessos e leitura de `.env`; são testes offline/fixture, não prova de comportamento integrado no Render, Redis ou conta Demo.
 - `git diff --check` passou antes do commit. O SHA local foi enviado em fast-forward à branch de revisão e confirmado por `git ls-remote`.
 
 ## PR e publicação
 
-- PR #12: branch de origem `codex/personal-falcon-safe-release-20261203`, base `codex/prod-wsgi-20261125`; aberto, draft, mergeável e não mesclado.
-- HEAD local e remoto confirmados no início desta atualização: `8261fa3417479c4a2e7fa957e27397d3df9d3655`; base/produção: `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6`.
-- Metadados atuais do GitHub: 41 commits, 34 arquivos, +14.337/-400 linhas. Reviews e threads: zero. O diagnóstico anterior não retornou checks/statuses; o PR não tem aprovação nem validação de CI.
-- A descrição do PR segue desatualizada, com contagens e resultados da revisão anterior; este relatório registra os dados atuais, sem tratar o texto antigo como evidência do HEAD atual.
+- PR #12: branch de origem `codex/personal-falcon-safe-release-20261203`, base `codex/prod-wsgi-20261125`; aberto, draft, mergeável e não mesclado na leitura GitHub desta continuação.
+- HEAD local e remoto confirmados: `59ae7f97b16e214f2df486e48fc4b4121edcbfc9`; base/produção: `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6`.
+- Metadados GitHub atuais: **43 commits, 34 arquivos, +14.387/-400 linhas**. Reviews, threads, combined statuses e workflow runs de PR retornaram vazios. Portanto, não há aprovação externa nem CI verde.
+- A descrição do PR segue desatualizada (98/11/15 testes focais e 32 commits/33 arquivos); os resultados atuais e o escopo real estão registrados aqui, sem tratar a descrição antiga como evidência do HEAD atual.
 - A alteração não foi enviada à branch de produção, mesclada nem implantada. Render continua servindo o SHA `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6` na leitura desta rodada.
 
 ## Render — leitura somente-leitura em 2026-12-11
 
-Leitura atual no Shell autenticado em 2026-12-11, sem credenciais impressas ou estado alterado:
+Leitura somente-leitura renovada pelo Shell autenticado em `11/12/2026 04:38:16` (horário exibido pelo app), sem credenciais impressas ou estado alterado:
 
 - SHA do runtime: `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6`.
-- `paper_integrated_health`, gerado em `11/12/2026 03:51:13`: `ok=false`, `admission_ready=false`, `PAPER_STATE_FILES_MISSING`; arquivos PAPER legados ausentes/inválidos e posições, outcomes pendentes e contador como `null`.
-- Latch em `/data`: montagem verificada, arquivo presente, JSON/versão válidos, `reconciliation_required=true`, motivo de reconciliação de sinal aceito e sem recibo de identidade.
+- `paper_integrated_health`, gerado em `11/12/2026 04:38:16`: `ok=false`, `admission_ready=false`, `PAPER_STATE_FILES_MISSING`; arquivos PAPER legados ausentes/inválidos e posições, outcomes pendentes e contador como `null`. Epoch não configurada (`falcon_paper_epoch_id=null`).
+- Latch em `/data`: montagem verificada, arquivo presente, versão válida, `reconciliation_required=true`, motivo de reconciliação de sinal aceito e sem recibo de identidade.
 - Modos observados: `ENABLE_REAL_TRADING=false`, `BROKER_DRY_RUN=true`, `FALCON_MODE=paper`, PAPER habilitado, execução real e piloto real desabilitados.
 - Esta leitura não prova que a conta Demo esteja sem posições; os contadores nulos indicam estado indisponível, não carteira flat. Latch e histórico legado permanecem intactos.
 
@@ -31,6 +30,7 @@ Leitura atual no Shell autenticado em 2026-12-11, sem credenciais impressas ou e
 - Acumulado de dezembro: **US$ 19,60**; projeção exibida: **US$ 54,00**.
 - Banda: **44,72 GB / 25 GB** incluídos, com **US$ 3,00** lançados; serviços **US$ 8,46**; assinatura **US$ 8,14**; pipeline **2 / 1.000 minutos**, **US$ 0,00** lançado.
 - A projeção deixa US$ 46 até o teto informado de US$ 100, mas é variável, não um limite rígido nem garantia da fatura final. A banda já superou a franquia. Nenhum plano, limite, recurso ou deploy foi alterado.
+- O limite de US$ 100 é uma meta financeira informada pelo operador; esta tela confirma apenas o workspace Render. Os custos correntes da Upstash/AWS e a fatura consolidada não foram verificados, portanto ainda não há evidência de que o gasto total do projeto fique abaixo desse teto. A consulta somente-leitura ao Upstash expirou nesta continuação e não alterou dados.
 
 ## Gates restantes
 
@@ -66,3 +66,30 @@ A auditoria encontrou que o staging substituía um corte ausente pelo relógio l
 - `py_compile` e `git diff --check`: passaram.
 - Limite: o teste usa cutoff sintético e não prova origem independente ou estado flat. Um número explícito ainda precisa de evidência operacional legítima; nenhum manifesto/cutoff foi criado no Render e o gate operacional permanece fechado.
 - A tentativa de substituir a descrição desatualizada do PR #12 foi recusada pela API GitHub com HTTP 403 (`Resource not accessible by integration`). Não houve tentativa de contornar a permissão; a descrição do PR segue antiga, enquanto este relatório atualizado está no branch fonte.
+
+## Continuação da verificação local — 2026-12-11
+
+- `--personal-lifecycle-completeness`: **938 passed, 1 skipped**, exit code 0, na virtualenv local existente.
+- `--personal-http-auth`: **256 passed**, exit code 0.
+- `--falcon-paper-epoch-integration`: **7 passed, 244 deselected**, exit code 0.
+- Esses resultados são offline e baseados em fixtures; não provam autenticação configurada no Render, escrita em Upstash/Redis, criação de epoch em `/data`, estado flat da conta Demo nem continuidade após reinício da instância real.
+- O Render MCP confirmou somente a configuração do serviço: branch `codex/prod-wsgi-20261125`, Auto-Deploy off, Standard, uma instância, disco `/data` de 4 GB. O deploy live consultado continua no SHA `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6`; nenhum deploy foi iniciado.
+- O PR #12 continua aberto/draft, não mesclado; o HEAD remoto é `59ae7f97b16e214f2df486e48fc4b4121edcbfc9`. No estado consultado não havia reviews, threads, combined statuses ou workflow runs. O Shell foi reaberto nesta continuação e health, latch e flags foram renovados; o relatório foi atualizado localmente, sem commit ou push.
+
+## Revalidação adicional do cutoff efetivo de ativação — 2026-12-11
+
+A revisão estática encontrou que o cutoff recebido durante staging podia envelhecer enquanto a candidata aguardava revisão/deploy. Como o gate aceita qualquer sinal estruturalmente válido com `signal_ts > cutoff`, um cutoff obsoleto deixaria uma janela de replay anterior à ativação. Corrigi localmente a ativação para reancorar o cutoff no instante UTC guardado em que a epoch passa a ACTIVE; manifesto, recibo e retorno usam o mesmo milissegundo, e o loader rejeita divergência com `activated_at_utc`. O latch legado continua apenas referenciado por hash e não é alterado. A fixture integrada foi atualizada para usar timestamp de candle posterior ao novo cutoff.
+
+- Testes focados de staging/ativação/registry/sizing/identidade/isolamento do scanner: **151 passed**; harness `--falcon-paper-epoch-integration`: **7 passed, 244 deselected**.
+- A suíte ampla repetida após a correção, no ambiente virtual existente com `ccxt 4.5.89`: **938 passed, 1 skipped em 950,95 s**, exit code 0. A tentativa inicial com Python global falhou na coleta por ausência de `ccxt`; não instalei dependências.
+- `py_compile` dos módulos e testes tocados e `git diff --check`: passaram. As sete modificações locais incluem o executor/loader da epoch, suas fixtures e a documentação; não estão no HEAD/PR remoto. Os relatórios já sujos e o arquivo não rastreado foram preservados.
+- Revalidação nesta retomada, no mesmo checkout e com o runner offline: `py -3.14 -I tests/run_falcon_pilot_minimal_offline.py --falcon-paper-epoch` — **99 passed**; `--falcon-paper-epoch-integration` — **7 passed, 244 deselected**; exit code 0 em ambos. `git diff --check` também passou. O PR remoto segue sem essas alterações locais.
+- Isto prova a nova barreira apenas em teste local/offline. Não prova origem externa do candle, estado da conta, `/data`, Redis/Upstash ou operação no Render; nenhuma epoch foi preparada/ativada em produção e PAPER permanece bloqueado até a integração real.
+
+## Observabilidade Render — leitura somente-leitura em 2026-12-11
+
+- Workspace verificado: Central Quant (`tea-d8gnnuojo6nc73ep3lg0`); serviço `central-robos-bingx` (`srv-d8rtuv9o3t8c73ehav5g`). Continua ativo, Auto-Deploy off, Standard, 1 instância, disco persistente `/data` de 4 GB e health check `/healthz`. O deploy live consultado continua no SHA `1ecfa8a02c4bb0b9b9bbbdf1fba78f4fb599eab6`; nenhum restart/deploy/configuração foi alterado.
+- Métricas de 11/12 aproximadamente 04:11–05:11 UTC: 1 instância; CPU 0,31–0,50 vCPU; memória 0,83–0,97 GB; contagens por intervalo de 5 min mostram respostas 200; p95 de latência 200 teve amostras de 2,38 s e 4,41 s no início e 4–5 ms nas últimas amostras. Isso é uma janela curta, não prova disponibilidade contínua.
+- A consulta de erros não apresentou registros recentes: os cinco itens devolvidos eram respostas HTTP 502 de 05–08/12, em `/` e `/healthz`, com agentes de cliente genéricos/monitor. Sem logs posteriores, não atribuo a causa nem interpreto a ausência como ausência de erros atuais.
+- A API GitHub confirma PR #12 aberto, draft, mergeável e não mesclado, sem reviews, threads, status de CI ou workflows para o HEAD remoto `59ae7f97b16e214f2df486e48fc4b4121edcbfc9`. As alterações locais do cutoff continuam fora do PR.
+- Custo Render exibido nesta rodada: US$19,60 acumulados no mês e US$54 projetados; isso está abaixo do limite mensal desejado de US$100, mas não é teto rígido nem inclui Upstash/AWS. Sem mudança financeira.

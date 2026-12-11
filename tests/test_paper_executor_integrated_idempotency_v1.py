@@ -1193,7 +1193,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                 legacy_latch_text.encode("utf-8")
             ).hexdigest(),
             "source_commit": source_commit,
-            "signal_candle_cutoff_ms": 1_000,
+            "signal_candle_cutoff_ms": 1_796_774_400_000,
         }
         manifest_path = epoch_dir / epoch_registry.MANIFEST_FILENAME
         prepared_manifest_text = json.dumps(manifest)
@@ -1207,6 +1207,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                     prepared_manifest_text.encode("utf-8")
                 ).hexdigest(),
                 "activated_at_utc": "2026-12-09T00:00:00+00:00",
+                "signal_candle_cutoff_ms": 1_796_774_400_000,
                 "epoch_id_confirmation": epoch_id,
                 "source_commit_confirmation": source_commit,
             }),
@@ -1219,6 +1220,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             "pre_activation_manifest_sha256": hashlib.sha256(
                 prepared_manifest_text.encode("utf-8")
             ).hexdigest(),
+            "signal_candle_cutoff_ms": 1_796_774_400_000,
             "epoch_id_confirmation": epoch_id,
             "source_commit_confirmation": source_commit,
         }
@@ -1266,7 +1268,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                 data_root=self.root,
             )
         self.assertEqual(context.epoch_dir, epoch_dir.resolve())
-        self.assertEqual(context.signal_candle_cutoff_ms, 1_000)
+        self.assertEqual(context.signal_candle_cutoff_ms, 1_796_774_400_000)
 
         shared_positions = self.positions_file
         shared_positions.write_text("[]", encoding="utf-8")
@@ -1364,8 +1366,8 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                 "setup": "FALCON15",
                 "side": "LONG",
                 "timeframe": "15m",
-                "ny_date": "2026-12-08",
-                "signal_ts": 2_000,
+                "ny_date": "2026-12-09",
+                "signal_ts": 1_796_775_300_000,
                 "entry": 100.0,
                 "stop": 95.0,
                 "tp50": 110.0,
@@ -1373,7 +1375,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                 "execution_mode": "PAPER",
             },
             birth_facts={
-                "closed_candle_ts": 2_000,
+                "closed_candle_ts": 1_796_775_300_000,
                 "closed_candle_high": 101.0,
                 "closed_candle_low": 99.0,
                 "closed_candle_close": 100.0,
