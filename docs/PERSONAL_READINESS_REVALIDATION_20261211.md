@@ -40,3 +40,9 @@ Leitura no Shell autenticado, sem credenciais impressas ou estado alterado:
 5. Manter LIVE desligado; este trabalho não autoriza nem realiza ordens reais.
 
 Com a evidência atual, a Central Quant **não está operacional para PAPER nem LIVE**. A validação local avançou, mas o percentual global do projeto permanece não estimável sem inventário versionado de todo o escopo; nenhum gate de produção foi fechado nesta rodada.
+
+## Reexecuções adicionais depois deste registro
+
+- `--c3-dormant-startup`: **24 passed, 3 subtests passed** em 496,93 s.
+- `--risk-registry-epoch-check`: **4 passed, 170 deselected** em 21,94 s.
+- Ambas terminaram com exit code 0 no mesmo ambiente offline; não houve alterações de produção ou ativação de C3/epoch.
