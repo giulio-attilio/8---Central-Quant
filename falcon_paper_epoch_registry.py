@@ -31,6 +31,8 @@ ACTIVATION_RECEIPT_VERSION = "FALCON_PAPER_EPOCH_ACTIVATION_V1"
 PERSISTENCE_LATCH_VERSION = "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1"
 MANIFEST_FILENAME = "manifest.json"
 ACTIVATION_RECEIPT_FILENAME = "activation_receipt.json"
+ACTIVATION_ATTEMPT_FILENAME = "activation_attempt.json"
+GLOBAL_ACTIVATION_GUARD_FILENAME = ".activation.guard"
 REGISTRY_FILENAME = "trade_registry.json"
 LEGACY_LATCH_FILENAME = "falcon_paper_persistence_reconciliation.json"
 EPOCHS_DIRECTORY = "paper_epochs"
@@ -224,6 +226,7 @@ def _load_falcon_paper_epoch_registry(
     expected_source_commit: str,
     data_root: Path | str | None = None,
     require_empty_registry: bool = False,
+    allow_activation_guarded_state: bool = False,
     expected_status: str,
 ) -> ModuleType:
     """Load an already-staged epoch Registry without creating storage.
@@ -317,6 +320,61 @@ def _load_falcon_paper_epoch_registry(
             or receipt.get("source_commit_confirmation") != expected_source_commit
         ):
             raise ValueError("FALCON_PAPER_EPOCH_ACTIVATION_RECEIPT_INVALID")
+        # A committed manifest and receipt alone do not prove activation reached
+        # its final guarded post-check. Reject interrupted attempts and preserve
+        # the runtime fail-closed until an operator reviews the durable artifacts.
+        global_guard = root / EPOCHS_DIRECTORY / GLOBAL_ACTIVATION_GUARD_FILENAME
+        guard_present = global_guard.exists() or global_guard.is_symlink()
+        if guard_present:
+            if not allow_activation_guarded_state:
+                raise ValueError("FALCON_PAPER_EPOCH_ACTIVATION_REVIEW_REQUIRED")
+            _assert_regular_path(
+                global_guard,
+                missing_error="FALCON_PAPER_EPOCH_ACTIVATION_GUARD_MISSING",
+            )
+            try:
+                guard = json.loads(
+                    read_paper_text(
+                        global_guard, encoding="utf-8", max_bytes=MANIFEST_MAX_BYTES
+                    )
+                )
+            except Exception as exc:
+                raise ValueError(
+                    "FALCON_PAPER_EPOCH_ACTIVATION_GUARD_INVALID"
+                ) from exc
+            if (
+                not isinstance(guard, dict)
+                or guard.get("version") != ACTIVATION_RECEIPT_VERSION
+                or guard.get("epoch_id") != epoch_id
+                or guard.get("source_commit") != expected_source_commit
+                or guard.get("status") != "ACTIVATION_IN_PROGRESS_REVIEW_IF_PRESENT"
+            ):
+                raise ValueError("FALCON_PAPER_EPOCH_ACTIVATION_REVIEW_REQUIRED")
+        attempt_path = resolved_epoch / ACTIVATION_ATTEMPT_FILENAME
+        _assert_regular_path(
+            attempt_path,
+            missing_error="FALCON_PAPER_EPOCH_ACTIVATION_ATTEMPT_MISSING",
+        )
+        try:
+            attempt = json.loads(
+                read_paper_text(
+                    attempt_path, encoding="utf-8", max_bytes=MANIFEST_MAX_BYTES
+                )
+            )
+        except Exception as exc:
+            raise ValueError(
+                "FALCON_PAPER_EPOCH_ACTIVATION_ATTEMPT_INVALID"
+            ) from exc
+        if (
+            not isinstance(attempt, dict)
+            or attempt.get("version") != ACTIVATION_RECEIPT_VERSION
+            or attempt.get("epoch_id") != epoch_id
+            or attempt.get("source_commit") != expected_source_commit
+            or attempt.get("status") != "ACTIVE"
+            or attempt.get("pre_activation_manifest_sha256")
+            != activation.get("pre_activation_manifest_sha256")
+        ):
+            raise ValueError("FALCON_PAPER_EPOCH_ACTIVATION_REVIEW_REQUIRED")
     _validate_legacy_latch(root, manifest)
 
     module_path = Path(__file__).resolve().with_name(REGISTRY_MODULE_FILENAME)
@@ -388,6 +446,7 @@ def load_active_falcon_paper_epoch_context(
     expected_source_commit: str,
     data_root: Path | str | None = None,
     require_empty_registry: bool = False,
+    _allow_activation_guarded_state: bool = False,
 ) -> FalconPaperEpochContext:
     """Load an explicitly ACTIVE epoch; PREPARED epochs remain unusable."""
     if not render_source_commit_matches(expected_source_commit):
@@ -397,6 +456,7 @@ def load_active_falcon_paper_epoch_context(
         expected_source_commit=expected_source_commit,
         data_root=data_root,
         require_empty_registry=require_empty_registry,
+        allow_activation_guarded_state=_allow_activation_guarded_state,
         expected_status="ACTIVE",
     )
     root = Path(data_root) if data_root is not None else resolve_paper_data_dir(__file__)

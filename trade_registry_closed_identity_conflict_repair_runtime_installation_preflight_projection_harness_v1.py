@@ -214,7 +214,13 @@ def _build_synthetic_main_source() -> str:
     _place_statement(
         lines,
         line_number=startup_line,
-        statement="C3_CLOSED_REPAIR_WRITER_COORDINATOR_DORMANT_V1 = c3_writer_coordinator_v1.build_production_closed_repair_writer_runtime_coordinator_v1()",
+        statement=(
+            "C3_CLOSED_REPAIR_WRITER_COORDINATOR_DORMANT_V1 = "
+            "c3_writer_coordinator_v1.build_production_closed_repair_writer_runtime_coordinator_v1("
+            "config=c3_writer_coordinator_v1.ProductionWriterRuntimeCoordinatorBindingConfigV1("
+            "enabled=False, scope_attestation="
+            "c3_writer_coordinator_v1.PRODUCTION_COORDINATOR_EXPLICIT_DEPENDENCY_BINDING_ATTESTATION_V1))"
+        ),
     )
     _place_statement(
         lines,

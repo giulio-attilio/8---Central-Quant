@@ -32,6 +32,7 @@ import json
 import hashlib
 import math
 import secrets
+import re
 import time
 import threading
 import traceback
@@ -406,6 +407,23 @@ def _is_falcon_paper_legacy_state_key(key):
     )
 
 
+def _is_falcon_paper_global_summary_dedup_key(key):
+    """Allow only canonical global Telegram summary dedup markers across epochs."""
+    if not isinstance(key, str):
+        return False
+    if key.startswith(f"{DAILY_SUMMARY_KEY}:"):
+        value, pattern = key[len(DAILY_SUMMARY_KEY) + 1 :], "%Y-%m-%d"
+    elif key.startswith(f"{MONTHLY_SUMMARY_KEY}:"):
+        value, pattern = key[len(MONTHLY_SUMMARY_KEY) + 1 :], "%m/%Y"
+    else:
+        return False
+    try:
+        parsed = datetime.strptime(value, pattern)
+    except (TypeError, ValueError):
+        return False
+    return parsed.strftime(pattern) == value
+
+
 def _falcon_paper_epoch_redis_key_map(context):
     """Map only PAPER position/history keys; account and LIVE interlocks stay global."""
     if context is None or not callable(getattr(context, "redis_key", None)):
@@ -667,6 +685,18 @@ def minutes_since(value):
     return round((agora_sp().replace(tzinfo=None) - dt).total_seconds() / 60, 2)
 
 
+def _falcon_redact_telegram_error(value, token=None):
+    """Keep Telegram diagnostics useful without exposing the bot token."""
+    text = str(value or "")
+    if token:
+        text = text.replace(str(token), "[REDACTED]")
+    return re.sub(
+        r"(?i)(https?://api\.telegram\.org/bot)[^/\s?#]+",
+        r"\1[REDACTED]",
+        text,
+    )
+
+
 def send_telegram(message):
     if not TOKEN or not CHAT_ID:
         print(message)
@@ -676,11 +706,12 @@ def send_telegram(message):
         payload = {"chat_id": CHAT_ID, "text": message, "parse_mode": "HTML", "disable_web_page_preview": True}
         r = requests.post(url, json=payload, timeout=15)
         if r.status_code != 200:
-            HEALTH["last_warning"] = f"telegram {r.status_code}: {r.text[:200]}"
+            safe_error = _falcon_redact_telegram_error(r.text[:200], TOKEN)
+            HEALTH["last_warning"] = f"telegram {r.status_code}: {safe_error}"
             return False
         return True
     except Exception as exc:
-        HEALTH["last_warning"] = f"telegram: {exc}"
+        HEALTH["last_warning"] = f"telegram: {_falcon_redact_telegram_error(exc, TOKEN)}"
         return False
 
 
@@ -718,6 +749,7 @@ def redis_get_json(key, default, *, strict=False):
         and FALCON_PAPER_EPOCH_CONTEXT is not None
         and key != FALCON_PAPER_GLOBAL_EVENTS_KEY
         and _is_falcon_paper_legacy_state_key(key)
+        and not _is_falcon_paper_global_summary_dedup_key(key)
     ):
         HEALTH["falcon_paper_epoch_routing_status"] = (
             "FALCON_PAPER_EPOCH_LEGACY_STATE_READ_BLOCKED"
@@ -776,6 +808,7 @@ def redis_set_json(key, value):
         FALCON_PAPER_EPOCH_CONFIGURED
         and FALCON_PAPER_EPOCH_CONTEXT is not None
         and _is_falcon_paper_legacy_state_key(key)
+        and not _is_falcon_paper_global_summary_dedup_key(key)
     ):
         HEALTH["falcon_paper_epoch_routing_status"] = (
             "FALCON_PAPER_EPOCH_LEGACY_STATE_WRITE_BLOCKED"
@@ -7743,11 +7776,12 @@ def telegram_get_updates(offset=None):
         url = f"https://api.telegram.org/bot{TOKEN}/getUpdates"
         r = requests.get(url, params=params, timeout=25)
         if r.status_code != 200:
-            HEALTH["last_warning"] = f"getUpdates {r.status_code}: {r.text[:160]}"
+            safe_error = _falcon_redact_telegram_error(r.text[:160], TOKEN)
+            HEALTH["last_warning"] = f"getUpdates {r.status_code}: {safe_error}"
             return []
         return r.json().get("result", [])
     except Exception as exc:
-        HEALTH["last_warning"] = f"getUpdates: {exc}"
+        HEALTH["last_warning"] = f"getUpdates: {_falcon_redact_telegram_error(exc, TOKEN)}"
         return []
 
 
@@ -15612,9 +15646,43 @@ def _falcon_manage_paper_epoch_cycle():
             continue
         if not isinstance(update, dict) or update.get("ok") is not True:
             status = update.get("status") if isinstance(update, dict) else None
-            failures.append(str(status or "PAPER_LIFECYCLE_UPDATE_FAILED")[:120])
+            detail = update.get("error") if isinstance(update, dict) else None
+            failure = str(status or "PAPER_LIFECYCLE_UPDATE_FAILED")
+            if detail:
+                failure += ":" + str(detail)[:80]
+            failures.append(failure[:160])
             continue
         updated_count += 1
+
+    lifecycle_outbox_flusher = globals().get(
+        "flush_falcon_paper_epoch_lifecycle_events"
+    )
+    if not callable(lifecycle_outbox_flusher):
+        try:
+            from paper_lifecycle import flush_falcon_paper_epoch_lifecycle_events
+        except Exception as exc:
+            failures.append(
+                f"FALCON_PAPER_EPOCH_LIFECYCLE_OUTBOX_IMPORT_FAILED:{type(exc).__name__}"
+            )
+        else:
+            lifecycle_outbox_flusher = flush_falcon_paper_epoch_lifecycle_events
+    if callable(lifecycle_outbox_flusher):
+        try:
+            outbox_result = lifecycle_outbox_flusher()
+        except Exception as exc:
+            failures.append(
+                f"FALCON_PAPER_EPOCH_LIFECYCLE_OUTBOX_FLUSH_FAILED:{type(exc).__name__}"
+            )
+        else:
+            if not isinstance(outbox_result, dict) or outbox_result.get("ok") is not True:
+                status = (
+                    outbox_result.get("status")
+                    if isinstance(outbox_result, dict)
+                    else None
+                )
+                failures.append(
+                    str(status or "FALCON_PAPER_EPOCH_LIFECYCLE_OUTBOX_FLUSH_FAILED")[:120]
+                )
 
     try:
         final_state = health_reader()
@@ -15627,9 +15695,17 @@ def _falcon_manage_paper_epoch_cycle():
         or final_state.get("falcon_paper_epoch_persistence_state_status")
         != "FALCON_PAPER_EPOCH_STATE_READY"
         or final_state.get("falcon_paper_epoch_id") != epoch_context.epoch_id
+        or final_state.get("falcon_paper_epoch_lifecycle_log_ready") is not True
+        or final_state.get("falcon_paper_epoch_lifecycle_outbox_pending") != 0
     ):
         status = (
-            final_state.get("state_files_status")
+            final_state.get("falcon_paper_epoch_lifecycle_log_status")
+            if isinstance(final_state, dict)
+            and (
+                final_state.get("falcon_paper_epoch_lifecycle_log_ready") is not True
+                or final_state.get("falcon_paper_epoch_lifecycle_outbox_pending") != 0
+            )
+            else final_state.get("state_files_status")
             if isinstance(final_state, dict)
             else None
         ) or "FALCON_PAPER_EPOCH_STATE_RECHECK_FAILED"
@@ -15681,6 +15757,34 @@ def _falcon_manage_paper_epoch_cycle():
                 else None
             ) or "FALCON_PAPER_EPOCH_STATE_RECHECK_FAILED"
             return fail(status)
+    outcome_health_reader = globals().get("outcome_evaluator_health")
+    if not callable(outcome_health_reader):
+        try:
+            from outcome_evaluator import outcome_evaluator_health
+        except Exception as exc:
+            return fail(
+                f"FALCON_PAPER_EPOCH_OUTCOME_HEALTH_IMPORT_FAILED:{type(exc).__name__}"
+            )
+        outcome_health_reader = outcome_evaluator_health
+    try:
+        outcome_state = outcome_health_reader()
+    except Exception as exc:
+        return fail(
+            f"FALCON_PAPER_EPOCH_OUTCOME_HEALTH_READ_FAILED:{type(exc).__name__}"
+        )
+    if (
+        not isinstance(outcome_state, dict)
+        or outcome_state.get("falcon_paper_epoch_routing_ready") is not True
+        or outcome_state.get("falcon_paper_epoch_id") != epoch_context.epoch_id
+    ):
+        status = (
+            outcome_state.get("falcon_paper_epoch_routing_status")
+            if isinstance(outcome_state, dict)
+            else None
+        ) or "FALCON_PAPER_EPOCH_OUTCOME_STATE_UNVERIFIED"
+        return fail(status)
+    if outcome_state.get("falcon_paper_epoch_identity_blocked") != 0:
+        return fail("FALCON_PAPER_EPOCH_OUTCOME_IDENTITY_BLOCKED")
     if failures:
         return fail("FALCON_PAPER_EPOCH_MANAGER_CYCLE_INCOMPLETE:" + ",".join(failures[:4]))
 

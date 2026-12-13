@@ -176,6 +176,133 @@ def test_explicit_activation_writes_receipt_and_only_promotes_manifest(
     assert context.epoch_id == EPOCH_ID
 
 
+def test_failed_guarded_postcheck_keeps_epoch_unavailable_for_runtime(
+    monkeypatch, tmp_path
+):
+    _set_safe_env(monkeypatch)
+    root, legacy_latch, epoch_dir = _prepared_epoch(tmp_path)
+    legacy_before = legacy_latch.read_bytes()
+
+    def _reject_guarded_postcheck(*_args, **_kwargs):
+        raise RuntimeError("synthetic post-check failure")
+
+    monkeypatch.setattr(
+        activation,
+        "load_active_falcon_paper_epoch_context",
+        _reject_guarded_postcheck,
+    )
+    result = activation.activate_falcon_paper_epoch(
+        data_root=root,
+        epoch_id=EPOCH_ID,
+        source_commit=SOURCE_COMMIT,
+        confirm_epoch_id=EPOCH_ID,
+        confirm_source_commit=SOURCE_COMMIT,
+    )
+
+    assert result["ok"] is False
+    assert result["status"] == "FALCON_PAPER_EPOCH_ACTIVE_POSTCHECK_FAILED"
+    assert (root / registry.EPOCHS_DIRECTORY / activation._GLOBAL_ACTIVATION_GUARD_FILENAME).is_file()
+    assert legacy_latch.read_bytes() == legacy_before
+    assert json.loads((epoch_dir / registry.MANIFEST_FILENAME).read_text())["status"] == "ACTIVE"
+    attempt = json.loads(
+        (epoch_dir / activation._ACTIVATION_ATTEMPT_FILENAME).read_text()
+    )
+    assert attempt["status"] == "ACTIVE"
+    with pytest.raises(ValueError, match="ACTIVATION_REVIEW_REQUIRED"):
+        registry.load_active_falcon_paper_epoch_context(
+            EPOCH_ID,
+            expected_source_commit=SOURCE_COMMIT,
+            data_root=root,
+        )
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_status"),
+    [
+        (
+            "attempt_record",
+            "FALCON_PAPER_EPOCH_ACTIVE_ATTEMPT_REVIEW_REQUIRED",
+        ),
+        (
+            "global_guard",
+            "FALCON_PAPER_EPOCH_ACTIVE_GLOBAL_GUARD_REVIEW_REQUIRED",
+        ),
+    ],
+)
+def test_review_required_activation_outcomes_exit_cli_nonzero_and_keep_guard(
+    monkeypatch, tmp_path, capsys, failure, expected_status
+):
+    _set_safe_env(monkeypatch)
+    root, legacy_latch, epoch_dir = _prepared_epoch(tmp_path)
+    legacy_before = legacy_latch.read_bytes()
+
+    if failure == "attempt_record":
+        real_write_json_atomically = activation.write_json_atomically
+        writes = 0
+
+        def _fail_attempt_finalization(path, payload):
+            nonlocal writes
+            writes += 1
+            if writes == 2:
+                return False
+            return real_write_json_atomically(path, payload)
+
+        monkeypatch.setattr(
+            activation, "write_json_atomically", _fail_attempt_finalization
+        )
+    else:
+        def _fail_guard_removal(*_args, **_kwargs):
+            raise OSError("synthetic guard removal failure")
+
+        monkeypatch.setattr(
+            activation, "_unlink_regular_under_root", _fail_guard_removal
+        )
+
+    exit_code = activation.main(
+        [
+            "--data-root",
+            str(root),
+            "--epoch-id",
+            EPOCH_ID,
+            "--source-commit",
+            SOURCE_COMMIT,
+            "--apply",
+            "--confirm-epoch-id",
+            EPOCH_ID,
+            "--confirm-source-commit",
+            SOURCE_COMMIT,
+        ]
+    )
+
+    output = json.loads(capsys.readouterr().out)
+    guard_path = (
+        root
+        / registry.EPOCHS_DIRECTORY
+        / activation._GLOBAL_ACTIVATION_GUARD_FILENAME
+    )
+    attempt = json.loads(
+        (epoch_dir / activation._ACTIVATION_ATTEMPT_FILENAME).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert exit_code == 1
+    assert output["ok"] is False
+    assert output["status"] == expected_status
+    assert output["review_required"] is True
+    assert guard_path.is_file()
+    assert legacy_latch.read_bytes() == legacy_before
+    if failure == "attempt_record":
+        assert attempt["status"] != "ACTIVE"
+    else:
+        assert attempt["status"] == "ACTIVE"
+    with pytest.raises(ValueError, match="ACTIVATION_REVIEW_REQUIRED"):
+        registry.load_active_falcon_paper_epoch_context(
+            EPOCH_ID,
+            expected_source_commit=SOURCE_COMMIT,
+            data_root=root,
+        )
+
+
 @pytest.mark.parametrize(
     ("name", "value"),
     [
@@ -303,6 +430,42 @@ def test_second_active_epoch_is_rejected_without_changing_its_prepared_artifacts
     assert json.loads(
         (first_dir / registry.MANIFEST_FILENAME).read_text()
     )["status"] == "ACTIVE"
+
+
+@pytest.mark.parametrize(
+    "marker_name",
+    [registry.ACTIVATION_RECEIPT_FILENAME, activation._ACTIVATION_ATTEMPT_FILENAME],
+)
+def test_orphaned_other_epoch_activation_marker_blocks_new_epoch(
+    monkeypatch, tmp_path, marker_name
+):
+    _set_safe_env(monkeypatch)
+    root, legacy_latch, first_dir = _prepared_epoch(tmp_path)
+    second_id = "falcon-second-test"
+    staging.prepare_falcon_paper_epoch(
+        data_root=root,
+        epoch_id=second_id,
+        source_commit=SOURCE_COMMIT,
+        signal_candle_cutoff_ms=1_800_000_000_001,
+    )
+    second_dir = root / registry.EPOCHS_DIRECTORY / second_id
+    marker_path = first_dir / marker_name
+    marker_path.write_text("operator review required", encoding="utf-8")
+    first_before = {path.name: path.read_bytes() for path in first_dir.iterdir()}
+    second_before = {path.name: path.read_bytes() for path in second_dir.iterdir()}
+    legacy_before = legacy_latch.read_bytes()
+
+    with pytest.raises(
+        activation.EpochActivationError,
+        match="FALCON_PAPER_EPOCH_ACTIVATION_LOCKED_FOR_REVIEW",
+    ):
+        activation.inspect_falcon_paper_epoch_activation(
+            data_root=root, epoch_id=second_id, source_commit=SOURCE_COMMIT
+        )
+
+    assert {path.name: path.read_bytes() for path in first_dir.iterdir()} == first_before
+    assert {path.name: path.read_bytes() for path in second_dir.iterdir()} == second_before
+    assert legacy_latch.read_bytes() == legacy_before
 
 
 def test_manifest_write_failure_preserves_review_artifacts_and_never_retries(

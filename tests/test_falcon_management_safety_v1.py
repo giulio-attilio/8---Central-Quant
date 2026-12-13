@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import math
 import threading
 import time as real_time
@@ -241,6 +242,122 @@ def test_falcon_epoch_key_map_keeps_telegram_summary_deduplication_global():
     assert mapped["falcon:positions"].startswith("falcon:paper_epochs:epoch-test:")
     assert mapped["falcon:management_alert_guard:v1"].startswith(
         "falcon:paper_epochs:epoch-test:"
+    )
+
+
+@pytest.mark.parametrize(
+    "key",
+    (
+        "falcon:daily_summary_sent:2026-12-08",
+        "falcon:monthly_summary_sent:11/2026",
+    ),
+)
+def test_epoch_redis_wrappers_allow_only_canonical_global_summary_dedup_markers(key):
+    stored = {key: "true"}
+    writes = []
+    health = {}
+    namespace = _load_functions(
+        (
+            "_is_falcon_paper_legacy_state_key",
+            "_is_falcon_paper_global_summary_dedup_key",
+            "redis_get_json",
+            "redis_set_json",
+        ),
+        {
+            "FALCON_PAPER_EPOCH_CONFIGURED": True,
+            "FALCON_PAPER_EPOCH_CONTEXT": object(),
+            "FALCON_PAPER_GLOBAL_EVENTS_KEY": "falcon:events",
+            "DAILY_SUMMARY_KEY": "falcon:daily_summary_sent",
+            "MONTHLY_SUMMARY_KEY": "falcon:monthly_summary_sent",
+            "POSITIONS_KEY": "falcon:positions",
+            "SIGNALS_KEY": "falcon:signals",
+            "TRADES_KEY": "falcon:trades",
+            "EVENTS_KEY": "falcon:events",
+            "FUNNEL_KEY": "falcon:funnel",
+            "LAST_CANDLES_KEY": "falcon:last_scanned_candles_by_symbol",
+            "COOLDOWN_KEY": "falcon:cooldowns",
+            "FALCON_MANAGEMENT_ALERT_GUARD_KEY": "falcon:management_alert_guard:v1",
+            "FALCON_CENTRAL_ONLY_TOMBSTONES_KEY": "falcon:central_only_reconcile:tombstones:v1",
+            "_FALCON_PAPER_EPOCH_LEGACY_STATE_KEYS": frozenset(
+                {
+                    "falcon:positions",
+                    "falcon:signals",
+                    "falcon:trades",
+                    "falcon:events",
+                    "falcon:funnel",
+                    "falcon:last_scanned_candles_by_symbol",
+                    "falcon:cooldowns",
+                    "falcon:management_alert_guard:v1",
+                    "falcon:central_only_reconcile:tombstones:v1",
+                }
+            ),
+            "HEALTH": health,
+            "redis_lock": threading.RLock(),
+            "redis": object(),
+            "json": json,
+            "datetime": datetime,
+            "bandwidth_redis_get": lambda _redis, redis_key, *, caller: stored.get(redis_key),
+            "bandwidth_redis_set": lambda _redis, redis_key, value, *, caller: writes.append((redis_key, value)),
+        },
+    )
+
+    assert namespace["redis_get_json"](key, False) is True
+    assert namespace["redis_set_json"](key, True) is True
+    assert writes == [(key, "true")]
+    assert health.get("falcon_paper_epoch_routing_status") is None
+
+
+def test_epoch_redis_wrappers_still_block_malformed_and_legacy_state_keys():
+    health = {}
+    namespace = _load_functions(
+        (
+            "_is_falcon_paper_legacy_state_key",
+            "_is_falcon_paper_global_summary_dedup_key",
+            "redis_get_json",
+            "redis_set_json",
+        ),
+        {
+            "FALCON_PAPER_EPOCH_CONFIGURED": True,
+            "FALCON_PAPER_EPOCH_CONTEXT": object(),
+            "FALCON_PAPER_GLOBAL_EVENTS_KEY": "falcon:events",
+            "DAILY_SUMMARY_KEY": "falcon:daily_summary_sent",
+            "MONTHLY_SUMMARY_KEY": "falcon:monthly_summary_sent",
+            "POSITIONS_KEY": "falcon:positions",
+            "SIGNALS_KEY": "falcon:signals",
+            "TRADES_KEY": "falcon:trades",
+            "EVENTS_KEY": "falcon:events",
+            "FUNNEL_KEY": "falcon:funnel",
+            "LAST_CANDLES_KEY": "falcon:last_scanned_candles_by_symbol",
+            "COOLDOWN_KEY": "falcon:cooldowns",
+            "FALCON_MANAGEMENT_ALERT_GUARD_KEY": "falcon:management_alert_guard:v1",
+            "FALCON_CENTRAL_ONLY_TOMBSTONES_KEY": "falcon:central_only_reconcile:tombstones:v1",
+            "_FALCON_PAPER_EPOCH_LEGACY_STATE_KEYS": frozenset(
+                {
+                    "falcon:positions",
+                    "falcon:signals",
+                    "falcon:trades",
+                    "falcon:events",
+                    "falcon:funnel",
+                    "falcon:last_scanned_candles_by_symbol",
+                    "falcon:cooldowns",
+                    "falcon:management_alert_guard:v1",
+                    "falcon:central_only_reconcile:tombstones:v1",
+                }
+            ),
+            "HEALTH": health,
+            "datetime": datetime,
+        },
+    )
+
+    for key in (
+        "falcon:daily_summary_sent:2026-02-30",
+        "falcon:monthly_summary_sent:13/2026",
+        "falcon:positions",
+    ):
+        assert namespace["redis_get_json"](key, "default") == "default"
+        assert namespace["redis_set_json"](key, True) is False
+    assert health["falcon_paper_epoch_routing_status"] == (
+        "FALCON_PAPER_EPOCH_LEGACY_STATE_WRITE_BLOCKED"
     )
 
 
@@ -2620,6 +2737,9 @@ def test_epoch_manager_uses_only_integrated_ledger_and_passes_management_rules()
         "state_files_status": "PAPER_STATE_FILES_PRESENT",
         "falcon_paper_epoch_persistence_state_ready": True,
         "falcon_paper_epoch_persistence_state_status": "FALCON_PAPER_EPOCH_STATE_READY",
+        "falcon_paper_epoch_lifecycle_log_ready": True,
+        "falcon_paper_epoch_lifecycle_log_status": "FALCON_PAPER_EPOCH_LIFECYCLE_STORAGE_READY",
+        "falcon_paper_epoch_lifecycle_outbox_pending": 0,
         "falcon_paper_epoch_id": epoch_id,
         "pending_outcome": 0,
     }
@@ -2637,12 +2757,22 @@ def test_epoch_manager_uses_only_integrated_ledger_and_passes_management_rules()
             "FALCON_PAPER_EPOCH_CONTEXT": SimpleNamespace(epoch_id=epoch_id),
             "HEALTH": {},
             "paper_integrated_health": lambda: dict(health),
+            "outcome_evaluator_health": lambda: {
+                "falcon_paper_epoch_routing_ready": True,
+                "falcon_paper_epoch_routing_status": "FALCON_PAPER_EPOCH_STATE_READY",
+                "falcon_paper_epoch_id": epoch_id,
+                "falcon_paper_epoch_identity_blocked": 0,
+            },
             "get_falcon_paper_epoch_positions": lambda: {
                 "ok": True,
                 "positions": [position],
                 "pending_outcome": 0,
             },
             "update_paper_position_price": lifecycle_update,
+            "flush_falcon_paper_epoch_lifecycle_events": lambda: {
+                "ok": True,
+                "status": "FALCON_PAPER_EPOCH_LIFECYCLE_OUTBOX_EMPTY",
+            },
             "safe_float": _safe_float,
             "safe_fetch_price": lambda _symbol: 120.0,
             "r_for_side": lambda side, entry, stop, price: (
@@ -2680,6 +2810,113 @@ def test_epoch_manager_uses_only_integrated_ledger_and_passes_management_rules()
     assert namespace["HEALTH"]["falcon_paper_epoch_runtime_integration_status"] == (
         "FALCON_PAPER_EPOCH_RUNTIME_INTEGRATED"
     )
+
+
+def test_epoch_manager_fails_closed_when_lifecycle_outbox_replay_fails():
+    epoch_id = "falcon-paper-epoch-outbox-failure-test"
+    health = {
+        "data_mount_verified": True,
+        "falcon_paper_epoch_persistence_state_ready": True,
+        "falcon_paper_epoch_persistence_state_status": "FALCON_PAPER_EPOCH_STATE_READY",
+        "falcon_paper_epoch_lifecycle_log_ready": True,
+        "falcon_paper_epoch_lifecycle_log_status": "FALCON_PAPER_EPOCH_LIFECYCLE_STORAGE_READY",
+        "falcon_paper_epoch_lifecycle_outbox_pending": 0,
+        "falcon_paper_epoch_id": epoch_id,
+        "pending_outcome": 0,
+    }
+    namespace = _load_functions(
+        ("_falcon_manage_paper_epoch_cycle",),
+        {
+            "FALCON_PAPER_EPOCH_CONFIGURED": True,
+            "FALCON_PAPER_EPOCH_CONTEXT": SimpleNamespace(epoch_id=epoch_id),
+            "HEALTH": {},
+            "paper_integrated_health": lambda: dict(health),
+            "outcome_evaluator_health": lambda: {
+                "falcon_paper_epoch_routing_ready": True,
+                "falcon_paper_epoch_routing_status": "FALCON_PAPER_EPOCH_STATE_READY",
+                "falcon_paper_epoch_id": epoch_id,
+                "falcon_paper_epoch_identity_blocked": 0,
+            },
+            "get_falcon_paper_epoch_positions": lambda: {
+                "ok": True,
+                "positions": [],
+                "pending_outcome": 0,
+            },
+            "update_paper_position_price": lambda **_kwargs: {
+                "ok": True,
+                "status": "PAPER_LIFECYCLE_UPDATED",
+            },
+            "flush_falcon_paper_epoch_lifecycle_events": lambda: {
+                "ok": False,
+                "status": "FALCON_PAPER_EPOCH_LIFECYCLE_LOG_WRITE_FAILED",
+            },
+            "safe_float": _safe_float,
+            "math": math,
+        },
+    )
+
+    result = namespace["_falcon_manage_paper_epoch_cycle"]()
+
+    assert result["ok"] is False
+    assert result["status"].startswith(
+        "FALCON_PAPER_EPOCH_MANAGER_CYCLE_INCOMPLETE:"
+    )
+    assert "FALCON_PAPER_EPOCH_LIFECYCLE_LOG_WRITE_FAILED" in result["status"]
+    assert namespace["HEALTH"]["falcon_paper_epoch_manager_ready"] is False
+    assert namespace["HEALTH"]["falcon_paper_epoch_runtime_integration_ready"] is False
+
+
+def test_epoch_manager_fails_closed_when_outcome_records_do_not_reconcile():
+    epoch_id = "falcon-paper-epoch-outcome-reconcile-failure"
+    health = {
+        "data_mount_verified": True,
+        "falcon_paper_epoch_persistence_state_ready": True,
+        "falcon_paper_epoch_persistence_state_status": "FALCON_PAPER_EPOCH_STATE_READY",
+        "falcon_paper_epoch_lifecycle_log_ready": True,
+        "falcon_paper_epoch_lifecycle_log_status": "FALCON_PAPER_EPOCH_LIFECYCLE_STORAGE_READY",
+        "falcon_paper_epoch_lifecycle_outbox_pending": 0,
+        "falcon_paper_epoch_id": epoch_id,
+        "pending_outcome": 0,
+    }
+    namespace = _load_functions(
+        ("_falcon_manage_paper_epoch_cycle",),
+        {
+            "FALCON_PAPER_EPOCH_CONFIGURED": True,
+            "FALCON_PAPER_EPOCH_CONTEXT": SimpleNamespace(epoch_id=epoch_id),
+            "HEALTH": {},
+            "paper_integrated_health": lambda: dict(health),
+            "outcome_evaluator_health": lambda: {
+                "falcon_paper_epoch_routing_ready": False,
+                "falcon_paper_epoch_routing_status": (
+                    "FALCON_PAPER_EPOCH_OUTCOME_RECONCILIATION_INVALID"
+                ),
+                "falcon_paper_epoch_id": epoch_id,
+                "falcon_paper_epoch_identity_blocked": 0,
+            },
+            "get_falcon_paper_epoch_positions": lambda: {
+                "ok": True,
+                "positions": [],
+                "pending_outcome": 0,
+            },
+            "update_paper_position_price": lambda **_kwargs: {
+                "ok": True,
+                "status": "PAPER_LIFECYCLE_UPDATED",
+            },
+            "flush_falcon_paper_epoch_lifecycle_events": lambda: {
+                "ok": True,
+                "status": "FALCON_PAPER_EPOCH_LIFECYCLE_OUTBOX_EMPTY",
+            },
+            "safe_float": _safe_float,
+            "math": math,
+        },
+    )
+
+    result = namespace["_falcon_manage_paper_epoch_cycle"]()
+
+    assert result["ok"] is False
+    assert result["status"] == "FALCON_PAPER_EPOCH_OUTCOME_RECONCILIATION_INVALID"
+    assert namespace["HEALTH"]["falcon_paper_epoch_manager_ready"] is False
+    assert namespace["HEALTH"]["falcon_paper_epoch_runtime_integration_ready"] is False
 
 
 def test_epoch_manager_fails_closed_on_invalid_owner_or_epoch_before_price_or_write():

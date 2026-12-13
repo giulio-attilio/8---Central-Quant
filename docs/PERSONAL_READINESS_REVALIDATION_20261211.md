@@ -1,5 +1,7 @@
 # Revalidação de prontidão pessoal — 2026-12-11
 
+> Registro histórico de 11/12/2026; para evidências posteriores, consulte `PERSONAL_READINESS_CONTINUATION_20261211_OFFLINE.md`.
+
 ## Estado e correção local
 
 - Checkout: `codex/personal-falcon-safe-release-20261203`; HEAD no início da revalidação: `59ae7f97b16e214f2df486e48fc4b4121edcbfc9` (`fix(falcon): require explicit epoch cutoff`). A correção do cutoff de ativação foi então validada, commitada como `77ee4fef9ca9ae0cd60f692ec3e5f8ebf03daa56` e enviada somente ao branch de origem do PR. `docs/PERSONAL_READINESS_UPDATE_20261204.md` permanece não rastreado e preservado.

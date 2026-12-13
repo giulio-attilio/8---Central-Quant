@@ -63,6 +63,7 @@ ensure_paper_data_dir(DATA_DIR)
 PAPER_POSITIONS_FILE = DATA_DIR / "paper_integrated_positions.json"
 OUTCOME_LOG_FILE = DATA_DIR / "outcome_evaluator_log.jsonl"
 OUTCOME_STATS_FILE = DATA_DIR / "outcome_stats.json"
+_FALCON_PAPER_EPOCH_OUTCOME_LOG_MAX_BYTES = 16 * 1024 * 1024
 
 OUTCOME_EVALUATOR_ENABLED = os.getenv("CENTRAL_OUTCOME_EVALUATOR_ENABLED", "true").lower() == "true"
 
@@ -187,6 +188,9 @@ def _existing_outcome_event_ids(
     """Read event IDs once per evaluation, deriving IDs for legacy rows too."""
     if not paper_data_mount_verified(path):
         raise OSError("PAPER_DATA_MOUNT_NOT_VERIFIED")
+    if expected_epoch_id is not None:
+        events = _read_falcon_paper_epoch_outcome_log(path, expected_epoch_id)
+        return {event["event_id"] for event in events}
     if not paper_file_exists(path):
         return set()
     event_ids = set()
@@ -229,6 +233,243 @@ def _existing_outcome_event_ids(
                         raise ValueError("FALCON_PAPER_EPOCH_OUTCOME_LOG_INVALID")
                     continue
     return event_ids
+
+
+def _read_falcon_paper_epoch_outcome_log(path: Path, epoch_id: str) -> list[dict[str, Any]]:
+    """Read a bounded epoch-only log and fail closed on corrupt or foreign rows."""
+    if not isinstance(epoch_id, str) or not epoch_id.strip():
+        raise ValueError("FALCON_PAPER_EPOCH_ID_REQUIRED")
+    if not paper_data_mount_verified(path):
+        raise OSError("PAPER_DATA_MOUNT_NOT_VERIFIED")
+    if not paper_file_exists(path):
+        raise FileNotFoundError("FALCON_PAPER_EPOCH_OUTCOME_LOG_MISSING")
+    text = read_paper_text(
+        path,
+        encoding="utf-8",
+        max_bytes=_FALCON_PAPER_EPOCH_OUTCOME_LOG_MAX_BYTES,
+    )
+    events = []
+    seen_event_ids = set()
+    for line in text.splitlines():
+        try:
+            event = json.loads(line)
+        except Exception as exc:
+            raise ValueError("FALCON_PAPER_EPOCH_OUTCOME_LOG_INVALID") from exc
+        outcome = event.get("outcome") if isinstance(event, dict) else None
+        if (
+            not isinstance(event, dict)
+            or event.get("event") != "PAPER_OUTCOME_EVALUATED"
+            or event.get("paper_epoch_id") != epoch_id
+            or event.get("mode") != "PAPER"
+            or str(event.get("bot") or "").strip().upper() != "FALCON"
+            or not isinstance(outcome, dict)
+            or str(outcome.get("bot") or "").strip().upper() != "FALCON"
+            or outcome.get("paper_epoch_id") != epoch_id
+        ):
+            raise ValueError("FALCON_PAPER_EPOCH_OUTCOME_LOG_OWNERSHIP_INVALID")
+        event_id = event.get("event_id")
+        try:
+            expected_event_id = _outcome_event_id(outcome)
+        except Exception as exc:
+            raise ValueError("FALCON_PAPER_EPOCH_OUTCOME_LOG_EVENT_ID_INVALID") from exc
+        if (
+            not isinstance(event_id, str)
+            or event_id != expected_event_id
+            or event_id in seen_event_ids
+        ):
+            raise ValueError("FALCON_PAPER_EPOCH_OUTCOME_LOG_EVENT_ID_INVALID")
+        seen_event_ids.add(event_id)
+        events.append(event)
+    return events
+
+
+def _falcon_epoch_outcome_records_reconcile(
+    positions: list[Any],
+    stats: Dict[str, Any],
+    events: list[Dict[str, Any]],
+    epoch_id: str,
+) -> bool:
+    """Require evaluated stats, durable events, and closed positions to agree."""
+    markers = stats.get("evaluated_closed_executions")
+    if not isinstance(markers, list):
+        return False
+
+    marker_event_ids = set()
+    ordered_marker_event_ids = []
+    marker_trade_ids = []
+    marker_execution_keys = []
+    for marker in markers:
+        if not isinstance(marker, dict):
+            return False
+        canonical_key = marker.get("canonical_key")
+        trade_id = marker.get("trade_id")
+        if not isinstance(canonical_key, str) or not canonical_key.strip():
+            return False
+        if not isinstance(trade_id, str) or not trade_id.strip():
+            return False
+        marker_event_id = _outcome_event_id(
+            {
+                "trade_id": trade_id,
+                "closed_execution_key": canonical_key,
+                "paper_epoch_id": epoch_id,
+            }
+        )
+        if marker_event_id in marker_event_ids:
+            return False
+        marker_event_ids.add(marker_event_id)
+        ordered_marker_event_ids.append(marker_event_id)
+        marker_trade_ids.append(trade_id.strip())
+        marker_execution_keys.append(canonical_key.strip())
+
+    positions_by_event_id = {}
+    pending_event_ids = set()
+    ambiguous_ids = _legacy_marker_ambiguous_trade_ids(positions, stats)
+    for position in positions:
+        if not isinstance(position, dict) or position.get("status") != "CLOSED":
+            continue
+        identity = _closed_execution_identity(position)
+        if not identity.get("ok") or identity.get("has_alias_conflict"):
+            continue
+        outcome = {
+            "trade_id": str(position.get("trade_id") or ""),
+            "closed_execution_key": identity.get("canonical_key"),
+            "closed_execution_identity_kind": identity.get("identity_kind"),
+            "bot": _key(position.get("bot")),
+            "setup": _key(position.get("setup")),
+            "symbol": _key(position.get("symbol")),
+            "side": _key(position.get("side")),
+            "entry": position.get("entry"),
+            "exit_price": position.get("exit_price"),
+            "pnl_pct": _safe_float(position.get("pnl_pct")),
+            "r_result": _safe_float(position.get("r_result")),
+            "tp50_hit": bool(position.get("tp50_hit")),
+            "breakeven": bool(position.get("breakeven")),
+            "close_reason": position.get("close_reason"),
+            "opened_at": position.get("opened_at"),
+            "closed_at": position.get("closed_at"),
+            "source": "PAPER",
+            "paper_epoch_id": epoch_id,
+        }
+        event_id = _outcome_event_id(outcome)
+        if event_id in positions_by_event_id:
+            return False
+        positions_by_event_id[event_id] = outcome
+        state = _closed_execution_evaluation_state(
+            position, stats, ambiguous_ids
+        )
+        if state.get("status") == "PENDING":
+            pending_event_ids.add(event_id)
+
+    if not marker_event_ids.issubset(positions_by_event_id):
+        return False
+
+    events_by_id = {event.get("event_id"): event for event in events}
+    if len(events_by_id) != len(events):
+        return False
+    event_ids = set(events_by_id)
+    if not marker_event_ids.issubset(event_ids):
+        return False
+    if not event_ids.issubset(marker_event_ids | pending_event_ids):
+        return False
+
+    compared_fields = (
+        "trade_id",
+        "closed_execution_key",
+        "closed_execution_identity_kind",
+        "bot",
+        "setup",
+        "symbol",
+        "side",
+        "entry",
+        "exit_price",
+        "pnl_pct",
+        "r_result",
+        "tp50_hit",
+        "breakeven",
+        "close_reason",
+        "opened_at",
+        "closed_at",
+        "source",
+        "paper_epoch_id",
+    )
+    for event_id, event in events_by_id.items():
+        expected = positions_by_event_id.get(event_id)
+        outcome = event.get("outcome")
+        if not isinstance(expected, dict) or not isinstance(outcome, dict):
+            return False
+        if any(
+            type(outcome.get(field)) is not type(expected.get(field))
+            or outcome.get(field) != expected.get(field)
+            for field in compared_fields
+        ):
+            return False
+
+    replayed = {
+        "global": _empty_bucket(),
+        "by_bot": {},
+        "by_setup": {},
+        "by_symbol": {},
+        "by_side": {},
+    }
+    for marker_index, event_id in enumerate(ordered_marker_event_ids):
+        event = events_by_id.get(event_id)
+        outcome = event.get("outcome") if isinstance(event, dict) else None
+        if (
+            not isinstance(outcome, dict)
+            or str(outcome.get("trade_id") or "").strip()
+            != marker_trade_ids[marker_index]
+            or str(outcome.get("closed_execution_key") or "").strip()
+            != marker_execution_keys[marker_index]
+        ):
+            return False
+        replayed["global"] = _update_bucket(replayed["global"], outcome)
+        for group_name, field_name in (
+            ("by_bot", "bot"),
+            ("by_setup", "setup"),
+            ("by_symbol", "symbol"),
+            ("by_side", "side"),
+        ):
+            group_key = _key(outcome.get(field_name))
+            group = replayed[group_name].setdefault(group_key, _empty_bucket())
+            replayed[group_name][group_key] = _update_bucket(group, outcome)
+
+    if stats.get("evaluated_trade_ids", []) != list(dict.fromkeys(marker_trade_ids)):
+        return False
+    if stats.get("evaluated_closed_execution_keys", []) != list(
+        dict.fromkeys(marker_execution_keys)
+    ):
+        return False
+
+    def _exact_json_match(left: Any, right: Any) -> bool:
+        try:
+            return json.dumps(
+                left,
+                ensure_ascii=False,
+                allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ) == json.dumps(
+                right,
+                ensure_ascii=False,
+                allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        except (TypeError, ValueError):
+            return False
+
+    actual_global = stats.get("global", _empty_bucket())
+    if not isinstance(actual_global, dict) or not _exact_json_match(
+        actual_global, replayed["global"]
+    ):
+        return False
+    for group_name in ("by_bot", "by_setup", "by_symbol", "by_side"):
+        actual_group = stats.get(group_name, {})
+        if not isinstance(actual_group, dict) or not _exact_json_match(
+            actual_group, replayed[group_name]
+        ):
+            return False
+    return True
 
 
 def _safe_float(value: Any, default: float = 0.0) -> float:
@@ -703,15 +944,9 @@ def outcome_evaluator_health() -> Dict[str, Any]:
                 if epoch_state_status == "PAPER_STATE_FILES_PRESENT" and not epoch_state_valid:
                     epoch_state_status = "FALCON_PAPER_EPOCH_STATE_INVALID"
                 if epoch_state_valid:
-                    default_epoch_stats = {
-                        "falcon_paper_epoch_id": epoch_context.epoch_id,
-                        "evaluated_trade_ids": [],
-                        "evaluated_closed_execution_keys": [],
-                        "evaluated_closed_executions": [],
-                    }
-                    epoch_stats = _read_json(epoch_stats_path, default_epoch_stats)
-                    if not paper_file_exists(epoch_stats_path):
-                        epoch_stats = default_epoch_stats
+                    # Epoch stats are required durable state. Never turn a missing
+                    # or malformed file into an empty, apparently healthy epoch.
+                    epoch_stats = _read_json(epoch_stats_path, {})
                     if not _falcon_epoch_outcome_stats_are_valid(
                         epoch_stats, epoch_context.epoch_id
                     ):
@@ -719,23 +954,41 @@ def outcome_evaluator_health() -> Dict[str, Any]:
                         epoch_state_valid = False
                         epoch_state_status = "FALCON_PAPER_EPOCH_OUTCOME_STATS_INVALID"
                     else:
-                        epoch_closed = [
-                            pos for pos in epoch_positions if pos.get("status") == "CLOSED"
-                        ]
-                        epoch_ambiguous_ids = _legacy_marker_ambiguous_trade_ids(
-                            epoch_positions, epoch_stats
-                        )
-                        for trade in epoch_closed:
-                            evaluation_state = _closed_execution_evaluation_state(
-                                trade, epoch_stats, epoch_ambiguous_ids
+                        try:
+                            epoch_events = _read_falcon_paper_epoch_outcome_log(
+                                epoch_log_path, epoch_context.epoch_id
                             )
-                            if evaluation_state.get("status") == "BLOCKED":
-                                epoch_identity_blocked.append(trade)
-                            elif (
-                                not trade.get("outcome_evaluated")
-                                and evaluation_state.get("status") == "PENDING"
-                            ):
-                                epoch_pending.append(trade)
+                        except Exception:
+                            epoch_state_valid = False
+                            epoch_state_status = "FALCON_PAPER_EPOCH_OUTCOME_LOG_INVALID"
+                        if epoch_state_valid and not _falcon_epoch_outcome_records_reconcile(
+                            epoch_positions,
+                            epoch_stats,
+                            epoch_events,
+                            epoch_context.epoch_id,
+                        ):
+                            epoch_state_valid = False
+                            epoch_state_status = (
+                                "FALCON_PAPER_EPOCH_OUTCOME_RECONCILIATION_INVALID"
+                            )
+                        if epoch_state_valid:
+                            epoch_closed = [
+                                pos for pos in epoch_positions if pos.get("status") == "CLOSED"
+                            ]
+                            epoch_ambiguous_ids = _legacy_marker_ambiguous_trade_ids(
+                                epoch_positions, epoch_stats
+                            )
+                            for trade in epoch_closed:
+                                evaluation_state = _closed_execution_evaluation_state(
+                                    trade, epoch_stats, epoch_ambiguous_ids
+                                )
+                                if evaluation_state.get("status") == "BLOCKED":
+                                    epoch_identity_blocked.append(trade)
+                                elif (
+                                    not trade.get("outcome_evaluated")
+                                    and evaluation_state.get("status") == "PENDING"
+                                ):
+                                    epoch_pending.append(trade)
         except Exception as exc:
             epoch_state_status = f"FALCON_PAPER_EPOCH_STATE_READ_FAILED:{type(exc).__name__}"
             epoch_state_valid = False
@@ -767,6 +1020,7 @@ def outcome_evaluator_health() -> Dict[str, Any]:
         "falcon_paper_epoch_id": getattr(epoch_context, "epoch_id", None) if epoch_context is not None else None,
         "falcon_paper_epoch_closed_positions": len(epoch_closed) if epoch_configured and epoch_state_valid else None,
         "falcon_paper_epoch_pending_evaluation": len(epoch_pending) if epoch_configured and epoch_state_valid else None,
+        "falcon_paper_epoch_identity_blocked": len(epoch_identity_blocked) if epoch_configured and epoch_state_valid else None,
         "closed_identity_helpers_available": CLOSED_IDENTITY_HELPERS_AVAILABLE,
         "files": {
             "paper_positions": str(PAPER_POSITIONS_FILE),
@@ -1427,28 +1681,11 @@ def read_outcome_log(limit: int = 20) -> Dict[str, Any]:
             if context is None:
                 raise ValueError("FALCON_PAPER_EPOCH_CONTEXT_UNAVAILABLE")
             epoch_log_path = context.state_path("outcome_log")
-            if not paper_data_mount_verified(epoch_log_path):
-                raise OSError("PAPER_DATA_MOUNT_NOT_VERIFIED")
-            if not paper_file_exists(epoch_log_path):
-                raise FileNotFoundError("FALCON_PAPER_EPOCH_OUTCOME_LOG_MISSING")
-            epoch_lines = read_paper_text(epoch_log_path, encoding="utf-8").splitlines()
-            for line in epoch_lines:
-                try:
-                    event = json.loads(line)
-                except Exception as exc:
-                    raise ValueError("FALCON_PAPER_EPOCH_OUTCOME_LOG_INVALID") from exc
-                outcome = event.get("outcome") if isinstance(event, dict) else None
-                if (
-                    not isinstance(event, dict)
-                    or event.get("paper_epoch_id") != context.epoch_id
-                    or event.get("mode") != "PAPER"
-                    or str(event.get("bot") or "").strip().upper() != "FALCON"
-                    or not isinstance(outcome, dict)
-                    or outcome.get("paper_epoch_id") != context.epoch_id
-                    or str(outcome.get("bot") or "").strip().upper() != "FALCON"
-                ):
-                    raise ValueError("FALCON_PAPER_EPOCH_OUTCOME_LOG_OWNERSHIP_INVALID")
-                items.append(event)
+            items.extend(
+                _read_falcon_paper_epoch_outcome_log(
+                    epoch_log_path, context.epoch_id
+                )
+            )
         except Exception as exc:
             return {
                 "ok": False,

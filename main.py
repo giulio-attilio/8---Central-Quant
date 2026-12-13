@@ -33540,10 +33540,11 @@ def central_telegram_command_loop():
                     else:
                         telegram_send_with_token(token, chat_id, "Comando não reconhecido. Use /help para ver os comandos.")
                 except Exception as exc:
-                    print("ERRO COMANDO CENTRAL:", text, exc)
-                    telegram_send_with_token(token, chat_id, f"⚠️ Erro ao executar {text}: {exc}")
+                    safe_error = _central_telegram_redact_error(exc, token)
+                    print("ERRO COMANDO CENTRAL:", text, safe_error)
+                    telegram_send_with_token(token, chat_id, f"⚠️ Erro ao executar {text}: {safe_error}")
         except Exception as exc:
-            print("ERRO ROTEADOR TELEGRAM CENTRAL:", exc)
+            print("ERRO ROTEADOR TELEGRAM CENTRAL:", _central_telegram_redact_error(exc, token))
 
         time.sleep(2)
 
@@ -33809,6 +33810,18 @@ def central_route_enabled_for_bot(key: str) -> bool:
     return env_bool(f"CENTRAL_ROUTE_{key.upper()}_TELEGRAM", default=default)
 
 
+def _central_telegram_redact_error(value, token=None):
+    """Keep Telegram diagnostics useful without leaking bot credentials."""
+    text = str(value or "")
+    if token:
+        text = text.replace(str(token), "[REDACTED]")
+    return re.sub(
+        r"(?i)(https?://api\.telegram\.org/bot)[^/\s?#]+",
+        r"\1[REDACTED]",
+        text,
+    )
+
+
 def telegram_get_updates_for_token(token, offset=None):
     if not token:
         return [], None
@@ -33819,10 +33832,12 @@ def telegram_get_updates_for_token(token, offset=None):
         url = f"https://api.telegram.org/bot{token}/getUpdates"
         r = requests.get(url, params=params, timeout=25)
         if r.status_code != 200:
-            return [], f"getUpdates {r.status_code}: {r.text[:180]}"
+            return [], _central_telegram_redact_error(
+                f"getUpdates {r.status_code}: {r.text[:180]}", token
+            )
         return r.json().get("result", []), None
     except Exception as exc:
-        return [], f"getUpdates: {exc}"
+        return [], _central_telegram_redact_error(f"getUpdates: {exc}", token)
 
 
 
@@ -33838,7 +33853,10 @@ def telegram_drain_pending_updates(token):
         url = f"https://api.telegram.org/bot{token}/getUpdates"
         r = requests.get(url, params={"timeout": 0}, timeout=10)
         if r.status_code != 200:
-            print(f"WARNING TELEGRAM CENTRAL DRAIN: {r.status_code}: {r.text[:180]}")
+            print(
+                "WARNING TELEGRAM CENTRAL DRAIN:",
+                _central_telegram_redact_error(r.text[:180], token),
+            )
             return None
         updates = r.json().get("result", []) or []
         if not updates:
@@ -33848,7 +33866,7 @@ def telegram_drain_pending_updates(token):
         print(f"TELEGRAM CENTRAL: pendentes ignorados no startup = {len(updates)} | next_offset={next_offset}")
         return next_offset
     except Exception as exc:
-        print("WARNING TELEGRAM CENTRAL DRAIN:", exc)
+        print("WARNING TELEGRAM CENTRAL DRAIN:", _central_telegram_redact_error(exc, token))
         return None
 
 
@@ -33971,11 +33989,12 @@ def telegram_send_with_token(token, chat_id, text, title=None):
             r = requests.post(url, json=payload, timeout=20)
             if r.status_code != 200:
                 ok_all = False
-                print(f"ERRO TELEGRAM SEND {r.status_code}: {r.text[:300]}")
+                safe_error = _central_telegram_redact_error(r.text[:300], token)
+                print(f"ERRO TELEGRAM SEND {r.status_code}: {safe_error}")
             time.sleep(0.35)
         return ok_all
     except Exception as exc:
-        print("ERRO TELEGRAM CENTRAL ROUTER:", exc)
+        print("ERRO TELEGRAM CENTRAL ROUTER:", _central_telegram_redact_error(exc, token))
         return False
 
 
@@ -34243,10 +34262,11 @@ def central_command_router_loop(key: str, cfg: dict):
                         health["last_command_run"] = data_hora_sp_str()
 
         except Exception as exc:
-            print(f"ERRO ROTEADOR TELEGRAM {key}:", exc)
+            safe_error = _central_telegram_redact_error(exc, token)
+            print(f"ERRO ROTEADOR TELEGRAM {key}:", safe_error)
             module = get_bot_module(key)
             if module is not None and hasattr(module, "HEALTH"):
-                module.HEALTH["last_warning"] = f"central router: {exc}"
+                module.HEALTH["last_warning"] = f"central router: {safe_error}"
 
         time.sleep(2)
 

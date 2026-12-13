@@ -61,6 +61,16 @@ def _activate_fixture_manifest(epoch_dir: Path) -> None:
         }),
         encoding="utf-8",
     )
+    (epoch_dir / epoch_registry.ACTIVATION_ATTEMPT_FILENAME).write_text(
+        json.dumps({
+            "version": epoch_registry.ACTIVATION_RECEIPT_VERSION,
+            "epoch_id": manifest["epoch_id"],
+            "source_commit": manifest["source_commit"],
+            "pre_activation_manifest_sha256": prior_digest,
+            "status": "ACTIVE",
+        }),
+        encoding="utf-8",
+    )
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
 
@@ -386,6 +396,40 @@ def test_active_context_requires_explicit_active_manifest_and_resolves_isolated_
     assert not context.state_path("paper_positions").exists()
     assert (epoch_dir / epoch_registry.REGISTRY_FILENAME).read_bytes() == registry_before
     assert (tmp_path / epoch_registry.LEGACY_LATCH_FILENAME).read_bytes() == latch_before
+
+
+def test_active_context_rejects_interrupted_activation_attempt(tmp_path):
+    epoch_id = "epoch-interrupted-attempt"
+    epoch_dir = _write_prepared_epoch(tmp_path, epoch_id)
+    _activate_fixture_manifest(epoch_dir)
+    attempt_path = epoch_dir / epoch_registry.ACTIVATION_ATTEMPT_FILENAME
+    attempt = json.loads(attempt_path.read_text(encoding="utf-8"))
+    attempt["status"] = "ACTIVATION_IN_PROGRESS_REVIEW_IF_PRESENT"
+    attempt_path.write_text(json.dumps(attempt), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="ACTIVATION_REVIEW_REQUIRED"):
+        epoch_registry.load_active_falcon_paper_epoch_context(
+            epoch_id,
+            expected_source_commit=EXPECTED_COMMIT,
+            data_root=tmp_path,
+        )
+
+
+def test_active_context_rejects_uncleared_global_activation_guard(tmp_path):
+    epoch_id = "epoch-global-activation-guard"
+    epoch_dir = _write_prepared_epoch(tmp_path, epoch_id)
+    _activate_fixture_manifest(epoch_dir)
+    guard = tmp_path / epoch_registry.EPOCHS_DIRECTORY / (
+        epoch_registry.GLOBAL_ACTIVATION_GUARD_FILENAME
+    )
+    guard.write_text("review required", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="ACTIVATION_REVIEW_REQUIRED"):
+        epoch_registry.load_active_falcon_paper_epoch_context(
+            epoch_id,
+            expected_source_commit=EXPECTED_COMMIT,
+            data_root=tmp_path,
+        )
 
 
 @pytest.mark.parametrize(

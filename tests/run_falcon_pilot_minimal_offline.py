@@ -1,7 +1,7 @@
 """Run the existing Falcon safety regressions without external access.
 
 Usage: python3 -I tests/run_falcon_pilot_minimal_offline.py
-       [--upstash-sdk-contract|--account-client-order-authority|--live-position-risk-gate|--position-snapshot-reuse|--paper-registry-source-preview|--paper-registry-source-capture|--falcon-telegram-command-auth|--telegram-command-auth|--central-telegram-command-auth|--history-memory-state-io|--history-render-rewrite-guard|--lifecycle-shadow-bridge-storage-guard|--central-runtime-lock-guard|--paper-main-storage-guard|--data-status-lock-guard|--arb-tail-storage-guard|--policy-storage-guard|--journal-learning-storage-guard|--memory-profiler-storage-guard|--paper-integrated-disk-guard-no-flask|--paper-seen-ledger-missing|--paper-executor-idempotency|--predator-daily-summary-storage-guard|--market-data-throttle|--personal-lifecycle-completeness|--personal-lifecycle-no-ccxt|--falcon-signal-identity|--falcon-paper-epoch|--falcon-paper-epoch-staging|--falcon-paper-epoch-integration|--falcon-management-safety|--falcon-events-redis|--personal-http-auth|--risk-registry-epoch-check]
+       [--upstash-sdk-contract|--account-client-order-authority|--live-position-risk-gate|--position-snapshot-reuse|--paper-registry-source-preview|--paper-registry-source-capture|--falcon-telegram-command-auth|--telegram-command-auth|--central-telegram-command-auth|--history-memory-state-io|--history-render-rewrite-guard|--lifecycle-shadow-bridge-storage-guard|--central-runtime-lock-guard|--paper-main-storage-guard|--data-status-lock-guard|--arb-tail-storage-guard|--policy-storage-guard|--journal-learning-storage-guard|--memory-profiler-storage-guard|--paper-integrated-disk-guard-no-flask|--paper-seen-ledger-missing|--paper-executor-idempotency|--predator-daily-summary-storage-guard|--market-data-throttle|--personal-lifecycle-completeness|--personal-lifecycle-no-ccxt|--falcon-signal-identity|--falcon-paper-epoch|--falcon-paper-epoch-staging|--falcon-paper-epoch-integration|--falcon-epoch-lifecycle-outbox|--falcon-management-safety|--falcon-events-redis|--personal-http-auth|--risk-registry-epoch-check]
 Some tests import main.py, so runtime auto-start is disabled before collection.
 Pytest is loaded only after network, subprocess and .env-file access are denied.
 """
@@ -361,9 +361,12 @@ if __name__ == "__main__":
         cases = ("test_falcon_signal_identity_v2_7a_1.py",)
     elif sys.argv[1:] == ["--falcon-paper-epoch"]:
         cases = (
+            "test_falcon_paper_epoch_activation_offline.py",
             "test_falcon_paper_epoch_registry_offline.py",
             "test_falcon_paper_epoch_sizing_offline.py",
+            "test_falcon_paper_epoch_staging_offline.py",
             "test_main_falcon_paper_epoch_exposure_isolation_offline.py",
+            "test_execution_engine_paper_http_preview_contract_offline.py",
         )
     elif sys.argv[1:] == ["--falcon-paper-epoch-integration"]:
         cases = (
@@ -375,8 +378,10 @@ if __name__ == "__main__":
             "falcon_epoch_scanner or epoch_manager_uses_only_integrated_ledger "
             "or epoch_manager_fails_closed_on_invalid_owner_or_epoch "
             "or management_loop_routes_epoch_cycles_without_legacy_redis "
-            "or falcon_epoch_executor_lifecycle_outcome_round_trip_isolated",
+            "or falcon_epoch_executor_simulated_stop_outcome_round_trip_isolated",
         ]
+    elif sys.argv[1:] == ["--falcon-epoch-lifecycle-outbox"]:
+        cases = ("test_falcon_epoch_lifecycle_outbox_offline.py",)
     elif sys.argv[1:] == ["--falcon-paper-epoch-staging"]:
         cases = ("test_falcon_paper_epoch_staging_offline.py",)
     elif sys.argv[1:] == ["--falcon-paper-epoch-activation"]:
@@ -595,8 +600,10 @@ if __name__ == "__main__":
             "falcon_epoch_scanner or epoch_manager_uses_only_integrated_ledger "
             "or epoch_manager_fails_closed_on_invalid_owner_or_epoch "
             "or management_loop_routes_epoch_cycles_without_legacy_redis "
-            "or falcon_epoch_executor_lifecycle_outcome_round_trip_isolated",
+            "or falcon_epoch_executor_simulated_stop_outcome_round_trip_isolated",
         ]
+    elif sys.argv[1:] == ["--falcon-epoch-lifecycle-outbox"]:
+        filters = []
     elif sys.argv[1:] == ["--falcon-paper-epoch-staging"]:
         filters = []
     elif sys.argv[1:] == ["--falcon-paper-epoch-activation"]:

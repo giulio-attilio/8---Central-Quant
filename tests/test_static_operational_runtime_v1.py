@@ -224,6 +224,9 @@ def test_health_merges_static_policy_without_files_redis_or_broker_calls():
 
     namespace = {
         "central_trade_registry_snapshot": lambda **_kwargs: {"ok": True},
+        "_central_trade_registry_scope_metadata": lambda: {
+            "registry_scope": "SHARED_LEGACY_REGISTRY",
+        },
         "automatic_daily_summaries_health": lambda: {},
         "telegram_notification_policy_health": lambda: {},
         "automatic_learning_refresh_health": lambda **_kwargs: {},
@@ -255,6 +258,7 @@ def test_health_merges_static_policy_without_files_redis_or_broker_calls():
     assert result["redis_called"] is False
     assert result["broker_called"] is False
     assert result["write_executed"] is False
+    assert result["trade_registry"]["registry_scope"] == "SHARED_LEGACY_REGISTRY"
     assert result["operational_runtime_profile"] == "STATIC_OPERATIONAL"
     assert result["manual_heavy_audits_available"] is True
     assert forbidden_calls == []

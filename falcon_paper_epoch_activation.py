@@ -18,10 +18,12 @@ import stat
 from typing import Any
 
 from falcon_paper_epoch_registry import (
+    ACTIVATION_ATTEMPT_FILENAME,
     ACTIVATION_RECEIPT_FILENAME,
     ACTIVATION_RECEIPT_VERSION,
     EPOCHS_DIRECTORY,
     EPOCH_STATE_FILES,
+    GLOBAL_ACTIVATION_GUARD_FILENAME,
     LEGACY_LATCH_FILENAME,
     MANIFEST_FILENAME,
     MANIFEST_VERSION,
@@ -46,8 +48,8 @@ _GIT_SHA = re.compile(r"^[0-9a-f]{40}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _TRUE = frozenset({"1", "true", "yes", "sim", "on"})
 _FALSE = frozenset({"0", "false", "no", "off"})
-_ACTIVATION_ATTEMPT_FILENAME = "activation_attempt.json"
-_GLOBAL_ACTIVATION_GUARD_FILENAME = ".activation.guard"
+_ACTIVATION_ATTEMPT_FILENAME = ACTIVATION_ATTEMPT_FILENAME
+_GLOBAL_ACTIVATION_GUARD_FILENAME = GLOBAL_ACTIVATION_GUARD_FILENAME
 
 
 class EpochActivationError(RuntimeError):
@@ -200,7 +202,28 @@ def _verify_single_active_epoch(
             or manifest.get("status") not in {"PREPARED", "ACTIVE"}
         ):
             raise EpochActivationError("FALCON_PAPER_EPOCH_DIRECTORY_REVIEW_REQUIRED")
-        active_count += manifest.get("status") == "ACTIVE"
+        if manifest.get("status") == "ACTIVE":
+            active_count += 1
+            continue
+        # A prior interrupted activation may have lost its global guard while
+        # leaving its per-epoch durable receipt/attempt marker. Do not activate
+        # a different epoch over that evidence; require explicit operator review.
+        for marker_name in (
+            ACTIVATION_RECEIPT_FILENAME,
+            _ACTIVATION_ATTEMPT_FILENAME,
+        ):
+            marker_path = child / marker_name
+            try:
+                marker_path.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise EpochActivationError(
+                    "FALCON_PAPER_EPOCH_ACTIVATION_LOCKED_FOR_REVIEW"
+                ) from exc
+            raise EpochActivationError(
+                "FALCON_PAPER_EPOCH_ACTIVATION_LOCKED_FOR_REVIEW"
+            )
     if active_count:
         raise EpochActivationError("FALCON_PAPER_EPOCH_OTHER_ACTIVE_EPOCH_EXISTS")
 
@@ -467,16 +490,31 @@ def activate_falcon_paper_epoch(
             "FALCON_PAPER_EPOCH_MANIFEST_ACTIVATION_WRITE_FAILED"
         ) from exc
 
+    attempt_record["status"] = "ACTIVE"
+    if write_json_atomically(attempt_path, attempt_record) is not True:
+        # Active manifest is valid; the immutable receipt remains authoritative,
+        # while this attempt record signals that an operator should inspect.
+        return {
+            "ok": False,
+            "status": "FALCON_PAPER_EPOCH_ACTIVE_ATTEMPT_REVIEW_REQUIRED",
+            "epoch_id": epoch_id,
+            "source_commit": source_commit,
+            "legacy_history_status": "QUARANTINED_UNRECONCILED",
+            "activation_performed": True,
+            "writes_performed": True,
+            "review_required": True,
+        }
     try:
         load_active_falcon_paper_epoch_context(
             epoch_id,
             expected_source_commit=source_commit,
             data_root=root,
             require_empty_registry=True,
+            _allow_activation_guarded_state=True,
         )
     except Exception as exc:
-        # Active manifest is the commit marker. Preserve every artifact and the
-        # guard so an operator can inspect the exact state; never roll back data.
+        # The runtime loader rejects the still-present global guard. Preserve the
+        # attempt and guard for operator review if this guarded post-check fails.
         return {
             "ok": False,
             "status": "FALCON_PAPER_EPOCH_ACTIVE_POSTCHECK_FAILED",
@@ -487,31 +525,18 @@ def activate_falcon_paper_epoch(
             "error_type": type(exc).__name__,
             "review_required": True,
         }
-
-    attempt_record["status"] = "ACTIVE"
-    if write_json_atomically(attempt_path, attempt_record) is not True:
-        # Active manifest is valid; the immutable receipt remains authoritative,
-        # while this attempt record signals that an operator should inspect.
-        return {
-            "ok": True,
-            "status": "FALCON_PAPER_EPOCH_ACTIVE_ATTEMPT_REVIEW_REQUIRED",
-            "epoch_id": epoch_id,
-            "source_commit": source_commit,
-            "legacy_history_status": "QUARANTINED_UNRECONCILED",
-            "activation_performed": True,
-            "writes_performed": True,
-        }
     try:
         _unlink_regular_under_root(global_guard, root)
     except OSError:
         return {
-            "ok": True,
+            "ok": False,
             "status": "FALCON_PAPER_EPOCH_ACTIVE_GLOBAL_GUARD_REVIEW_REQUIRED",
             "epoch_id": epoch_id,
             "source_commit": source_commit,
             "legacy_history_status": "QUARANTINED_UNRECONCILED",
             "activation_performed": True,
             "writes_performed": True,
+            "review_required": True,
         }
     return {
         "ok": True,

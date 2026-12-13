@@ -33,6 +33,8 @@ def _marker_kind(line: str) -> str:
         return "ATOMIC_JSON_WRITE_CALL"
     if "fh.write(" in stripped:
         return "EVENT_APPEND_WRITE_CALL"
+    if "_append_central_paper_audit_event(" in stripped:
+        return "AUDIT_EVENT_APPEND_HELPER_CALL"
     if "_rp_v1_registry_snapshot_full(" in stripped:
         return "REGISTRY_SNAPSHOT_READ_CALL"
     if "_trpsf_v1_read_json(" in stripped:
@@ -41,6 +43,8 @@ def _marker_kind(line: str) -> str:
         return "REGISTRY_READ_CALL"
     if "path.exists()" in stripped:
         return "REGISTRY_STORAGE_STATE_GUARD"
+    if "_paper_file_exists(path)" in stripped:
+        return "PAPER_FILE_EXISTS_GUARD"
     if stripped.startswith("with _lock:") or (
         stripped.startswith("with _c3_closed_repair_writer_mutation_v1(")
         and stripped.endswith(", _lock:")

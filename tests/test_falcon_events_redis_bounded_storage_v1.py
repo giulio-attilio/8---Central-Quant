@@ -4,6 +4,7 @@ import ast
 import copy
 import json
 import threading
+from datetime import datetime
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -17,6 +18,7 @@ FALCON_TREE = ast.parse(FALCON_SOURCE, filename=str(FALCON_PATH))
 
 EVENT_FUNCTIONS = (
     "_is_falcon_paper_legacy_state_key",
+    "_is_falcon_paper_global_summary_dedup_key",
     "redis_get_json",
     "redis_set_json",
     "_set_falcon_events_persist_health",
@@ -88,6 +90,7 @@ def _runtime(raw=None, *, max_count=5000, max_bytes=4 * 1024 * 1024, get_error=N
     }
     namespace = {
         "__name__": "central_bots.falcon_isolated_test",
+        "datetime": datetime,
         "json": json,
         "redis": object(),
         "redis_lock": threading.Lock(),
@@ -567,12 +570,16 @@ def test_valid_epoch_blocks_direct_legacy_state_reads_and_writes():
     else:
         raise AssertionError("legacy positions read must fail closed")
 
+    events_raw = fake.raw
+    fake.raw = None
     assert namespace["redis_get_json"]("falcon:daily_summary_sent:2026-12-10", False) is False
+    fake.raw = events_raw
     assert namespace["redis_get_json"]("falcon:events", []) == [
         {"id": "legacy-live", "execution_mode": "LIVE"}
     ]
     assert namespace["redis_set_json"]("falcon:positions", []) is False
-    assert namespace["redis_set_json"]("falcon:monthly_summary_sent:12/2026", True) is False
+    assert namespace["redis_set_json"]("falcon:monthly_summary_sent:12/2026", True) is True
+    assert namespace["redis_set_json"]("falcon:monthly_summary_sent:12/2026:invalid", True) is False
     assert namespace["redis_set_json"]("falcon:events", []) is False
     assert namespace["redis_list_append"](
         "falcon:signals",
@@ -583,8 +590,11 @@ def test_valid_epoch_blocks_direct_legacy_state_reads_and_writes():
         key="falcon:events",
     ) is False
 
-    assert [call[1] for call in fake.get_calls] == ["falcon:events"]
-    assert fake.set_calls == []
+    assert [call[1] for call in fake.get_calls] == [
+        "falcon:daily_summary_sent:2026-12-10",
+        "falcon:events",
+    ]
+    assert [call[1] for call in fake.set_calls] == ["falcon:monthly_summary_sent:12/2026"]
     assert namespace["HEALTH"]["falcon_paper_epoch_routing_status"] == (
         "FALCON_PAPER_EPOCH_GLOBAL_PAPER_EVENT_WRITE_BLOCKED"
     )

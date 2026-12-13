@@ -333,10 +333,23 @@ def test_event_bus_emits_one_timeline_row(history, tmp_path, monkeypatch):
     assert len(_rows(history.TIMELINE_LOG_FILE)) == 1
 
 
-def test_paper_lifecycle_emits_one_timeline_row(history, tmp_path, monkeypatch):
+def _fresh_paper_lifecycle_module(request):
+    previous = sys.modules.pop("paper_lifecycle", None)
+    module = importlib.import_module("paper_lifecycle")
+
+    def restore_module_registry():
+        if previous is None:
+            sys.modules.pop("paper_lifecycle", None)
+        else:
+            sys.modules["paper_lifecycle"] = previous
+
+    request.addfinalizer(restore_module_registry)
+    return module
+
+
+def test_paper_lifecycle_emits_one_timeline_row(history, tmp_path, monkeypatch, request):
     monkeypatch.setenv("CENTRAL_DATA_DIR", str(tmp_path / "paper"))
-    sys.modules.pop("paper_lifecycle", None)
-    paper = importlib.import_module("paper_lifecycle")
+    paper = _fresh_paper_lifecycle_module(request)
     result = paper._emit_history_event(
         {
             "event_id": "PAPER-1",
@@ -350,10 +363,9 @@ def test_paper_lifecycle_emits_one_timeline_row(history, tmp_path, monkeypatch):
     assert len(_rows(history.TIMELINE_LOG_FILE)) == 1
 
 
-def _paper_lifecycle_module(tmp_path, monkeypatch):
+def _paper_lifecycle_module(tmp_path, monkeypatch, request):
     monkeypatch.setenv("CENTRAL_DATA_DIR", str(tmp_path / "paper"))
-    sys.modules.pop("paper_lifecycle", None)
-    paper = importlib.import_module("paper_lifecycle")
+    paper = _fresh_paper_lifecycle_module(request)
     paper.PAPER_POSITIONS_FILE = tmp_path / "paper_integrated_positions.json"
     paper.PAPER_LIFECYCLE_LOG_FILE = tmp_path / "paper_lifecycle_log.jsonl"
     return paper
@@ -373,8 +385,8 @@ def _open_paper_position():
     }]
 
 
-def test_paper_lifecycle_replace_failure_keeps_state_and_emits_no_events(tmp_path, monkeypatch):
-    paper = _paper_lifecycle_module(tmp_path, monkeypatch)
+def test_paper_lifecycle_replace_failure_keeps_state_and_emits_no_events(tmp_path, monkeypatch, request):
+    paper = _paper_lifecycle_module(tmp_path, monkeypatch, request)
     original = json.dumps(_open_paper_position(), separators=(",", ":"))
     paper.PAPER_POSITIONS_FILE.write_text(original, encoding="utf-8")
     emitted = []
@@ -390,8 +402,8 @@ def test_paper_lifecycle_replace_failure_keeps_state_and_emits_no_events(tmp_pat
     assert emitted == []
 
 
-def test_paper_lifecycle_corrupt_state_fails_closed_without_overwrite(tmp_path, monkeypatch):
-    paper = _paper_lifecycle_module(tmp_path, monkeypatch)
+def test_paper_lifecycle_corrupt_state_fails_closed_without_overwrite(tmp_path, monkeypatch, request):
+    paper = _paper_lifecycle_module(tmp_path, monkeypatch, request)
     original = "{truncated"
     paper.PAPER_POSITIONS_FILE.write_text(original, encoding="utf-8")
     emitted = []
@@ -407,8 +419,8 @@ def test_paper_lifecycle_corrupt_state_fails_closed_without_overwrite(tmp_path, 
     assert emitted == []
 
 
-def test_paper_lifecycle_persists_close_before_emitting_events(tmp_path, monkeypatch):
-    paper = _paper_lifecycle_module(tmp_path, monkeypatch)
+def test_paper_lifecycle_persists_close_before_emitting_events(tmp_path, monkeypatch, request):
+    paper = _paper_lifecycle_module(tmp_path, monkeypatch, request)
     paper.PAPER_POSITIONS_FILE.write_text(json.dumps(_open_paper_position()), encoding="utf-8")
     observed = []
 
@@ -425,8 +437,8 @@ def test_paper_lifecycle_persists_close_before_emitting_events(tmp_path, monkeyp
     assert observed and all(status == "CLOSED" for _, status in observed)
 
 
-def test_paper_lifecycle_reports_event_log_failure_after_state_commit(tmp_path, monkeypatch):
-    paper = _paper_lifecycle_module(tmp_path, monkeypatch)
+def test_paper_lifecycle_reports_event_log_failure_after_state_commit(tmp_path, monkeypatch, request):
+    paper = _paper_lifecycle_module(tmp_path, monkeypatch, request)
     paper.PAPER_POSITIONS_FILE.write_text(json.dumps(_open_paper_position()), encoding="utf-8")
     monkeypatch.setattr(paper, "_append_jsonl", lambda *args: False)
     monkeypatch.setattr(paper, "_emit_history_event", lambda event: {"ok": True})

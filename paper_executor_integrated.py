@@ -87,6 +87,7 @@ def _paper_state_paths_for_bot(bot: Any):
 def _append_paper_rejection_event(bot: Any, event: str, payload: Dict[str, Any]) -> bool:
     """Keep rejected Falcon epoch diagnostics out of the shared legacy log."""
     bot_key = str(bot or "").strip().upper()
+    log_entry = {"event": event, "payload": payload}
     if bot_key == "FALCON" and _falcon_paper_epoch_selection_present():
         try:
             _positions_path, _seen_path, log_path, epoch_context = (
@@ -97,12 +98,19 @@ def _append_paper_rejection_event(bot: Any, event: str, payload: Dict[str, Any])
             return False
         if epoch_context is None:
             return False
+        log_entry.update(
+            {
+                "bot": "FALCON",
+                "mode": "PAPER",
+                "paper_epoch_id": epoch_context.epoch_id,
+            }
+        )
     elif not bot_key and _falcon_paper_epoch_selection_present():
         # An unowned rejection cannot safely be attributed to the legacy store.
         return False
     else:
         log_path = PAPER_LOG_FILE
-    return _append_jsonl(log_path, {"event": event, "payload": payload})
+    return _append_jsonl(log_path, log_entry)
 
 
 def _falcon_paper_epoch_selection_present() -> bool:
@@ -381,6 +389,47 @@ def _paper_state_shape_is_valid(
             numeric_value = _safe_float(position.get(field))
             if numeric_value is None or numeric_value <= 0:
                 return False
+        if epoch_id is not None:
+            fill = position.get("simulated_fill")
+            entry = _safe_float(position.get("entry"))
+            requested_qty = _safe_float(position.get("requested_qty"))
+            fill_price = (
+                _safe_float(fill.get("price")) if isinstance(fill, dict) else None
+            )
+            fill_requested_qty = (
+                _safe_float(fill.get("requested_quantity"))
+                if isinstance(fill, dict)
+                else None
+            )
+            fill_qty = (
+                _safe_float(fill.get("filled_quantity"))
+                if isinstance(fill, dict)
+                else None
+            )
+            opened_at = position.get("opened_at")
+            if (
+                not isinstance(fill, dict)
+                or fill.get("status") != "SIMULATED_FULL"
+                or fill.get("source") != "PAPER_SIMULATED_ENTRY_PRICE"
+                or fill.get("exchange_order_sent") is not False
+                or entry is None
+                or requested_qty is None
+                or requested_qty <= 0
+                or fill_price is None
+                or not math.isclose(fill_price, entry, rel_tol=1e-12, abs_tol=1e-12)
+                or fill_requested_qty is None
+                or not math.isclose(
+                    fill_requested_qty, requested_qty, rel_tol=1e-12, abs_tol=1e-12
+                )
+                or fill_qty is None
+                or not math.isclose(
+                    fill_qty, requested_qty, rel_tol=1e-12, abs_tol=1e-12
+                )
+                or not isinstance(opened_at, str)
+                or not opened_at.strip()
+                or fill.get("filled_at") != opened_at
+            ):
+                return False
         position_keys.append(key)
     if len(position_keys) != len(set(position_keys)):
         return False
@@ -400,6 +449,377 @@ def _paper_state_shape_is_valid(
         )
         for key, value in seen.items()
     )
+
+
+def _paper_json_values_match_exactly(left, right):
+    """Compare persisted JSON values without Python's bool/int coercion."""
+    try:
+        return json.dumps(
+            left,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ) == json.dumps(
+            right,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _falcon_paper_epoch_lifecycle_storage_state(context, positions):
+    """Validate isolated lifecycle events and any durable, unflushed outbox."""
+    try:
+        lifecycle_path = context.state_path("lifecycle_log")
+        if not _paper_file_access_verified(lifecycle_path):
+            return {
+                "ready": False,
+                "status": "PAPER_DATA_MOUNT_NOT_VERIFIED",
+                "pending_count": None,
+            }
+        if not paper_file_exists(lifecycle_path):
+            return {
+                "ready": False,
+                "status": "FALCON_PAPER_EPOCH_LIFECYCLE_LOG_MISSING",
+                "pending_count": None,
+            }
+
+        lifecycle_text = read_paper_text(
+            lifecycle_path, encoding="utf-8", max_bytes=16 * 1024 * 1024
+        )
+        lifecycle_events = {}
+        for line in lifecycle_text.splitlines():
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            if (
+                not isinstance(event, dict)
+                or not isinstance(event.get("event_id"), str)
+                or not event["event_id"].strip()
+                or str(event.get("bot") or "").strip().upper() != "FALCON"
+                or str(event.get("mode") or "").strip().upper() != "PAPER"
+                or event.get("paper_epoch_id") != context.epoch_id
+                or not str(event.get("trade_id") or "").strip()
+                or event["event_id"] in lifecycle_events
+            ):
+                raise ValueError("FALCON_PAPER_EPOCH_LIFECYCLE_LOG_OWNERSHIP_INVALID")
+            lifecycle_events[event["event_id"]] = event
+
+        pending_event_ids = set()
+        pending_count = 0
+        for position in positions:
+            pending = position.get("_lifecycle_pending_events", [])
+            if not isinstance(pending, list):
+                raise ValueError("FALCON_PAPER_EPOCH_LIFECYCLE_OUTBOX_INVALID")
+            for event in pending:
+                event_id = event.get("event_id") if isinstance(event, dict) else None
+                if (
+                    not isinstance(event, dict)
+                    or not isinstance(event_id, str)
+                    or not event_id.strip()
+                    or str(event.get("bot") or "").strip().upper() != "FALCON"
+                    or str(event.get("mode") or "").strip().upper() != "PAPER"
+                    or event.get("paper_epoch_id") != context.epoch_id
+                    or str(event.get("trade_id") or "")
+                    != str(position.get("trade_id") or "")
+                    or event_id in pending_event_ids
+                ):
+                    raise ValueError(
+                        "FALCON_PAPER_EPOCH_LIFECYCLE_OUTBOX_OWNERSHIP_INVALID"
+                    )
+                pending_event_ids.add(event_id)
+                pending_count += 1
+                persisted_event = lifecycle_events.get(event_id)
+                if persisted_event is not None and json.dumps(
+                    persisted_event,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ) != json.dumps(
+                    event,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ):
+                    raise ValueError("FALCON_PAPER_EPOCH_LIFECYCLE_EVENT_ID_CONFLICT")
+                lifecycle_events[event_id] = event
+
+        positions_by_trade_id = {
+            str(position.get("trade_id") or ""): position
+            for position in positions
+        }
+        if len(positions_by_trade_id) != len(positions):
+            raise ValueError("FALCON_PAPER_EPOCH_POSITION_TRADE_ID_DUPLICATE")
+        lifecycle_by_trade_id = {}
+        event_names = {
+            "PAPER_TP50_HIT",
+            "PAPER_BREAKEVEN_SET",
+            "PAPER_TRADE_CLOSED",
+            "PAPER_PRICE_UPDATED",
+            "PAPER_TRAILING_STOP_SET",
+        }
+        event_types = {
+            "PAPER_TP50_HIT": "TP50_HIT",
+            "PAPER_BREAKEVEN_SET": "BREAKEVEN",
+            "PAPER_TRADE_CLOSED": "TRADE_CLOSED",
+            "PAPER_PRICE_UPDATED": "PAPER_PRICE_UPDATED",
+            "PAPER_TRAILING_STOP_SET": "PAPER_TRAILING_STOP_SET",
+        }
+        for event in lifecycle_events.values():
+            trade_id = str(event.get("trade_id") or "")
+            owner_position = positions_by_trade_id.get(trade_id)
+            paper_event = event.get("paper_event")
+            after = event.get("after")
+            if (
+                owner_position is None
+                or paper_event not in event_names
+                or event.get("event") != event_types[paper_event]
+                or event.get("event_type") != event_types[paper_event]
+                or event.get("raw_event") != paper_event
+                or not isinstance(after, dict)
+                or str(after.get("trade_id") or "") != trade_id
+                or str(after.get("bot") or "").strip().upper() != "FALCON"
+                or str(after.get("mode") or "").strip().upper() != "PAPER"
+                or after.get("paper_epoch_id") != context.epoch_id
+                or not _paper_json_values_match_exactly(
+                    event.get("status"), after.get("status")
+                )
+                or not _paper_json_values_match_exactly(
+                    event.get("tp50_hit"), after.get("tp50_hit")
+                )
+                or not _paper_json_values_match_exactly(
+                    event.get("breakeven"), after.get("breakeven")
+                )
+                or not _paper_json_values_match_exactly(
+                    event.get("symbol"), after.get("symbol")
+                )
+                or not _paper_json_values_match_exactly(
+                    event.get("side"), after.get("side")
+                )
+                or not _paper_json_values_match_exactly(
+                    event.get("entry"), after.get("entry")
+                )
+                or not _paper_json_values_match_exactly(
+                    event.get("sl_current"), after.get("sl_current")
+                )
+                or not _paper_json_values_match_exactly(
+                    event.get("tp50"), after.get("tp50")
+                )
+                or not _paper_json_values_match_exactly(
+                    event.get("last_price"), after.get("last_price")
+                )
+                or not _paper_json_values_match_exactly(
+                    event.get("price"), after.get("last_price")
+                )
+            ):
+                raise ValueError("FALCON_PAPER_EPOCH_LIFECYCLE_EVENT_INVALID")
+            lifecycle_by_trade_id.setdefault(trade_id, []).append(event)
+
+        for trade_id, position in positions_by_trade_id.items():
+            trade_events = lifecycle_by_trade_id.get(trade_id, [])
+            for paper_event, required in (
+                ("PAPER_TP50_HIT", position.get("tp50_hit") is True),
+                ("PAPER_BREAKEVEN_SET", position.get("breakeven") is True),
+                ("PAPER_TRAILING_STOP_SET", position.get("trailing_active") is True),
+                ("PAPER_TRADE_CLOSED", position.get("status") == "CLOSED"),
+            ):
+                matches = [
+                    event
+                    for event in trade_events
+                    if event.get("paper_event") == paper_event
+                ]
+                if required and len(matches) != 1:
+                    raise ValueError(
+                        "FALCON_PAPER_EPOCH_LIFECYCLE_TRANSITION_MISSING_OR_DUPLICATE"
+                    )
+                if not required and matches:
+                    raise ValueError(
+                        "FALCON_PAPER_EPOCH_LIFECYCLE_TRANSITION_STATE_CONFLICT"
+                    )
+            close_events = [
+                event
+                for event in trade_events
+                if event.get("paper_event") == "PAPER_TRADE_CLOSED"
+            ]
+            if close_events:
+                close_event = close_events[0]
+                after = close_event["after"]
+                for field in (
+                    "closed_at",
+                    "closed_epoch",
+                    "exit_price",
+                    "close_reason",
+                    "pnl_pct",
+                    "r_result",
+                ):
+                    if not _paper_json_values_match_exactly(
+                        after.get(field), position.get(field)
+                    ) or not _paper_json_values_match_exactly(
+                        close_event.get(field), position.get(field)
+                    ):
+                        raise ValueError(
+                            "FALCON_PAPER_EPOCH_LIFECYCLE_CLOSE_SNAPSHOT_MISMATCH"
+                        )
+        return {
+            "ready": True,
+            "status": (
+                "FALCON_PAPER_EPOCH_LIFECYCLE_OUTBOX_PENDING"
+                if pending_count
+                else "FALCON_PAPER_EPOCH_LIFECYCLE_STORAGE_READY"
+            ),
+            "pending_count": pending_count,
+        }
+    except Exception as exc:
+        return {
+            "ready": False,
+            "status": f"FALCON_PAPER_EPOCH_LIFECYCLE_STORAGE_INVALID:{type(exc).__name__}",
+            "pending_count": None,
+        }
+
+
+def _falcon_paper_epoch_entry_log_state(context, positions):
+    """Require a durable, epoch-owned opening event for each executor position."""
+    try:
+        log_path = context.state_path("paper_log")
+        if not _paper_file_access_verified(log_path):
+            return {
+                "ready": False,
+                "status": "PAPER_DATA_MOUNT_NOT_VERIFIED",
+                "event_count": None,
+            }
+        if not paper_file_exists(log_path):
+            return {
+                "ready": False,
+                "status": "FALCON_PAPER_EPOCH_ENTRY_LOG_MISSING",
+                "event_count": None,
+            }
+
+        log_text = read_paper_text(
+            log_path, encoding="utf-8", max_bytes=16 * 1024 * 1024
+        )
+        positions_by_trade_id = {}
+        positions_by_idempotency_key = {}
+        for position in positions:
+            if position.get("source") != "PAPER_EXECUTOR_INTEGRATED_V2":
+                continue
+            trade_id = position.get("trade_id")
+            idem = position.get("idempotency_key")
+            if (
+                not isinstance(trade_id, str)
+                or not trade_id.strip()
+                or not isinstance(idem, str)
+                or not idem.strip()
+                or trade_id in positions_by_trade_id
+                or idem in positions_by_idempotency_key
+            ):
+                raise ValueError("FALCON_PAPER_EPOCH_POSITION_IDENTITY_DUPLICATE")
+            positions_by_trade_id[trade_id] = position
+            positions_by_idempotency_key[idem] = position
+
+        opened_by_trade_id = {}
+        opened_by_idempotency_key = {}
+        event_count = 0
+        stable_fields = (
+            "trade_id",
+            "idempotency_key",
+            "bot",
+            "mode",
+            "paper_epoch_id",
+            "symbol",
+            "side",
+            "entry",
+            "sl_initial",
+            "tp50",
+            "requested_qty",
+            "capital_allocated",
+            "simulated_fill",
+            "exchange_executor_called",
+            "real_exchange_order_id",
+        )
+        for line in log_text.splitlines():
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            if (
+                not isinstance(event, dict)
+                or str(event.get("bot") or "").strip().upper() != "FALCON"
+                or str(event.get("mode") or "").strip().upper() != "PAPER"
+                or event.get("paper_epoch_id") != context.epoch_id
+            ):
+                raise ValueError("FALCON_PAPER_EPOCH_ENTRY_LOG_OWNERSHIP_INVALID")
+            event_count += 1
+            if event.get("event") != "PAPER_TRADE_OPENED":
+                continue
+
+            result = event.get("result")
+            logged_position = result.get("position") if isinstance(result, dict) else None
+            trade_id = event.get("trade_id")
+            idem = event.get("idempotency_key")
+            position = positions_by_trade_id.get(trade_id)
+            if (
+                not isinstance(result, dict)
+                or result.get("ok") is not True
+                or result.get("status") != "PAPER_OPENED"
+                or result.get("exchange_executor_called") is not False
+                or result.get("paper_executor_called") is not True
+                or not isinstance(logged_position, dict)
+                or not isinstance(trade_id, str)
+                or not trade_id.strip()
+                or not isinstance(idem, str)
+                or not idem.strip()
+                or trade_id in opened_by_trade_id
+                or idem in opened_by_idempotency_key
+                or position is None
+                or position.get("source") != "PAPER_EXECUTOR_INTEGRATED_V2"
+                or not _paper_json_values_match_exactly(
+                    position.get("idempotency_key"), idem
+                )
+                or any(
+                    not _paper_json_values_match_exactly(
+                        logged_position.get(field), position.get(field)
+                    )
+                    for field in stable_fields
+                )
+                or not _paper_json_values_match_exactly(
+                    result.get("trade_id"), trade_id
+                )
+                or not _paper_json_values_match_exactly(
+                    result.get("idempotency_key"), idem
+                )
+            ):
+                raise ValueError("FALCON_PAPER_EPOCH_ENTRY_LOG_EVENT_INVALID")
+            opened_by_trade_id[trade_id] = event
+            opened_by_idempotency_key[idem] = event
+
+        for position in positions:
+            if position.get("source") != "PAPER_EXECUTOR_INTEGRATED_V2":
+                continue
+            trade_id = position.get("trade_id")
+            idem = position.get("idempotency_key")
+            if (
+                trade_id not in opened_by_trade_id
+                or idem not in opened_by_idempotency_key
+                or opened_by_trade_id[trade_id] is not opened_by_idempotency_key[idem]
+            ):
+                raise ValueError("FALCON_PAPER_EPOCH_ENTRY_LOG_EVENT_MISSING")
+
+        return {
+            "ready": True,
+            "status": "FALCON_PAPER_EPOCH_ENTRY_LOG_READY",
+            "event_count": event_count,
+        }
+    except Exception as exc:
+        return {
+            "ready": False,
+            "status": f"FALCON_PAPER_EPOCH_ENTRY_LOG_INVALID:{type(exc).__name__}",
+            "event_count": None,
+        }
 
 
 def _falcon_paper_epoch_runtime_state() -> Dict[str, Any]:
@@ -475,10 +895,26 @@ def _falcon_paper_epoch_runtime_state() -> Dict[str, Any]:
             "ready": False,
             "status": "FALCON_PAPER_EPOCH_RECONCILIATION_REQUIRED",
         }
+    entry_log_state = _falcon_paper_epoch_entry_log_state(context, positions)
+    if entry_log_state.get("ready") is not True:
+        return {
+            "ready": False,
+            "status": entry_log_state.get("status"),
+            "entry_log_ready": False,
+            "entry_log_status": entry_log_state.get("status"),
+            "entry_log_event_count": entry_log_state.get("event_count"),
+        }
+    lifecycle_state = _falcon_paper_epoch_lifecycle_storage_state(context, positions)
     open_positions = [item for item in positions if item.get("status") == "OPEN"]
     return {
         "ready": True,
         "status": "FALCON_PAPER_EPOCH_STATE_READY",
+        "lifecycle_log_ready": lifecycle_state.get("ready") is True,
+        "lifecycle_log_status": lifecycle_state.get("status"),
+        "lifecycle_outbox_pending_count": lifecycle_state.get("pending_count"),
+        "entry_log_ready": True,
+        "entry_log_status": entry_log_state.get("status"),
+        "entry_log_event_count": entry_log_state.get("event_count"),
         "epoch_id": context.epoch_id,
         "positions": positions,
         "open_positions": open_positions,
@@ -838,6 +1274,16 @@ def execute_paper_from_engine(engine_payload: Dict[str, Any]) -> Dict[str, Any]:
 
     idem = normalized["idempotency_key"]
     trade_id = _build_trade_id(plan)
+    opened_at = _now_br()
+    simulated_fill = {
+        "status": "SIMULATED_FULL",
+        "price": normalized["entry"],
+        "requested_quantity": normalized["requested_qty"],
+        "filled_quantity": normalized["requested_qty"],
+        "filled_at": opened_at,
+        "source": "PAPER_SIMULATED_ENTRY_PRICE",
+        "exchange_order_sent": False,
+    }
 
     position = {
         "trade_id": trade_id,
@@ -845,13 +1291,14 @@ def execute_paper_from_engine(engine_payload: Dict[str, Any]) -> Dict[str, Any]:
         "status": "OPEN",
         "mode": "PAPER",
         "source": "PAPER_EXECUTOR_INTEGRATED_V2",
-        "opened_at": _now_br(),
+        "opened_at": opened_at,
         "opened_epoch": time.time(),
         "symbol": normalized["symbol"],
         "side": normalized["side"],
         "bot": normalized["bot"],
         "setup": normalized["setup"],
         "entry": normalized["entry"],
+        "simulated_fill": simulated_fill,
         "sl_initial": normalized["sl"],
         "sl_current": normalized["sl"],
         "tp50": normalized["tp50"],
@@ -970,6 +1417,64 @@ def execute_paper_from_engine(engine_payload: Dict[str, Any]) -> Dict[str, Any]:
                 "paper_executor_called": True,
             }
             return {"ok": False, "payload": result}
+
+        if epoch_context is not None:
+            lifecycle_state = _falcon_paper_epoch_lifecycle_storage_state(
+                epoch_context, positions
+            )
+            lifecycle_ready = lifecycle_state.get("ready") is True
+            pending_count = lifecycle_state.get("pending_count")
+            pending_count_valid = (
+                type(pending_count) is int and pending_count >= 0
+            )
+            if not lifecycle_ready or not pending_count_valid or pending_count != 0:
+                if not lifecycle_ready:
+                    lifecycle_status = lifecycle_state.get("status") or (
+                        "FALCON_PAPER_EPOCH_LIFECYCLE_STORAGE_INVALID"
+                    )
+                elif not pending_count_valid:
+                    lifecycle_status = (
+                        "FALCON_PAPER_EPOCH_LIFECYCLE_STORAGE_INVALID"
+                    )
+                else:
+                    lifecycle_status = (
+                        "FALCON_PAPER_EPOCH_LIFECYCLE_OUTBOX_PENDING"
+                    )
+                result = {
+                    "ok": False,
+                    "status": lifecycle_status,
+                    "reason": "lifecycle/outbox PAPER da epoch não está reconciliado; nova entrada bloqueada",
+                    "version": VERSION,
+                    "generated_at": _now_br(),
+                    "idempotency_key": idem,
+                    "errors": [lifecycle_status],
+                    "warnings": validation["warnings"],
+                    "exchange_executor_called": False,
+                    "paper_executor_called": True,
+                }
+                return {"ok": False, "payload": result}
+
+            entry_log_state = _falcon_paper_epoch_entry_log_state(
+                epoch_context, positions
+            )
+            if entry_log_state.get("ready") is not True:
+                result = {
+                    "ok": False,
+                    "status": entry_log_state.get("status")
+                    or "FALCON_PAPER_EPOCH_ENTRY_LOG_INVALID",
+                    "reason": "log de abertura PAPER da epoch inválido; nova entrada bloqueada",
+                    "version": VERSION,
+                    "generated_at": _now_br(),
+                    "idempotency_key": idem,
+                    "errors": [
+                        entry_log_state.get("status")
+                        or "FALCON_PAPER_EPOCH_ENTRY_LOG_INVALID"
+                    ],
+                    "warnings": validation["warnings"],
+                    "exchange_executor_called": False,
+                    "paper_executor_called": True,
+                }
+                return {"ok": False, "payload": result}
 
         existing_position = next(
             (
@@ -1154,8 +1659,9 @@ def execute_paper_from_engine(engine_payload: Dict[str, Any]) -> Dict[str, Any]:
             "paper_execution_enabled": PAPER_EXECUTION_ENABLED,
         }
 
+        entry_log_persisted = False
         try:
-            _append_jsonl(log_file, {
+            entry_log_persisted = _append_jsonl(log_file, {
                 "event": "PAPER_TRADE_OPENED",
                 "version": VERSION,
                 "generated_at": _now_br(),
@@ -1174,7 +1680,27 @@ def execute_paper_from_engine(engine_payload: Dict[str, Any]) -> Dict[str, Any]:
                 "result": result,
             })
         except Exception:
-            result["warnings"].append("posição PAPER persistida, mas o log de auditoria falhou")
+            entry_log_persisted = False
+
+        if epoch_context is not None and not entry_log_persisted:
+            result.update(
+                {
+                    "ok": False,
+                    "status": "FALCON_PAPER_EPOCH_ENTRY_AUDIT_LOG_FAILED",
+                    "position_persisted": True,
+                    "entry_audit_log_persisted": False,
+                    "errors": ["FALCON_PAPER_EPOCH_ENTRY_AUDIT_LOG_FAILED"],
+                }
+            )
+            result["warnings"].append(
+                "posição PAPER persistida, mas o log de abertura falhou; epoch bloqueada"
+            )
+            return {"ok": False, "payload": result}
+
+        if not entry_log_persisted:
+            result["warnings"].append(
+                "posição PAPER persistida, mas o log de auditoria falhou"
+            )
 
         return {"ok": True, "payload": result}
 
@@ -1351,6 +1877,17 @@ def _paper_integrated_health_locked() -> Dict[str, Any]:
             epoch_runtime_state.get("status")
             or "FALCON_PAPER_EPOCH_STATE_UNAVAILABLE"
         )
+    elif epoch_runtime_state.get("lifecycle_log_ready") is not True:
+        epoch_admission_ready = False
+        epoch_runtime_integration_ready = False
+        epoch_admission_status = (
+            epoch_runtime_state.get("lifecycle_log_status")
+            or "FALCON_PAPER_EPOCH_LIFECYCLE_STORAGE_INVALID"
+        )
+    elif epoch_runtime_state.get("lifecycle_outbox_pending_count") != 0:
+        epoch_admission_ready = False
+        epoch_runtime_integration_ready = False
+        epoch_admission_status = "FALCON_PAPER_EPOCH_LIFECYCLE_OUTBOX_PENDING"
     elif max_open_positions is None or max_open_positions <= 0:
         epoch_admission_ready = False
         epoch_runtime_integration_ready = False
@@ -1381,6 +1918,13 @@ def _paper_integrated_health_locked() -> Dict[str, Any]:
             epoch_runtime_state.get("status")
             or "FALCON_PAPER_EPOCH_STATE_UNAVAILABLE"
         )
+    elif epoch_runtime_state.get("lifecycle_log_ready") is not True:
+        epoch_runtime_integration_status = (
+            epoch_runtime_state.get("lifecycle_log_status")
+            or "FALCON_PAPER_EPOCH_LIFECYCLE_STORAGE_INVALID"
+        )
+    elif epoch_runtime_state.get("lifecycle_outbox_pending_count") != 0:
+        epoch_runtime_integration_status = "FALCON_PAPER_EPOCH_LIFECYCLE_OUTBOX_PENDING"
     elif not epoch_admission_ready:
         epoch_runtime_integration_status = epoch_admission_status
     elif falcon_reconciliation.get("blocked") is True:
@@ -1485,6 +2029,41 @@ def _paper_integrated_health_locked() -> Dict[str, Any]:
         ),
         "falcon_paper_epoch_pending_outcome": (
             epoch_runtime_state.get("pending_outcome_count")
+            if epoch_configured and epoch_runtime_state.get("ready") is True
+            else None
+        ),
+        "falcon_paper_epoch_lifecycle_log_ready": (
+            epoch_runtime_state.get("lifecycle_log_ready")
+            if epoch_configured and epoch_runtime_state.get("ready") is True
+            else None
+        ),
+        "falcon_paper_epoch_lifecycle_log_status": (
+            epoch_runtime_state.get("lifecycle_log_status")
+            if epoch_configured and epoch_runtime_state.get("ready") is True
+            else None
+        ),
+        "falcon_paper_epoch_entry_log_ready": (
+            epoch_runtime_state.get("entry_log_ready")
+            if epoch_configured
+            else None
+        ),
+        "falcon_paper_epoch_entry_log_status": (
+            epoch_runtime_state.get("entry_log_status")
+            or (
+                epoch_runtime_state.get("status")
+                if epoch_configured and epoch_runtime_state.get("ready") is not True
+                else None
+            )
+            if epoch_configured
+            else "NOT_CONFIGURED"
+        ),
+        "falcon_paper_epoch_entry_log_event_count": (
+            epoch_runtime_state.get("entry_log_event_count")
+            if epoch_configured
+            else None
+        ),
+        "falcon_paper_epoch_lifecycle_outbox_pending": (
+            epoch_runtime_state.get("lifecycle_outbox_pending_count")
             if epoch_configured and epoch_runtime_state.get("ready") is True
             else None
         ),
@@ -1621,24 +2200,32 @@ def _read_paper_integrated_log_locked(limit: int = 20) -> Dict[str, Any]:
         }
     if not paper_file_exists(log_path):
         return {
-            "ok": True,
+            "ok": not epoch_configured,
             "status": (
                 "FALCON_PAPER_EPOCH_LOG_MISSING"
                 if epoch_configured
                 else "PAPER_LOG_MISSING"
             ),
             "generated_at": _now_br(),
-            "count": 0,
-            "items": [],
+            "count": 0 if not epoch_configured else None,
+            "items": [] if not epoch_configured else None,
             "falcon_paper_epoch_id": epoch_id,
         }
 
     try:
-        lines = read_paper_text(log_path, encoding="utf-8").splitlines()
+        lines = read_paper_text(
+            log_path,
+            encoding="utf-8",
+            **({"max_bytes": 16 * 1024 * 1024} if epoch_configured else {}),
+        ).splitlines()
     except Exception:
         return {
             "ok": False,
-            "status": "PAPER_LOG_READ_FAILED",
+            "status": (
+                "FALCON_PAPER_EPOCH_LOG_INVALID"
+                if epoch_configured
+                else "PAPER_LOG_READ_FAILED"
+            ),
             "generated_at": _now_br(),
             "count": None,
             "items": None,
