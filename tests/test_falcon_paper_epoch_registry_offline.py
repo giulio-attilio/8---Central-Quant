@@ -820,7 +820,12 @@ def test_active_render_epoch_accepts_exact_runtime_source_commit(
     fake_registry = type(
         "RegistryFixture",
         (),
-        {"FALCON_PAPER_EPOCH_SIGNAL_CANDLE_CUTOFF_MS": 1786281300000},
+        {
+            "FALCON_PAPER_EPOCH_SIGNAL_CANDLE_CUTOFF_MS": 1786281300000,
+            "FALCON_PAPER_EPOCH_SOURCE_COMMIT": EXPECTED_COMMIT,
+            "FALCON_PAPER_EPOCH_LEGACY_LATCH_SHA256": "b" * 64,
+            "FALCON_PAPER_EPOCH_LEGACY_HISTORY_STATUS": "QUARANTINED_UNRECONCILED",
+        },
     )()
     monkeypatch.setattr(
         epoch_registry,

@@ -384,6 +384,13 @@ def _load_falcon_paper_epoch_registry(
     module.FALCON_PAPER_EPOCH_SIGNAL_CANDLE_CUTOFF_MS = manifest[
         "signal_candle_cutoff_ms"
     ]
+    module.FALCON_PAPER_EPOCH_SOURCE_COMMIT = manifest["source_commit"]
+    module.FALCON_PAPER_EPOCH_LEGACY_LATCH_SHA256 = manifest[
+        "legacy_latch_sha256"
+    ]
+    module.FALCON_PAPER_EPOCH_LEGACY_HISTORY_STATUS = manifest[
+        "legacy_history_status"
+    ]
     if require_empty_registry:
         snapshot = module.load_registry_read_only()
         if (
@@ -426,6 +433,9 @@ class FalconPaperEpochContext:
     epoch_dir: Path
     registry: ModuleType
     signal_candle_cutoff_ms: int
+    source_commit: str
+    legacy_latch_sha256: str
+    legacy_history_status: str
 
     def state_path(self, name: str) -> Path:
         filename = EPOCH_STATE_FILES.get(name)
@@ -469,6 +479,13 @@ def load_active_falcon_paper_epoch_context(
         registry=registry,
         signal_candle_cutoff_ms=int(
             registry.FALCON_PAPER_EPOCH_SIGNAL_CANDLE_CUTOFF_MS
+        ),
+        source_commit=str(registry.FALCON_PAPER_EPOCH_SOURCE_COMMIT),
+        legacy_latch_sha256=str(
+            registry.FALCON_PAPER_EPOCH_LEGACY_LATCH_SHA256
+        ),
+        legacy_history_status=str(
+            registry.FALCON_PAPER_EPOCH_LEGACY_HISTORY_STATUS
         ),
     )
 

@@ -104,8 +104,22 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             paths[name].touch(exist_ok=True)
         return SimpleNamespace(
             epoch_id=epoch_id,
+            source_commit="a" * 40,
+            legacy_latch_sha256="b" * 64,
+            legacy_history_status="QUARANTINED_UNRECONCILED",
             state_path=lambda name: paths[name],
         ), paths
+
+    @staticmethod
+    def _epoch_latch_payload(context, *, reconciliation_required=False):
+        return {
+            "version": "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1",
+            "paper_epoch_id": context.epoch_id,
+            "reconciliation_required": reconciliation_required,
+            "legacy_history_status": context.legacy_history_status,
+            "legacy_latch_sha256": context.legacy_latch_sha256,
+            "source_commit": context.source_commit,
+        }
 
     @staticmethod
     def _position(bot, idem, status="OPEN", epoch_id=None):
@@ -442,6 +456,9 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                     "version": "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1",
                     "paper_epoch_id": context.epoch_id,
                     "reconciliation_required": False,
+                    "legacy_history_status": context.legacy_history_status,
+                    "legacy_latch_sha256": context.legacy_latch_sha256,
+                    "source_commit": context.source_commit,
                 }
             ),
             encoding="utf-8",
@@ -507,6 +524,9 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                     "version": "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1",
                     "paper_epoch_id": context.epoch_id,
                     "reconciliation_required": False,
+                    "legacy_history_status": context.legacy_history_status,
+                    "legacy_latch_sha256": context.legacy_latch_sha256,
+                    "source_commit": context.source_commit,
                 }
             ),
             encoding="utf-8",
@@ -693,6 +713,9 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                     "version": "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1",
                     "paper_epoch_id": context.epoch_id,
                     "reconciliation_required": False,
+                    "legacy_history_status": context.legacy_history_status,
+                    "legacy_latch_sha256": context.legacy_latch_sha256,
+                    "source_commit": context.source_commit,
                 }
             ),
             encoding="utf-8",
@@ -762,6 +785,9 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                     "version": "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1",
                     "paper_epoch_id": context.epoch_id,
                     "reconciliation_required": False,
+                    "legacy_history_status": context.legacy_history_status,
+                    "legacy_latch_sha256": context.legacy_latch_sha256,
+                    "source_commit": context.source_commit,
                 }
             ),
             encoding="utf-8",
@@ -918,6 +944,9 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                     "version": "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1",
                     "paper_epoch_id": context.epoch_id,
                     "reconciliation_required": False,
+                    "legacy_history_status": context.legacy_history_status,
+                    "legacy_latch_sha256": context.legacy_latch_sha256,
+                    "source_commit": context.source_commit,
                 }
             ),
             encoding="utf-8",
@@ -962,6 +991,9 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                     "version": "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1",
                     "paper_epoch_id": context.epoch_id,
                     "reconciliation_required": False,
+                    "legacy_history_status": context.legacy_history_status,
+                    "legacy_latch_sha256": context.legacy_latch_sha256,
+                    "source_commit": context.source_commit,
                 }
             ),
             encoding="utf-8",
@@ -1026,6 +1058,9 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                 "version": "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1",
                 "paper_epoch_id": context.epoch_id,
                 "reconciliation_required": False,
+                "legacy_history_status": context.legacy_history_status,
+                "legacy_latch_sha256": context.legacy_latch_sha256,
+                "source_commit": context.source_commit,
             }),
             encoding="utf-8",
         )
@@ -1182,6 +1217,9 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                     "version": "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1",
                     "paper_epoch_id": context.epoch_id,
                     "reconciliation_required": False,
+                    "legacy_history_status": context.legacy_history_status,
+                    "legacy_latch_sha256": context.legacy_latch_sha256,
+                    "source_commit": context.source_commit,
                 }
             ),
             encoding="utf-8",
@@ -1221,13 +1259,9 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         ):
             missing = paper_executor._falcon_paper_epoch_runtime_state()
             paths["reconciliation_latch"].write_text(
-                json.dumps(
-                    {
-                        "version": "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1",
-                        "paper_epoch_id": context.epoch_id,
-                        "reconciliation_required": True,
-                    }
-                ),
+                json.dumps(self._epoch_latch_payload(
+                    context, reconciliation_required=True
+                )),
                 encoding="utf-8",
             )
             required = paper_executor._falcon_paper_epoch_runtime_state()
@@ -1236,6 +1270,31 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         self.assertEqual(missing["status"], "FALCON_PAPER_EPOCH_LATCH_MISSING")
         self.assertFalse(required["ready"])
         self.assertEqual(required["status"], "FALCON_PAPER_EPOCH_RECONCILIATION_REQUIRED")
+
+    def test_epoch_persistence_health_rejects_changed_legacy_attestations(self):
+        context, paths = self._configure_epoch_fixture()
+        paths["paper_positions"].write_text("[]", encoding="utf-8")
+        paths["paper_seen"].write_text("{}", encoding="utf-8")
+        with mock.patch.object(
+            paper_executor,
+            "_paper_file_access_verified",
+            side_effect=lambda path: Path(path).resolve().is_relative_to(self.root.resolve()),
+        ):
+            for key, value in (
+                ("legacy_history_status", "RECONCILED"),
+                ("legacy_latch_sha256", "c" * 64),
+                ("source_commit", "d" * 40),
+            ):
+                payload = self._epoch_latch_payload(context)
+                payload[key] = value
+                paths["reconciliation_latch"].write_text(
+                    json.dumps(payload), encoding="utf-8"
+                )
+                state = paper_executor._falcon_paper_epoch_runtime_state()
+                self.assertFalse(state["ready"], key)
+                self.assertEqual(
+                    state["status"], "FALCON_PAPER_EPOCH_LATCH_INVALID", key
+                )
 
     def test_epoch_log_reads_only_isolated_epoch_log(self):
         context, paths = self._configure_epoch_fixture()
@@ -1614,6 +1673,9 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                 "version": "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1",
                 "paper_epoch_id": epoch_id,
                 "reconciliation_required": False,
+                "legacy_history_status": "QUARANTINED_UNRECONCILED",
+                "legacy_latch_sha256": manifest["legacy_latch_sha256"],
+                "source_commit": source_commit,
             }),
             encoding="utf-8",
         )
@@ -3613,6 +3675,9 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                     "version": "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1",
                     "paper_epoch_id": context.epoch_id,
                     "reconciliation_required": False,
+                    "legacy_history_status": context.legacy_history_status,
+                    "legacy_latch_sha256": context.legacy_latch_sha256,
+                    "source_commit": context.source_commit,
                 }
             ),
             encoding="utf-8",

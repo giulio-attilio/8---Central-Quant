@@ -887,6 +887,10 @@ def _falcon_paper_epoch_runtime_state() -> Dict[str, Any]:
         not isinstance(latch, dict)
         or latch.get("version") != "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1"
         or latch.get("paper_epoch_id") != context.epoch_id
+        or latch.get("legacy_history_status")
+        != context.legacy_history_status
+        or latch.get("legacy_latch_sha256") != context.legacy_latch_sha256
+        or latch.get("source_commit") != context.source_commit
         or type(latch.get("reconciliation_required")) is not bool
     ):
         return {"ready": False, "status": "FALCON_PAPER_EPOCH_LATCH_INVALID"}
