@@ -1,7 +1,7 @@
 """Run the existing Falcon safety regressions without external access.
 
 Usage: python3 -I tests/run_falcon_pilot_minimal_offline.py
-       [--upstash-sdk-contract|--account-client-order-authority|--live-position-risk-gate|--position-snapshot-reuse|--paper-registry-source-preview|--paper-registry-source-capture|--falcon-telegram-command-auth|--telegram-command-auth|--central-telegram-command-auth|--history-memory-state-io|--history-render-rewrite-guard|--lifecycle-shadow-bridge-storage-guard|--central-runtime-lock-guard|--paper-main-storage-guard|--data-status-lock-guard|--arb-tail-storage-guard|--policy-storage-guard|--journal-learning-storage-guard|--memory-profiler-storage-guard|--paper-integrated-disk-guard-no-flask|--paper-seen-ledger-missing|--paper-executor-idempotency|--predator-daily-summary-storage-guard|--market-data-throttle|--personal-lifecycle-completeness|--personal-lifecycle-no-ccxt|--falcon-signal-identity|--falcon-paper-epoch|--falcon-paper-epoch-staging|--falcon-paper-epoch-integration|--falcon-epoch-lifecycle-outbox|--falcon-management-safety|--falcon-events-redis|--personal-http-auth|--risk-registry-epoch-check]
+       [--upstash-sdk-contract|--account-client-order-authority|--live-position-risk-gate|--position-snapshot-reuse|--paper-registry-source-preview|--paper-registry-source-capture|--falcon-telegram-command-auth|--telegram-command-auth|--central-telegram-command-auth|--history-memory-state-io|--history-render-rewrite-guard|--lifecycle-shadow-bridge-storage-guard|--central-runtime-lock-guard|--paper-main-storage-guard|--data-status-lock-guard|--arb-tail-storage-guard|--policy-storage-guard|--journal-learning-storage-guard|--memory-profiler-storage-guard|--paper-integrated-disk-guard-no-flask|--paper-seen-ledger-missing|--paper-executor-idempotency|--predator-daily-summary-storage-guard|--market-data-throttle|--personal-lifecycle-completeness|--personal-lifecycle-no-ccxt|--falcon-signal-identity|--falcon-paper-epoch|--falcon-paper-epoch-staging|--falcon-paper-epoch-integration|--falcon-epoch-lifecycle-outbox|--falcon-management-safety|--falcon-events-redis|--personal-http-auth|--risk-registry-epoch-check|--decision-timeline-tail-reader|--c3-source-anchor]
 Some tests import main.py, so runtime auto-start is disabled before collection.
 Pytest is loaded only after network, subprocess and .env-file access are denied.
 """
@@ -18,6 +18,11 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
+
+
+if sys.argv[1:] in (["-h"], ["--help"]):
+    print(__doc__.strip())
+    raise SystemExit(0)
 
 
 class OfflineBoundaryViolation(BaseException):
@@ -199,6 +204,10 @@ if __name__ == "__main__":
         )
     elif sys.argv[1:] == ["--c3-local-lock-identity"]:
         cases = ("test_main_c3_writer_scope_structure_offline.py",)
+    elif sys.argv[1:] == ["--c3-source-anchor"]:
+        cases = (
+            "test_trade_registry_closed_identity_conflict_repair_runtime_writer_source_anchor_v1.py",
+        )
     elif sys.argv[1:] == ["--registry-atomic-storage"]:
         cases = ("test_trade_registry_atomic_durable_write_v1.py",)
     elif sys.argv[1:] == ["--registry-sync"]:
@@ -359,6 +368,8 @@ if __name__ == "__main__":
         cases = ("test_trading_mode_defaults_fail_closed_v1.py",)
     elif sys.argv[1:] == ["--falcon-signal-identity"]:
         cases = ("test_falcon_signal_identity_v2_7a_1.py",)
+    elif sys.argv[1:] == ["--decision-timeline-tail-reader"]:
+        cases = ("test_decision_timeline_bounded_physical_tail_reader_v1.py",)
     elif sys.argv[1:] == ["--falcon-paper-epoch"]:
         cases = (
             "test_falcon_paper_epoch_activation_offline.py",
@@ -366,6 +377,7 @@ if __name__ == "__main__":
             "test_falcon_paper_epoch_sizing_offline.py",
             "test_falcon_paper_epoch_staging_offline.py",
             "test_main_falcon_paper_epoch_exposure_isolation_offline.py",
+            "test_main_falcon_paper_epoch_adaptive_isolation_offline.py",
             "test_execution_engine_paper_http_preview_contract_offline.py",
         )
     elif sys.argv[1:] == ["--falcon-paper-epoch-integration"]:
@@ -376,6 +388,7 @@ if __name__ == "__main__":
         filters = [
             "-k",
             "falcon_epoch_scanner or epoch_manager_uses_only_integrated_ledger "
+            "or epoch_manager_keeps_projection_latch "
             "or epoch_manager_fails_closed_on_invalid_owner_or_epoch "
             "or management_loop_routes_epoch_cycles_without_legacy_redis "
             "or falcon_epoch_executor_simulated_stop_outcome_round_trip_isolated",
@@ -592,12 +605,15 @@ if __name__ == "__main__":
         filters = []
     elif sys.argv[1:] == ["--falcon-signal-identity"]:
         filters = []
+    elif sys.argv[1:] == ["--decision-timeline-tail-reader"]:
+        filters = []
     elif sys.argv[1:] == ["--falcon-paper-epoch"]:
         filters = []
     elif sys.argv[1:] == ["--falcon-paper-epoch-integration"]:
         filters = [
             "-k",
             "falcon_epoch_scanner or epoch_manager_uses_only_integrated_ledger "
+            "or epoch_manager_keeps_projection_latch "
             "or epoch_manager_fails_closed_on_invalid_owner_or_epoch "
             "or management_loop_routes_epoch_cycles_without_legacy_redis "
             "or falcon_epoch_executor_simulated_stop_outcome_round_trip_isolated",

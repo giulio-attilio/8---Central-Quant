@@ -56,10 +56,11 @@ def _load_functions(namespace: dict) -> None:
 
 
 class FakeRedisBandwidth:
-    def __init__(self, raw=None, *, get_error=None, set_error=None):
+    def __init__(self, raw=None, *, get_error=None, set_error=None, set_result=True):
         self.raw = raw
         self.get_error = get_error
         self.set_error = set_error
+        self.set_result = set_result
         self.get_calls = []
         self.set_calls = []
 
@@ -73,12 +74,23 @@ class FakeRedisBandwidth:
         self.set_calls.append((client, key, value, caller))
         if self.set_error is not None:
             raise self.set_error
-        self.raw = value
-        return True
+        if self.set_result not in (None, False):
+            self.raw = value
+        return self.set_result
 
 
-def _runtime(raw=None, *, max_count=5000, max_bytes=4 * 1024 * 1024, get_error=None, set_error=None):
-    fake = FakeRedisBandwidth(raw, get_error=get_error, set_error=set_error)
+def _runtime(
+    raw=None,
+    *,
+    max_count=5000,
+    max_bytes=4 * 1024 * 1024,
+    get_error=None,
+    set_error=None,
+    set_result=True,
+):
+    fake = FakeRedisBandwidth(
+        raw, get_error=get_error, set_error=set_error, set_result=set_result
+    )
     health = {
         "last_warning": None,
         "events_persist_status": "NOT_ATTEMPTED",
@@ -217,6 +229,22 @@ def test_get_and_set_failures_preserve_remote_history():
     assert fake.raw == raw
     assert namespace["HEALTH"]["events_persist_status"] == "SET_FAILED"
     assert namespace["HEALTH"]["events_persist_last_error"] == "RuntimeError:MAX_REQUEST_SIZE_EXCEEDED"
+
+
+def test_unacknowledged_set_result_fails_closed_and_preserves_remote_history():
+    for set_result in (None, False):
+        raw = json.dumps([{"id": "preserved"}])
+        namespace, fake = _runtime(raw, set_result=set_result)
+
+        assert namespace["redis_list_append"](
+            "falcon:events", {"id": "new"}
+        ) is False
+        assert fake.raw == raw
+        assert len(fake.set_calls) == 1
+        assert namespace["HEALTH"]["events_persist_status"] == "SET_FAILED"
+        assert namespace["HEALTH"]["events_persist_last_error"] == (
+            "SET_NOT_ACKNOWLEDGED"
+        )
 
 
 def test_other_falcon_histories_keep_generic_count_bounded_path():
@@ -440,10 +468,34 @@ def test_record_event_stamps_active_epoch_and_blocks_conflicting_epoch_id():
         {"execution_mode": "PAPER"},
         {"paper_epoch_id": "e2"},
     )
-    assert mismatched["paper_epoch_id"] == "e2"
+    assert mismatched is None
     assert len(captured) == 1
     assert namespace["HEALTH"]["falcon_paper_epoch_routing_status"] == (
         "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
+    )
+
+
+def test_record_event_rejects_missing_epoch_context_fail_closed():
+    namespace, _fake = _runtime("[]")
+    captured = []
+    namespace.update(
+        {
+            "FALCON_PAPER_EPOCH_CONFIGURED": True,
+            "FALCON_PAPER_EPOCH_CONTEXT": None,
+            "FALCON_PAPER_EPOCH_EVENTS_KEY": None,
+            "redis_list_append": lambda key, event: captured.append((key, event)) or True,
+        }
+    )
+
+    result = namespace["record_event"](
+        "SIGNAL",
+        {"execution_mode": "PAPER"},
+    )
+
+    assert result is None
+    assert captured == []
+    assert namespace["HEALTH"]["falcon_paper_epoch_routing_status"] == (
+        "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID"
     )
 
 

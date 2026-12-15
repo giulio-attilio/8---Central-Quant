@@ -326,6 +326,29 @@ def _falcon_paper_epoch_manager_gate() -> Dict[str, Any]:
             )
             or "FALCON_PAPER_EPOCH_RUNTIME_INTEGRATION_INCOMPLETE",
         }
+    completed_monotonic = falcon_health.get(
+        "falcon_paper_epoch_manager_cycle_completed_monotonic"
+    )
+    max_age_seconds = falcon_health.get(
+        "falcon_paper_epoch_manager_cycle_max_age_seconds"
+    )
+    if (
+        type(completed_monotonic) not in (int, float)
+        or not math.isfinite(completed_monotonic)
+        or type(max_age_seconds) not in (int, float)
+        or not math.isfinite(max_age_seconds)
+        or max_age_seconds <= 0
+    ):
+        return {
+            "ready": False,
+            "status": "FALCON_PAPER_EPOCH_MANAGER_HEARTBEAT_UNAVAILABLE",
+        }
+    manager_age_seconds = time.monotonic() - completed_monotonic
+    if manager_age_seconds < 0 or manager_age_seconds > max_age_seconds:
+        return {
+            "ready": False,
+            "status": "FALCON_PAPER_EPOCH_MANAGER_STALE",
+        }
     return {
         "ready": True,
         "status": falcon_health.get("falcon_paper_epoch_manager_status")
@@ -822,7 +845,9 @@ def _falcon_paper_epoch_entry_log_state(context, positions):
         }
 
 
-def _falcon_paper_epoch_runtime_state() -> Dict[str, Any]:
+def _falcon_paper_epoch_runtime_state(
+    *, allow_projection_latch_for_management: bool = False
+) -> Dict[str, Any]:
     """Read and validate only the selected Falcon epoch's admission state.
 
     The legacy latch is bound and quarantined by the validated epoch manifest;
@@ -894,11 +919,24 @@ def _falcon_paper_epoch_runtime_state() -> Dict[str, Any]:
         or type(latch.get("reconciliation_required")) is not bool
     ):
         return {"ready": False, "status": "FALCON_PAPER_EPOCH_LATCH_INVALID"}
+    management_only = False
     if latch["reconciliation_required"] is True:
-        return {
-            "ready": False,
-            "status": "FALCON_PAPER_EPOCH_RECONCILIATION_REQUIRED",
+        projection_failure_reasons = {
+            "FALCON_EPOCH_EVENT_HISTORY_WRITE_FAILED",
+            "FALCON_EPOCH_SIGNAL_HISTORY_WRITE_FAILED",
         }
+        if not (
+            allow_projection_latch_for_management is True
+            and latch.get("reason") in projection_failure_reasons
+        ):
+            return {
+                "ready": False,
+                "status": "FALCON_PAPER_EPOCH_RECONCILIATION_REQUIRED",
+            }
+        # These failures affect only derived Redis projections. Permit the
+        # position manager to continue existing epoch-owned lifecycle work,
+        # but keep admission and the normal health/state readers blocked.
+        management_only = True
     entry_log_state = _falcon_paper_epoch_entry_log_state(context, positions)
     if entry_log_state.get("ready") is not True:
         return {
@@ -912,7 +950,13 @@ def _falcon_paper_epoch_runtime_state() -> Dict[str, Any]:
     open_positions = [item for item in positions if item.get("status") == "OPEN"]
     return {
         "ready": True,
-        "status": "FALCON_PAPER_EPOCH_STATE_READY",
+        "status": (
+            "FALCON_PAPER_EPOCH_MANAGEMENT_ONLY_RECONCILIATION_REQUIRED"
+            if management_only
+            else "FALCON_PAPER_EPOCH_STATE_READY"
+        ),
+        "management_only": management_only,
+        "reconciliation_required": management_only,
         "lifecycle_log_ready": lifecycle_state.get("ready") is True,
         "lifecycle_log_status": lifecycle_state.get("status"),
         "lifecycle_outbox_pending_count": lifecycle_state.get("pending_count"),
@@ -984,6 +1028,48 @@ def get_falcon_paper_epoch_state() -> Dict[str, Any]:
             "pending_outcome": state["pending_outcome_count"],
             "source": "falcon_paper_epoch_ledger",
         }
+
+
+def get_falcon_paper_epoch_management_state() -> Dict[str, Any]:
+    """Read safe existing positions for management without reopening admission.
+
+    Only a valid epoch ledger with a matching durable entry log and one of the
+    explicit derived-Redis projection latch reasons may use this path. Unknown,
+    malformed, or position-persistence latches remain unavailable.
+    """
+    with _PAPER_EXECUTION_LOCK:
+        state = _falcon_paper_epoch_runtime_state(
+            allow_projection_latch_for_management=True
+        )
+    if state.get("ready") is not True:
+        return {
+            "ok": False,
+            "status": state.get("status") or "FALCON_PAPER_EPOCH_STATE_UNAVAILABLE",
+            "generated_at": _now_br(),
+            "falcon_paper_epoch_id": state.get("epoch_id"),
+            "positions": None,
+            "pending_outcome": None,
+        }
+    return {
+        "ok": True,
+        "status": state["status"],
+        "generated_at": _now_br(),
+        "data_mount_verified": True,
+        "falcon_paper_epoch_persistence_state_ready": True,
+        "falcon_paper_epoch_persistence_state_status": state["status"],
+        "falcon_paper_epoch_id": state["epoch_id"],
+        "positions": state["open_positions"],
+        "pending_outcome": state["pending_outcome_count"],
+        "falcon_paper_epoch_pending_outcome": state["pending_outcome_count"],
+        "falcon_paper_epoch_lifecycle_log_ready": state["lifecycle_log_ready"],
+        "falcon_paper_epoch_lifecycle_log_status": state["lifecycle_log_status"],
+        "falcon_paper_epoch_lifecycle_outbox_pending": state[
+            "lifecycle_outbox_pending_count"
+        ],
+        "falcon_paper_epoch_management_only": state.get("management_only") is True,
+        "falcon_paper_epoch_admission_ready": state.get("management_only") is not True,
+        "source": "validated_epoch_management_ledger",
+    }
 
 
 def _write_json(path: Path, payload: Any) -> bool:

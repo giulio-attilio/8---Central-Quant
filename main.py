@@ -30386,9 +30386,13 @@ def _awe_estimate_module_stats_from_outcomes(records):
     return stats
 
 
-def _awe_recommend_weights(state=None):
+def _awe_recommend_weights(state=None, outcome_records=None):
     state = state or _awe_load_state()
-    records = _awe_extract_outcome_records()
+    records = (
+        _awe_extract_outcome_records()
+        if outcome_records is None
+        else list(outcome_records)
+    )
     inferred_stats = _awe_estimate_module_stats_from_outcomes(records)
 
     table = []
@@ -30479,8 +30483,18 @@ def _awe_score_with_weights(decision_payload, adaptive_weights):
 def build_adaptive_weight_engine_v1(capital=10000.0, bot=None, symbol=None, side=None, entry=None, stop=None, setup=None, leverage=None, mode=None, intended_live=None, persist=False):
     global ADAPTIVE_WEIGHT_ENGINE_V1_CACHE
     capital = _awe_safe_float(capital, 10000.0)
-    state = _awe_load_state()
-    recommendation = _awe_recommend_weights(state)
+    falcon_epoch_isolated = (
+        str(bot or "").strip().upper() == "FALCON"
+        and _falcon_paper_epoch_selected()
+    )
+    # Historical/global adaptive observations are not evidence for an isolated
+    # Falcon epoch. Apply this even if mode is omitted or differs from PAPER;
+    # never persist its baseline weights over shared legacy adaptive state.
+    state = _awe_default_state() if falcon_epoch_isolated else _awe_load_state()
+    recommendation = _awe_recommend_weights(
+        state,
+        outcome_records=[] if falcon_epoch_isolated else None,
+    )
     adaptive_weights = recommendation.get("weights") or dict(DECISION_SCORE_ENGINE_V1_WEIGHTS)
 
     decision_payload = build_decision_score_engine_v1(
@@ -30532,6 +30546,7 @@ def build_adaptive_weight_engine_v1(capital=10000.0, bot=None, symbol=None, side
         "inputs": decision_payload.get("inputs") or {},
         "evidence_quality": evidence_quality,
         "outcome_records_detected": recommendation.get("outcome_records_detected"),
+        "legacy_adaptive_history_isolated": falcon_epoch_isolated,
         "min_observations_required": ADAPTIVE_WEIGHT_ENGINE_V1_MIN_OBSERVATIONS,
         "base_decision_score_version": decision_payload.get("version"),
         "base_decision_score": decision_payload.get("decision_score"),
@@ -30562,7 +30577,7 @@ def build_adaptive_weight_engine_v1(capital=10000.0, bot=None, symbol=None, side
             "Preparado para futura calibração automática de pesos por acerto/erro dos módulos.",
         ],
     }
-    if persist:
+    if persist and not falcon_epoch_isolated:
         new_state = _awe_load_state()
         for item in recommendation.get("table") or []:
             module = item.get("module")
@@ -30586,6 +30601,9 @@ def build_adaptive_weight_engine_v1(capital=10000.0, bot=None, symbol=None, side
             "evidence_quality": payload.get("evidence_quality"),
         }
         payload["state_saved"] = _awe_save_state(new_state)
+    elif persist:
+        payload["state_saved"] = False
+        payload["persistence_skipped_reason"] = "FALCON_PAPER_EPOCH_ISOLATION"
     else:
         payload["state_saved"] = False
 

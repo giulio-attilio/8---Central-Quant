@@ -1205,7 +1205,19 @@ def _evaluate_closed_paper_trades_locked(
         # A position-only marker can result from a prior partial write; allow a
         # retry to rebuild stats instead of treating that partial state as done.
         already_evaluated = evaluation_state.get("status") == "ALREADY_EVALUATED"
-        if already_evaluated and not force:
+        if already_evaluated and force:
+            # ``force`` must not silently count an already-aggregated close
+            # twice. A corrected historical outcome needs an explicit ledger
+            # rebuild, not a second append into the existing aggregates.
+            return {
+                "ok": False,
+                "status": "OUTCOME_FORCE_REQUIRES_REBUILD",
+                "trade_id": trade_id,
+                "closed_execution_key": identity.get("canonical_key"),
+                "generated_at": _now_br(),
+                "version": VERSION,
+            }
+        if already_evaluated:
             skipped.append(
                 {
                     "trade_id": trade_id,

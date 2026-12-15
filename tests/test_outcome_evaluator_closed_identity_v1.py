@@ -833,6 +833,25 @@ def test_stats_write_failure_is_reported_and_retry_repairs_partial_evaluation(
     assert evaluator.evaluate_closed_paper_trades()["evaluated_count"] == 0
 
 
+def test_force_does_not_double_count_completed_outcome(evaluator):
+    _write_positions(evaluator, [_closed(lifecycle_id="LC-FORCE-ONCE")])
+
+    first = evaluator.evaluate_closed_paper_trades()
+    assert first["ok"] is True
+    assert first["stats"]["global"]["trades"] == 1
+    positions_before = evaluator.PAPER_POSITIONS_FILE.read_bytes()
+    stats_before = evaluator.OUTCOME_STATS_FILE.read_bytes()
+    log_before = evaluator.OUTCOME_LOG_FILE.read_bytes()
+
+    forced = evaluator.evaluate_closed_paper_trades(force=True)
+
+    assert forced["ok"] is False
+    assert forced["status"] == "OUTCOME_FORCE_REQUIRES_REBUILD"
+    assert evaluator.PAPER_POSITIONS_FILE.read_bytes() == positions_before
+    assert evaluator.OUTCOME_STATS_FILE.read_bytes() == stats_before
+    assert evaluator.OUTCOME_LOG_FILE.read_bytes() == log_before
+
+
 def test_positions_write_failure_is_not_reported_as_success(evaluator, monkeypatch):
     _write_positions(evaluator, [_closed(lifecycle_id="LC-POSITIONS-FAIL")])
     monkeypatch.setattr(evaluator, "_write_json", lambda _path, _payload: False)

@@ -65,6 +65,8 @@ def _load_functions(names: tuple[str, ...], globals_dict: dict) -> dict:
         selected.append(definitions[-1])
     module = ast.Module(body=sorted(selected, key=lambda node: node.lineno), type_ignores=[])
     namespace = dict(globals_dict)
+    if "_falcon_manage_paper_epoch_cycle" in names:
+        namespace.setdefault("time", real_time)
     if "management_loop" in names:
         namespace.setdefault("position_mutation_lock", threading.RLock())
     exec(compile(module, str(FALCON_SOURCE), "exec"), namespace)
@@ -517,7 +519,7 @@ def test_falcon_epoch_scanner_sends_validated_paper_plan_only_to_integrated_exec
             "redis_list_append": lambda key, item: (
                 calls["signals"].append((key, item)) or True
             ),
-            "record_event": lambda *args: calls["events"].append(args),
+            "record_event": lambda *args: calls["events"].append(args) or {},
             "funnel_inc": lambda key: calls.setdefault("funnel", []).append(key),
             "safe_send_telegram": lambda *args, **kwargs: calls["telegram"].append((args, kwargs)),
             "signal_message": lambda _sig: "paper signal",
@@ -541,6 +543,29 @@ def test_falcon_epoch_scanner_sends_validated_paper_plan_only_to_integrated_exec
     assert calls["events"][0][0] == "SIGNAL"
     assert positions == {"paper-trade-1": position}
     assert len(calls["telegram"]) == 1
+
+    latch_calls = []
+    namespace["falcon_persist_paper_persistence_latch"] = (
+        lambda reason, **kwargs: (
+            latch_calls.append((reason, kwargs))
+            or {"ok": True, "status": "LATCH_PERSISTED"}
+        )
+    )
+    namespace["record_event"] = lambda *_args, **_kwargs: None
+    retry_signal = dict(signal)
+    retry_signal.pop("execution_decision", None)
+    failed, failed_decision = namespace[
+        "_falcon_process_paper_entry_serialized"
+    ](retry_signal, {})
+
+    assert failed is False
+    assert failed_decision["status"] == "FALCON_PAPER_EPOCH_EVENT_HISTORY_WRITE_FAILED"
+    assert failed_decision["reconciliation_required"] is True
+    assert latch_calls[0][0] == "FALCON_EPOCH_EVENT_HISTORY_WRITE_FAILED"
+    assert latch_calls[0][1]["signal"] is retry_signal
+    assert namespace["HEALTH"]["falcon_paper_persistence_reconciliation_required"] is True
+    assert len(calls["telegram"]) == 1
+    assert len(calls["funnel"]) == 1
 
 
 def _position(**updates):
@@ -2599,6 +2624,35 @@ def test_management_loop_retains_paper_position_when_close_registry_is_unconfirm
     position_lock.release()
 
 
+def test_epoch_record_event_reports_failed_redis_projection():
+    health = {}
+    namespace = _load_functions(
+        ("record_event",),
+        {
+            "safe_float": _safe_float,
+            "data_hora_sp_str": lambda: "14/12/2026 12:00:00",
+            "FALCON_MODE": "PAPER",
+            "FALCON_PAPER_EPOCH_CONFIGURED": True,
+            "FALCON_PAPER_EPOCH_CONTEXT": SimpleNamespace(epoch_id="epoch-test"),
+            "EVENTS_KEY": "falcon:paper:events",
+            "HEALTH": health,
+            "cq_framework": None,
+            "redis_list_append": lambda *_args, **_kwargs: False,
+        },
+    )
+
+    result = namespace["record_event"](
+        "SIGNAL",
+        {"symbol": "BTCUSDT", "execution_mode": "PAPER", "paper_epoch_id": "epoch-test"},
+    )
+
+    assert result is None
+    assert (
+        health["falcon_paper_epoch_event_projection_status"]
+        == "FALCON_PAPER_EPOCH_EVENT_PROJECTION_FAILED"
+    )
+
+
 def test_epoch_daily_trade_guard_uses_full_durable_ledger_not_redis_projection():
     epoch_id = "epoch-daily-guard"
     redis_reads = []
@@ -2756,17 +2810,17 @@ def test_epoch_manager_uses_only_integrated_ledger_and_passes_management_rules()
             "FALCON_PAPER_EPOCH_CONFIGURED": True,
             "FALCON_PAPER_EPOCH_CONTEXT": SimpleNamespace(epoch_id=epoch_id),
             "HEALTH": {},
-            "paper_integrated_health": lambda: dict(health),
+            "get_falcon_paper_epoch_management_state": lambda: {
+                **health,
+                "ok": True,
+                "falcon_paper_epoch_management_only": False,
+                "positions": [position],
+            },
             "outcome_evaluator_health": lambda: {
                 "falcon_paper_epoch_routing_ready": True,
                 "falcon_paper_epoch_routing_status": "FALCON_PAPER_EPOCH_STATE_READY",
                 "falcon_paper_epoch_id": epoch_id,
                 "falcon_paper_epoch_identity_blocked": 0,
-            },
-            "get_falcon_paper_epoch_positions": lambda: {
-                "ok": True,
-                "positions": [position],
-                "pending_outcome": 0,
             },
             "update_paper_position_price": lifecycle_update,
             "flush_falcon_paper_epoch_lifecycle_events": lambda: {
@@ -2812,6 +2866,89 @@ def test_epoch_manager_uses_only_integrated_ledger_and_passes_management_rules()
     )
 
 
+def test_epoch_manager_keeps_projection_latch_blocked_but_allows_existing_position_management():
+    epoch_id = "falcon-paper-epoch-management-only"
+    lifecycle_calls = []
+    position = {
+        "trade_id": "PAPER-MANAGEMENT-ONLY-1",
+        "symbol": "BTCUSDT",
+        "side": "LONG",
+        "bot": "FALCON",
+        "mode": "PAPER",
+        "paper_epoch_id": epoch_id,
+        "status": "OPEN",
+        "entry": 100.0,
+        "sl_initial": 90.0,
+        "sl_current": 100.0,
+        "tp50": 120.0,
+        "breakeven": True,
+    }
+    management_state = {
+        "ok": True,
+        "data_mount_verified": True,
+        "falcon_paper_epoch_persistence_state_ready": True,
+        "falcon_paper_epoch_persistence_state_status": (
+            "FALCON_PAPER_EPOCH_MANAGEMENT_ONLY_RECONCILIATION_REQUIRED"
+        ),
+        "falcon_paper_epoch_management_only": True,
+        "falcon_paper_epoch_admission_ready": False,
+        "falcon_paper_epoch_lifecycle_log_ready": True,
+        "falcon_paper_epoch_lifecycle_log_status": "FALCON_PAPER_EPOCH_LIFECYCLE_STORAGE_READY",
+        "falcon_paper_epoch_lifecycle_outbox_pending": 0,
+        "falcon_paper_epoch_id": epoch_id,
+        "positions": [position],
+        "pending_outcome": 0,
+    }
+    namespace = _load_functions(
+        ("_falcon_manage_paper_epoch_cycle",),
+        {
+            "FALCON_PAPER_EPOCH_CONFIGURED": True,
+            "FALCON_PAPER_EPOCH_CONTEXT": SimpleNamespace(epoch_id=epoch_id),
+            "HEALTH": {},
+            "get_falcon_paper_epoch_management_state": lambda: dict(management_state),
+            "update_paper_position_price": lambda **kwargs: (
+                lifecycle_calls.append(kwargs)
+                or {"ok": True, "status": "PAPER_LIFECYCLE_UPDATED"}
+            ),
+            "safe_fetch_price": lambda _symbol: 105.0,
+            "flush_falcon_paper_epoch_lifecycle_events": lambda: {
+                "ok": True,
+                "status": "FALCON_PAPER_EPOCH_LIFECYCLE_OUTBOX_EMPTY",
+            },
+            "safe_float": _safe_float,
+            "r_for_side": lambda side, entry, stop, price: (
+                (price - entry) / abs(entry - stop)
+                if side == "LONG"
+                else (entry - price) / abs(entry - stop)
+            ),
+            "BE_TRIGGER_R": 10.0,
+            "TRAIL_TRIGGER_R": 20.0,
+            "math": math,
+            "data_hora_sp_str": lambda: "14/12/2026 12:00:00",
+        },
+    )
+
+    result = namespace["_falcon_manage_paper_epoch_cycle"]()
+
+    assert result["ok"] is True
+    assert result["status"] == "MANAGED_WITH_RECONCILIATION_REQUIRED"
+    assert result["managed_count"] == 1
+    assert lifecycle_calls == [
+        {
+            "trade_id": "PAPER-MANAGEMENT-ONLY-1",
+            "price": 105.0,
+            "_falcon_manager_cycle": True,
+            "_be_trigger_r": 10.0,
+            "_trailing_stop": None,
+        }
+    ]
+    assert namespace["HEALTH"]["falcon_paper_epoch_manager_ready"] is True
+    assert namespace["HEALTH"]["falcon_paper_epoch_runtime_integration_ready"] is False
+    assert namespace["HEALTH"]["falcon_paper_epoch_runtime_integration_status"] == (
+        "FALCON_PAPER_EPOCH_RECONCILIATION_REQUIRED_MANAGEMENT_ONLY"
+    )
+
+
 def test_epoch_manager_fails_closed_when_lifecycle_outbox_replay_fails():
     epoch_id = "falcon-paper-epoch-outbox-failure-test"
     health = {
@@ -2830,17 +2967,17 @@ def test_epoch_manager_fails_closed_when_lifecycle_outbox_replay_fails():
             "FALCON_PAPER_EPOCH_CONFIGURED": True,
             "FALCON_PAPER_EPOCH_CONTEXT": SimpleNamespace(epoch_id=epoch_id),
             "HEALTH": {},
-            "paper_integrated_health": lambda: dict(health),
+            "get_falcon_paper_epoch_management_state": lambda: {
+                **health,
+                "ok": True,
+                "positions": [],
+                "falcon_paper_epoch_management_only": False,
+            },
             "outcome_evaluator_health": lambda: {
                 "falcon_paper_epoch_routing_ready": True,
                 "falcon_paper_epoch_routing_status": "FALCON_PAPER_EPOCH_STATE_READY",
                 "falcon_paper_epoch_id": epoch_id,
                 "falcon_paper_epoch_identity_blocked": 0,
-            },
-            "get_falcon_paper_epoch_positions": lambda: {
-                "ok": True,
-                "positions": [],
-                "pending_outcome": 0,
             },
             "update_paper_position_price": lambda **_kwargs: {
                 "ok": True,
@@ -2884,7 +3021,12 @@ def test_epoch_manager_fails_closed_when_outcome_records_do_not_reconcile():
             "FALCON_PAPER_EPOCH_CONFIGURED": True,
             "FALCON_PAPER_EPOCH_CONTEXT": SimpleNamespace(epoch_id=epoch_id),
             "HEALTH": {},
-            "paper_integrated_health": lambda: dict(health),
+            "get_falcon_paper_epoch_management_state": lambda: {
+                **health,
+                "ok": True,
+                "positions": [],
+                "falcon_paper_epoch_management_only": False,
+            },
             "outcome_evaluator_health": lambda: {
                 "falcon_paper_epoch_routing_ready": False,
                 "falcon_paper_epoch_routing_status": (
@@ -2892,11 +3034,6 @@ def test_epoch_manager_fails_closed_when_outcome_records_do_not_reconcile():
                 ),
                 "falcon_paper_epoch_id": epoch_id,
                 "falcon_paper_epoch_identity_blocked": 0,
-            },
-            "get_falcon_paper_epoch_positions": lambda: {
-                "ok": True,
-                "positions": [],
-                "pending_outcome": 0,
             },
             "update_paper_position_price": lambda **_kwargs: {
                 "ok": True,
@@ -2941,18 +3078,20 @@ def test_epoch_manager_fails_closed_on_invalid_owner_or_epoch_before_price_or_wr
             "FALCON_PAPER_EPOCH_CONFIGURED": True,
             "FALCON_PAPER_EPOCH_CONTEXT": SimpleNamespace(epoch_id=epoch_id),
             "HEALTH": {},
-            "paper_integrated_health": lambda: {
+            "get_falcon_paper_epoch_management_state": lambda: {
+                "ok": True,
                 "data_mount_verified": True,
                 "state_files_valid": True,
                 "state_files_status": "PAPER_STATE_FILES_PRESENT",
                 "falcon_paper_epoch_persistence_state_ready": True,
                 "falcon_paper_epoch_persistence_state_status": "FALCON_PAPER_EPOCH_STATE_READY",
-                "falcon_paper_epoch_id": epoch_id,
-            },
-            "get_falcon_paper_epoch_positions": lambda: {
-                "ok": True,
+                "falcon_paper_epoch_management_only": False,
                 "positions": [bad_position],
                 "pending_outcome": 0,
+                "falcon_paper_epoch_lifecycle_log_ready": True,
+                "falcon_paper_epoch_lifecycle_log_status": "FALCON_PAPER_EPOCH_LIFECYCLE_STORAGE_READY",
+                "falcon_paper_epoch_lifecycle_outbox_pending": 0,
+                "falcon_paper_epoch_id": epoch_id,
             },
             "safe_fetch_price": lambda _symbol: calls.append("price"),
             "update_paper_position_price": lambda **_kwargs: calls.append("write"),

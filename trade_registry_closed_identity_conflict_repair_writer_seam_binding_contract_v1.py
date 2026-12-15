@@ -62,10 +62,10 @@ _SEAM_DETAILS = (
     (11833, "(found_payload, selected_payload, outcome)", "MAIN_COMMIT_BRANCH_FULL_RMW_RELOAD", True),
     (12436, "(commit=False, include_trades=True, source='manual')", "MAIN_COMMIT_BRANCH_FULL_RMW_RELOAD", True),
     (15586, "(removed)", "MAIN_COMMIT_BRANCH_FULL_RMW_RELOAD", True),
-    (51380, "(commit=False, ack=None, include_samples=True, use_cache=False)", "MAIN_COMMIT_BRANCH_FULL_RMW_RELOAD", True),
-    (51844, "(commit=False, ack=None, include_samples=True, track_state=True)", "MAIN_COMMIT_BRANCH_FULL_RMW_RELOAD", True),
-    (69904, "(commit=False, ack=None, automatic=False, include_samples=True)", "MAIN_EXISTING_SCOPE_COORDINATOR_UPGRADE", True),
-    (52651, "(force=False, _lock_held=False)", "MAIN_EXISTING_SCOPE_COORDINATOR_UPGRADE", True),
+    (51398, "(commit=False, ack=None, include_samples=True, use_cache=False)", "MAIN_COMMIT_BRANCH_FULL_RMW_RELOAD", True),
+    (51862, "(commit=False, ack=None, include_samples=True, track_state=True)", "MAIN_COMMIT_BRANCH_FULL_RMW_RELOAD", True),
+    (69922, "(commit=False, ack=None, automatic=False, include_samples=True)", "MAIN_EXISTING_SCOPE_COORDINATOR_UPGRADE", True),
+    (52669, "(force=False, _lock_held=False)", "MAIN_EXISTING_SCOPE_COORDINATOR_UPGRADE", True),
 )
 
 _BY_NAME_IMPORT_CONSUMERS = (

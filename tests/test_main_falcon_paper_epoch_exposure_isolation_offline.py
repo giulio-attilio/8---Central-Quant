@@ -5,6 +5,8 @@ import copy
 import os
 from pathlib import Path
 
+from flask import Flask, request
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "main.py"
@@ -448,3 +450,70 @@ def test_base_risk_decision_uses_epoch_entry_gate_and_blocks_failed_exposure():
         )
         for node in ast.walk(base)
     )
+
+
+def test_falcon_paper_epoch_http_routes_dispatch_and_fail_closed():
+    names = {
+        "paper_integrated_health_route",
+        "paper_integrated_open_route",
+        "falcon_paper_epoch_state_route",
+        "paper_integrated_log_route",
+    }
+    route_nodes = [
+        copy.deepcopy(node)
+        for node in TREE.body
+        if isinstance(node, ast.FunctionDef) and node.name in names
+    ]
+    assert {node.name for node in route_nodes} == names
+    app = Flask("falcon_paper_epoch_route_smoke")
+    calls = []
+    namespace = {
+        "app": app,
+        "request": request,
+        "paper_integrated_health": lambda: {"ok": True, "admission_ready": True},
+        "get_paper_integrated_open_positions": lambda: {"ok": True, "positions": []},
+        "get_falcon_paper_epoch_state": lambda: {
+            "ok": True,
+            "falcon_paper_epoch_id": "paper-route-test",
+            "positions": [],
+        },
+        "read_paper_integrated_log": lambda *, limit: calls.append(limit)
+        or {"ok": True, "items": []},
+    }
+    module = ast.Module(body=route_nodes, type_ignores=[])
+    exec(compile(ast.fix_missing_locations(module), str(SOURCE), "exec"), namespace)
+
+    client = app.test_client()
+    assert client.get("/paper_integrated/health").get_json() == {
+        "ok": True,
+        "admission_ready": True,
+    }
+    assert client.get("/paper/integrated/open").get_json() == {
+        "ok": True,
+        "positions": [],
+    }
+    state_response = client.get("/paper/integrated/falcon-epoch/state")
+    assert state_response.status_code == 200
+    assert state_response.headers["Cache-Control"].startswith("no-store")
+    assert state_response.get_json() == {
+        "ok": True,
+        "falcon_paper_epoch_id": "paper-route-test",
+        "positions": [],
+        "read_scope": "PERSISTED_EPOCH_LEDGER_ONLY",
+        "runtime_admission_evaluated": False,
+    }
+    assert client.get("/paper_integrated/log?limit=3").get_json() == {
+        "ok": True,
+        "items": [],
+    }
+    assert calls == [3]
+
+    namespace["get_falcon_paper_epoch_state"] = lambda: (_ for _ in ()).throw(
+        RuntimeError("sensitive test detail")
+    )
+    failure = client.get("/paper_integrated/falcon_epoch/state")
+    assert failure.status_code == 503
+    assert failure.get_json()["status"] == (
+        "FALCON_PAPER_EPOCH_STATE_READ_FAILED:RuntimeError"
+    )
+    assert "sensitive test detail" not in failure.get_data(as_text=True)

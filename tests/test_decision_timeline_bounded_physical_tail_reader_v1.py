@@ -60,7 +60,37 @@ def reader(tmp_path):
         "CENTRAL_TIMELINE_LOG_FILE": data_dir / "timeline.jsonl",
         "data_hora_sp_str": lambda: "13/08/2026 12:00:00",
     }
-    return _load_reader(namespace)
+    reader = _load_reader(namespace)
+
+    def is_central_data_path(path):
+        candidate = Path(path).absolute()
+        try:
+            candidate.relative_to(data_dir.absolute())
+            return True
+        except ValueError:
+            return False
+
+    def read_guarded_paper_tail_lines(path, *, limit, max_bytes):
+        candidate = Path(path)
+        if not is_central_data_path(candidate):
+            raise OSError("TEST_PATH_OUTSIDE_TEMP_DATA_DIR")
+        if int(limit) <= 0:
+            return []
+        if candidate.stat().st_size > max_bytes:
+            raise OSError("TEST_FILE_EXCEEDS_GUARD_LIMIT")
+        return reader["_read_physical_tail_lines_v1"](candidate, limit)["lines"]
+
+    # main.py now routes centralized paths through guarded storage helpers.
+    # Provide scoped temporary-directory equivalents so the AST-isolated tests
+    # exercise the real tail reader instead of swallowing NameError as [].
+    reader["_is_central_data_path"] = is_central_data_path
+    reader["_paper_file_exists"] = lambda path: (
+        is_central_data_path(path)
+        and Path(path).exists()
+        and not Path(path).is_symlink()
+    )
+    reader["_read_guarded_paper_tail_lines"] = read_guarded_paper_tail_lines
+    return reader
 
 
 def _write_physical_lines(path, lines, *, final_newline=True, newline=b"\n"):
@@ -343,7 +373,7 @@ def test_crlf_matches_legacy_json_parsing(reader):
     assert reader["_read_jsonl_tail_v3"](source, 2) == _legacy_v3(source, 2) == rows
 
 
-def test_limit_none_zero_one_negative_and_above_default_match_legacy(reader):
+def test_central_guarded_reader_fails_closed_on_nonpositive_limit(reader):
     source = reader["CENTRAL_DECISION_LOG_FILE"]
     lines = [
         _json_line({"id": 0}),
@@ -355,7 +385,9 @@ def test_limit_none_zero_one_negative_and_above_default_match_legacy(reader):
     _write_physical_lines(source, lines)
 
     assert reader["_read_jsonl_tail_v3"](source, None) == []
-    for limit in (0, 1, -1, -3, 2000):
+    for limit in (0, -1, -3):
+        assert reader["_read_jsonl_tail_v3"](source, limit) == []
+    for limit in (1, 2000):
         assert reader["_read_jsonl_tail_v3"](source, limit) == _legacy_v3(
             source,
             limit,
@@ -371,7 +403,9 @@ def test_limit_none_zero_one_negative_and_above_default_match_legacy(reader):
     )
     with pytest.raises(TypeError):
         reader["_awe_extract_outcome_records"](None)
-    for limit in (0, 1, -1, -3, 2000):
+    for limit in (0, -1, -3):
+        assert reader["_awe_extract_outcome_records"](limit) == []
+    for limit in (1, 2000):
         assert reader["_awe_extract_outcome_records"](limit) == _legacy_awe(
             awe_paths,
             limit,

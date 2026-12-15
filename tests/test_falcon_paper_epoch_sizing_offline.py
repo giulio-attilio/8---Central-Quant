@@ -71,10 +71,10 @@ def test_paper_plan_uses_approved_default_and_does_not_read_live_notional(
     assert "real_notional_usdt" not in plan["payload"]
 
 
-def test_paper_notional_can_be_overridden_only_by_dedicated_paper_setting(
+def test_paper_notional_can_be_lowered_only_by_dedicated_paper_setting(
     monkeypatch,
 ):
-    monkeypatch.setenv(sizing.PAPER_NOTIONAL_ENV, "25.5")
+    monkeypatch.setenv(sizing.PAPER_NOTIONAL_ENV, "5.5")
     monkeypatch.setenv("FALCON_REAL_NOTIONAL_USDT", "1")
 
     plan = sizing.build_falcon_paper_epoch_plan(
@@ -83,9 +83,28 @@ def test_paper_notional_can_be_overridden_only_by_dedicated_paper_setting(
         signal_candle_cutoff_ms=1,
     )
 
-    assert plan["capital_allocated"] == 25.5
-    assert plan["requested_qty"] == pytest.approx(25.5 / 50000.0)
+    assert plan["capital_allocated"] == 5.5
+    assert plan["requested_qty"] == pytest.approx(5.5 / 50000.0)
     assert plan["payload"]["side"] == "SHORT"
+
+
+def test_paper_notional_environment_cannot_exceed_approved_cap(monkeypatch):
+    monkeypatch.setenv(sizing.PAPER_NOTIONAL_ENV, "10.01")
+    with pytest.raises(ValueError, match="FALCON_PAPER_NOTIONAL_EXCEEDS_LIMIT"):
+        sizing.build_falcon_paper_epoch_plan(
+            _signal(), paper_epoch_id="epoch-test", signal_candle_cutoff_ms=1
+        )
+
+
+def test_explicit_paper_notional_cannot_exceed_approved_cap(monkeypatch):
+    monkeypatch.delenv(sizing.PAPER_NOTIONAL_ENV, raising=False)
+    with pytest.raises(ValueError, match="FALCON_PAPER_NOTIONAL_EXCEEDS_LIMIT"):
+        sizing.build_falcon_paper_epoch_plan(
+            _signal(),
+            paper_epoch_id="epoch-test",
+            signal_candle_cutoff_ms=1,
+            notional_usdt=10.01,
+        )
 
 
 @pytest.mark.parametrize("raw", ["", "0", "-1", "nan", "inf", "abc"])

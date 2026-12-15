@@ -22,6 +22,8 @@ from falcon_paper_epoch_registry import (
     ACTIVATION_RECEIPT_FILENAME,
     ACTIVATION_RECEIPT_VERSION,
     EPOCHS_DIRECTORY,
+    EPOCH_ID_ENV,
+    EPOCH_SOURCE_COMMIT_ENV,
     EPOCH_STATE_FILES,
     GLOBAL_ACTIVATION_GUARD_FILENAME,
     LEGACY_LATCH_FILENAME,
@@ -133,7 +135,7 @@ def _unlink_regular_under_root(path: Path, root: Path) -> None:
             os.close(root_fd)
 
 
-def _validate_paper_environment() -> None:
+def _validate_paper_environment(*, epoch_id: str, source_commit: str) -> None:
     if os.environ.get("FALCON_MODE", "").strip().upper() != "PAPER":
         raise EpochActivationError("FALCON_PAPER_EPOCH_REQUIRES_PAPER_MODE")
     if (
@@ -151,6 +153,15 @@ def _validate_paper_environment() -> None:
         value = os.environ.get(name)
         if value is None or value.strip().lower() not in _FALSE:
             raise EpochActivationError("FALCON_PAPER_EPOCH_LIVE_GUARD_INVALID")
+    selected_epoch_id = os.environ.get(EPOCH_ID_ENV, "").strip()
+    selected_source_commit = os.environ.get(EPOCH_SOURCE_COMMIT_ENV, "").strip()
+    if (
+        not _SAFE_EPOCH_ID.fullmatch(selected_epoch_id)
+        or not _GIT_SHA.fullmatch(selected_source_commit)
+        or selected_epoch_id != epoch_id
+        or selected_source_commit != source_commit
+    ):
+        raise EpochActivationError("FALCON_PAPER_EPOCH_SELECTOR_MISMATCH")
 
 
 def _resolve_root(data_root: Path | str) -> Path:
@@ -265,6 +276,20 @@ def _validate_epoch_state(
     ):
         raise EpochActivationError("FALCON_PAPER_EPOCH_MANIFEST_INVALID")
 
+    legacy_latch_path = root / LEGACY_LATCH_FILENAME
+    try:
+        legacy_latch_text = read_paper_text(
+            legacy_latch_path, encoding="utf-8", max_bytes=16 * 1024
+        )
+    except Exception as exc:
+        raise EpochActivationError(
+            "FALCON_PAPER_EPOCH_LEGACY_LATCH_UNAVAILABLE"
+        ) from exc
+    if hashlib.sha256(legacy_latch_text.encode("utf-8")).hexdigest() != manifest.get(
+        "legacy_latch_sha256"
+    ):
+        raise EpochActivationError("FALCON_PAPER_EPOCH_LEGACY_LATCH_MISMATCH")
+
     prepared_registry = load_prepared_falcon_paper_epoch_registry(
         epoch_id,
         expected_source_commit=source_commit,
@@ -342,7 +367,7 @@ def inspect_falcon_paper_epoch_activation(
         raise EpochActivationError(
             "FALCON_PAPER_EPOCH_RUNTIME_SOURCE_COMMIT_MISMATCH"
         )
-    _validate_paper_environment()
+    _validate_paper_environment(epoch_id=epoch_id, source_commit=source_commit)
     root = _resolve_root(data_root)
     _verify_single_active_epoch(root, epoch_id)
     epoch_dir, manifest_text, manifest = _validate_epoch_state(
@@ -413,6 +438,13 @@ def activate_falcon_paper_epoch(
         epoch_dir, manifest_text, manifest = _validate_epoch_state(
             root, epoch_id, source_commit
         )
+        guarded_manifest_digest = hashlib.sha256(
+            manifest_text.encode("utf-8")
+        ).hexdigest()
+        if guarded_manifest_digest != preflight["pre_activation_manifest_sha256"]:
+            raise EpochActivationError(
+                "FALCON_PAPER_EPOCH_MANIFEST_CHANGED_SINCE_PREFLIGHT"
+            )
     except Exception:
         # Keep the global guard as durable evidence; never auto-clean ambiguity.
         raise
@@ -422,9 +454,7 @@ def activate_falcon_paper_epoch(
             "version": ACTIVATION_RECEIPT_VERSION,
             "epoch_id": epoch_id,
             "source_commit": source_commit,
-            "pre_activation_manifest_sha256": preflight[
-                "pre_activation_manifest_sha256"
-            ],
+            "pre_activation_manifest_sha256": guarded_manifest_digest,
             "status": "ACTIVATION_IN_PROGRESS_REVIEW_IF_PRESENT",
         }
         _create_exclusive_json(attempt_path, root, attempt_record)
@@ -437,6 +467,13 @@ def activate_falcon_paper_epoch(
         epoch_dir, manifest_text, manifest = _validate_epoch_state(
             root, epoch_id, source_commit, allow_activation_lock=True
         )
+        revalidated_manifest_digest = hashlib.sha256(
+            manifest_text.encode("utf-8")
+        ).hexdigest()
+        if revalidated_manifest_digest != guarded_manifest_digest:
+            raise EpochActivationError(
+                "FALCON_PAPER_EPOCH_MANIFEST_CHANGED_SINCE_PREFLIGHT"
+            )
     except Exception:
         # Keep the guard as durable evidence; do not auto-clean an interrupted or
         # ambiguous activation attempt.
@@ -471,6 +508,22 @@ def activate_falcon_paper_epoch(
         raise EpochActivationError(
             "FALCON_PAPER_EPOCH_ACTIVATION_RECEIPT_WRITE_FAILED"
         ) from exc
+
+    # Recheck the preserved legacy latch immediately before promoting the
+    # manifest. If it changed during receipt creation, leave all durable review
+    # evidence in place and do not activate this epoch.
+    try:
+        final_legacy_latch_text = read_paper_text(
+            root / LEGACY_LATCH_FILENAME, encoding="utf-8", max_bytes=16 * 1024
+        )
+    except Exception as exc:
+        raise EpochActivationError(
+            "FALCON_PAPER_EPOCH_LEGACY_LATCH_UNAVAILABLE"
+        ) from exc
+    if hashlib.sha256(final_legacy_latch_text.encode("utf-8")).hexdigest() != receipt[
+        "legacy_latch_sha256"
+    ]:
+        raise EpochActivationError("FALCON_PAPER_EPOCH_LEGACY_LATCH_MISMATCH")
 
     manifest["status"] = "ACTIVE"
     manifest["signal_candle_cutoff_ms"] = activation_cutoff_ms

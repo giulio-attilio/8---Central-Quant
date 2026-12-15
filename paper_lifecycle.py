@@ -803,6 +803,27 @@ def update_paper_position_price(
         return result
 
     try:
+        from paper_executor_integrated import _falcon_paper_epoch_runtime_state
+
+        epoch_runtime_state = _falcon_paper_epoch_runtime_state()
+    except Exception as exc:
+        epoch_runtime_state = {
+            "ready": False,
+            "status": f"FALCON_PAPER_EPOCH_STATE_READ_FAILED:{type(exc).__name__}",
+        }
+    if epoch_runtime_state.get("ready") is not True:
+        # A completed lifecycle close may safely remain pending outcome while
+        # reconciliation is required. Never aggregate results across a latch.
+        result["outcome_evaluation"] = {
+            "ok": False,
+            "status": epoch_runtime_state.get("status")
+            or "FALCON_PAPER_EPOCH_RECONCILIATION_REQUIRED",
+        }
+        result["outcome_evaluation_pending"] = True
+        result["status"] = "PAPER_LIFECYCLE_UPDATED_OUTCOME_PENDING"
+        return result
+
+    try:
         # Import lazily to avoid the module cycle: outcome_evaluator reads
         # lifecycle state helpers during its own import. Epoch-only evaluation
         # deliberately excludes the shared ledger and other bots.
@@ -841,7 +862,9 @@ def _update_paper_position_price_locked(
         try:
             from paper_executor_integrated import _falcon_paper_epoch_runtime_state
 
-            epoch_runtime_state = _falcon_paper_epoch_runtime_state()
+            epoch_runtime_state = _falcon_paper_epoch_runtime_state(
+                allow_projection_latch_for_management=True
+            )
         except Exception as exc:
             epoch_runtime_state = {
                 "ready": False,

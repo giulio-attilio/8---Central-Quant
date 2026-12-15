@@ -118,6 +118,9 @@ def _load_epoch_latch_functions(tmp_path, *, payload=None):
 
     class EpochContext:
         epoch_id = epoch_value
+        legacy_history_status = "QUARANTINED_UNRECONCILED"
+        legacy_latch_sha256 = "a" * 64
+        source_commit = "b" * 40
 
         @staticmethod
         def state_path(name):
@@ -473,6 +476,9 @@ def test_epoch_latch_isolated_from_legacy_and_survives_restart(tmp_path):
     assert payload["version"] == "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1"
     assert payload["paper_epoch_id"] == epoch_id
     assert payload["reconciliation_required"] is True
+    assert payload["legacy_history_status"] == "QUARANTINED_UNRECONCILED"
+    assert payload["legacy_latch_sha256"] == "a" * 64
+    assert payload["source_commit"] == "b" * 40
     assert payload["signal_identity_receipt"] == falcon_signal_identity_receipt(signal)
     assert "signal_id" not in payload and "symbol" not in payload
     assert legacy_path.read_bytes() == legacy_bytes

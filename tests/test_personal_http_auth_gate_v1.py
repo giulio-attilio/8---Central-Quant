@@ -284,6 +284,10 @@ def _load_real_flask_auth_app(*, draining=False, runtime_ready=True):
         "central_personal_http_runtime_readiness_before_request",
         "render_healthz_v1",
         "central_personal_thread_diagnostics_v1",
+        "paper_integrated_health_route",
+        "paper_integrated_open_route",
+        "falcon_paper_epoch_state_route",
+        "paper_integrated_log_route",
     }
     nodes = [
         node
@@ -302,6 +306,18 @@ def _load_real_flask_auth_app(*, draining=False, runtime_ready=True):
         "RUNTIME_DRAIN": SimpleNamespace(is_draining=lambda: draining),
         "CENTRAL_RUNTIME_LOCK": threading.RLock(),
         "CENTRAL_RUNTIME_READY": runtime_ready,
+        "paper_integrated_health": lambda: {"ok": True, "admission_ready": False},
+        "get_paper_integrated_open_positions": lambda: {"ok": True, "positions": []},
+        "get_falcon_paper_epoch_state": lambda: {
+            "ok": True,
+            "falcon_paper_epoch_id": "auth-fixture-epoch",
+            "positions": [],
+        },
+        "read_paper_integrated_log": lambda *, limit: {
+            "ok": True,
+            "items": [],
+            "limit": limit,
+        },
     }
     module = ast.Module(body=nodes, type_ignores=[])
     exec(compile(ast.fix_missing_locations(module), str(SOURCE), "exec"), namespace)
@@ -725,6 +741,26 @@ def test_global_auth_hook_precedes_routes_with_only_narrow_healthz_exemption():
     assert "not request.args" in hook_source
     assert "PRIVATE_HTTP_AUTH_NOT_CONFIGURED" in hook_source
     assert "PRIVATE_HTTP_AUTH_REQUIRED" in hook_source
+
+
+def test_paper_health_and_epoch_routes_require_basic_auth(monkeypatch):
+    monkeypatch.setenv("CENTRAL_PERSONAL_HTTP_USER", "local-operator")
+    monkeypatch.setenv("CENTRAL_PERSONAL_HTTP_PASSWORD", "synthetic-only-password")
+    app = _load_real_flask_auth_app()
+    client = app.test_client()
+    valid = _runtime_basic_header()
+
+    protected_routes = (
+        "/paper_integrated/health",
+        "/paper/integrated/open",
+        "/paper/integrated/falcon-epoch/state",
+        "/paper_integrated/log?limit=1",
+    )
+    for path in protected_routes:
+        assert client.get(path).status_code == 401
+        response = client.get(path, headers={"Authorization": valid})
+        assert response.status_code == 200
+        assert response.is_json
 
 
 def test_authenticated_get_cannot_commit_registry_query_mutation(monkeypatch):

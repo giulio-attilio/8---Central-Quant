@@ -19,6 +19,7 @@ from falcon_signal_identity import (
 
 PAPER_NOTIONAL_ENV = "FALCON_PAPER_NOTIONAL_USDT"
 DEFAULT_PAPER_NOTIONAL_USDT = 10.0
+MAX_PAPER_NOTIONAL_USDT = 10.0
 _SAFE_EPOCH_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
 
 
@@ -34,12 +35,19 @@ def _finite_positive(value: Any, error_code: str) -> float:
     return number
 
 
+def _approved_paper_notional(value: Any) -> float:
+    notional = _finite_positive(value, "FALCON_PAPER_NOTIONAL_INVALID")
+    if notional > MAX_PAPER_NOTIONAL_USDT:
+        raise ValueError("FALCON_PAPER_NOTIONAL_EXCEEDS_LIMIT")
+    return notional
+
+
 def falcon_paper_notional_usdt() -> float:
     """Return explicit PAPER notional; never read or fall back to LIVE config."""
     configured = os.environ.get(PAPER_NOTIONAL_ENV)
     if configured is None:
         return DEFAULT_PAPER_NOTIONAL_USDT
-    return _finite_positive(configured, "FALCON_PAPER_NOTIONAL_INVALID")
+    return _approved_paper_notional(configured)
 
 
 def build_falcon_paper_epoch_plan(
@@ -109,7 +117,7 @@ def build_falcon_paper_epoch_plan(
     notional = (
         falcon_paper_notional_usdt()
         if notional_usdt is None
-        else _finite_positive(notional_usdt, "FALCON_PAPER_NOTIONAL_INVALID")
+        else _approved_paper_notional(notional_usdt)
     )
     requested_qty = notional / entry
     if not math.isfinite(requested_qty) or requested_qty <= 0:

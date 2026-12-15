@@ -34,6 +34,8 @@ def _set_safe_env(monkeypatch):
     monkeypatch.setenv("ENABLE_REAL_TRADING", "false")
     monkeypatch.setenv("CENTRAL_REAL_EXECUTION_ENABLED", "false")
     monkeypatch.setenv("CENTRAL_REAL_PILOT_ENABLED", "false")
+    monkeypatch.setenv("CENTRAL_FALCON_PAPER_EPOCH_ID", EPOCH_ID)
+    monkeypatch.setenv("CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT", SOURCE_COMMIT)
     monkeypatch.delenv("RENDER", raising=False)
 
 
@@ -112,6 +114,205 @@ def test_render_activation_rejects_source_commit_not_running_deploy_before_write
     assert (epoch_dir / registry.MANIFEST_FILENAME).read_bytes() == before_manifest
     assert legacy_latch.read_bytes() == before_latch
     assert not (root / registry.EPOCHS_DIRECTORY / activation._GLOBAL_ACTIVATION_GUARD_FILENAME).exists()
+
+
+@pytest.mark.parametrize(
+    ("epoch_selector", "source_selector"),
+    [
+        (None, None),
+        (EPOCH_ID, None),
+        (None, SOURCE_COMMIT),
+        ("another-paper-epoch", SOURCE_COMMIT),
+        (EPOCH_ID, "b" * 40),
+    ],
+)
+def test_activation_rejects_missing_partial_or_mismatched_epoch_selectors_before_writes(
+    monkeypatch, tmp_path, epoch_selector, source_selector
+):
+    _set_safe_env(monkeypatch)
+    root, _legacy_latch, epoch_dir = _prepared_epoch(tmp_path)
+    guard_path = root / registry.EPOCHS_DIRECTORY / activation._GLOBAL_ACTIVATION_GUARD_FILENAME
+    attempt_path = epoch_dir / activation._ACTIVATION_ATTEMPT_FILENAME
+    receipt_path = epoch_dir / registry.ACTIVATION_RECEIPT_FILENAME
+    manifest_path = epoch_dir / registry.MANIFEST_FILENAME
+    manifest_before = manifest_path.read_bytes()
+
+    if epoch_selector is None:
+        monkeypatch.delenv("CENTRAL_FALCON_PAPER_EPOCH_ID", raising=False)
+    else:
+        monkeypatch.setenv("CENTRAL_FALCON_PAPER_EPOCH_ID", epoch_selector)
+    if source_selector is None:
+        monkeypatch.delenv("CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT", raising=False)
+    else:
+        monkeypatch.setenv("CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT", source_selector)
+
+    with pytest.raises(activation.EpochActivationError, match="SELECTOR_MISMATCH"):
+        activation.activate_falcon_paper_epoch(
+            data_root=root,
+            epoch_id=EPOCH_ID,
+            source_commit=SOURCE_COMMIT,
+            confirm_epoch_id=EPOCH_ID,
+            confirm_source_commit=SOURCE_COMMIT,
+        )
+
+    assert not guard_path.exists()
+    assert not attempt_path.exists()
+    assert not receipt_path.exists()
+    assert manifest_path.read_bytes() == manifest_before
+
+
+def test_activation_rejects_manifest_changed_after_preflight_before_attempt_write(
+    monkeypatch, tmp_path
+):
+    _set_safe_env(monkeypatch)
+    root, _legacy_latch, epoch_dir = _prepared_epoch(tmp_path)
+    real_create_exclusive_json = activation._create_exclusive_json
+    manifest_path = epoch_dir / registry.MANIFEST_FILENAME
+    guard_path = root / registry.EPOCHS_DIRECTORY / activation._GLOBAL_ACTIVATION_GUARD_FILENAME
+
+    def _create_guard_then_mutate_manifest(path, data_root, payload):
+        real_create_exclusive_json(path, data_root, payload)
+        if path == guard_path:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["concurrent_review_change"] = True
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(
+        activation, "_create_exclusive_json", _create_guard_then_mutate_manifest
+    )
+
+    with pytest.raises(
+        activation.EpochActivationError,
+        match="MANIFEST_CHANGED_SINCE_PREFLIGHT",
+    ):
+        activation.activate_falcon_paper_epoch(
+            data_root=root,
+            epoch_id=EPOCH_ID,
+            source_commit=SOURCE_COMMIT,
+            confirm_epoch_id=EPOCH_ID,
+            confirm_source_commit=SOURCE_COMMIT,
+        )
+
+    assert guard_path.is_file()
+    assert not (epoch_dir / activation._ACTIVATION_ATTEMPT_FILENAME).exists()
+    assert not (epoch_dir / registry.ACTIVATION_RECEIPT_FILENAME).exists()
+    assert json.loads(manifest_path.read_text(encoding="utf-8"))["status"] == "PREPARED"
+
+
+def test_activation_rejects_manifest_changed_after_attempt_before_receipt_write(
+    monkeypatch, tmp_path
+):
+    _set_safe_env(monkeypatch)
+    root, _legacy_latch, epoch_dir = _prepared_epoch(tmp_path)
+    real_create_exclusive_json = activation._create_exclusive_json
+    manifest_path = epoch_dir / registry.MANIFEST_FILENAME
+    attempt_path = epoch_dir / activation._ACTIVATION_ATTEMPT_FILENAME
+    guard_path = root / registry.EPOCHS_DIRECTORY / activation._GLOBAL_ACTIVATION_GUARD_FILENAME
+
+    def _create_attempt_then_mutate_manifest(path, data_root, payload):
+        real_create_exclusive_json(path, data_root, payload)
+        if path == attempt_path:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["concurrent_review_change"] = True
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(
+        activation,
+        "_create_exclusive_json",
+        _create_attempt_then_mutate_manifest,
+    )
+
+    with pytest.raises(
+        activation.EpochActivationError,
+        match="MANIFEST_CHANGED_SINCE_PREFLIGHT",
+    ):
+        activation.activate_falcon_paper_epoch(
+            data_root=root,
+            epoch_id=EPOCH_ID,
+            source_commit=SOURCE_COMMIT,
+            confirm_epoch_id=EPOCH_ID,
+            confirm_source_commit=SOURCE_COMMIT,
+        )
+
+    assert guard_path.is_file()
+    assert attempt_path.is_file()
+    assert not (epoch_dir / registry.ACTIVATION_RECEIPT_FILENAME).exists()
+    assert json.loads(manifest_path.read_text(encoding="utf-8"))["status"] == "PREPARED"
+
+
+def test_activation_rechecks_legacy_latch_after_guard_before_attempt_write(
+    monkeypatch, tmp_path
+):
+    _set_safe_env(monkeypatch)
+    root, legacy_latch, epoch_dir = _prepared_epoch(tmp_path)
+    real_create_exclusive_json = activation._create_exclusive_json
+    guard_path = root / registry.EPOCHS_DIRECTORY / activation._GLOBAL_ACTIVATION_GUARD_FILENAME
+
+    def _create_guard_then_mutate_latch(path, data_root, payload):
+        real_create_exclusive_json(path, data_root, payload)
+        if path == guard_path:
+            legacy_latch.write_text('{"changed":true}', encoding="utf-8")
+
+    monkeypatch.setattr(
+        activation, "_create_exclusive_json", _create_guard_then_mutate_latch
+    )
+
+    with pytest.raises(
+        activation.EpochActivationError, match="LEGACY_LATCH_MISMATCH"
+    ):
+        activation.activate_falcon_paper_epoch(
+            data_root=root,
+            epoch_id=EPOCH_ID,
+            source_commit=SOURCE_COMMIT,
+            confirm_epoch_id=EPOCH_ID,
+            confirm_source_commit=SOURCE_COMMIT,
+        )
+
+    assert guard_path.is_file()
+    assert not (epoch_dir / activation._ACTIVATION_ATTEMPT_FILENAME).exists()
+    assert not (epoch_dir / registry.ACTIVATION_RECEIPT_FILENAME).exists()
+    assert json.loads((epoch_dir / registry.MANIFEST_FILENAME).read_text())[
+        "status"
+    ] == "PREPARED"
+
+
+def test_activation_rechecks_legacy_latch_after_receipt_before_manifest_promotion(
+    monkeypatch, tmp_path
+):
+    _set_safe_env(monkeypatch)
+    root, legacy_latch, epoch_dir = _prepared_epoch(tmp_path)
+    real_create_exclusive_json = activation._create_exclusive_json
+    receipt_path = epoch_dir / registry.ACTIVATION_RECEIPT_FILENAME
+    guard_path = root / registry.EPOCHS_DIRECTORY / activation._GLOBAL_ACTIVATION_GUARD_FILENAME
+
+    def _write_receipt_then_mutate_latch(path, data_root, payload):
+        real_create_exclusive_json(path, data_root, payload)
+        if path == receipt_path:
+            legacy_latch.write_text('{"changed":true}', encoding="utf-8")
+
+    monkeypatch.setattr(
+        activation,
+        "_create_exclusive_json",
+        _write_receipt_then_mutate_latch,
+    )
+
+    with pytest.raises(
+        activation.EpochActivationError, match="LEGACY_LATCH_MISMATCH"
+    ):
+        activation.activate_falcon_paper_epoch(
+            data_root=root,
+            epoch_id=EPOCH_ID,
+            source_commit=SOURCE_COMMIT,
+            confirm_epoch_id=EPOCH_ID,
+            confirm_source_commit=SOURCE_COMMIT,
+        )
+
+    assert guard_path.is_file()
+    assert (epoch_dir / activation._ACTIVATION_ATTEMPT_FILENAME).is_file()
+    assert receipt_path.is_file()
+    assert json.loads((epoch_dir / registry.MANIFEST_FILENAME).read_text())[
+        "status"
+    ] == "PREPARED"
 
 
 def test_explicit_activation_writes_receipt_and_only_promotes_manifest(
@@ -410,6 +611,7 @@ def test_second_active_epoch_is_rejected_without_changing_its_prepared_artifacts
         source_commit=SOURCE_COMMIT,
         signal_candle_cutoff_ms=1_800_000_000_001,
     )
+    monkeypatch.setenv("CENTRAL_FALCON_PAPER_EPOCH_ID", second_id)
     second_dir = root / registry.EPOCHS_DIRECTORY / second_id
     before = {
         path.name: path.read_bytes()
@@ -448,6 +650,7 @@ def test_orphaned_other_epoch_activation_marker_blocks_new_epoch(
         source_commit=SOURCE_COMMIT,
         signal_candle_cutoff_ms=1_800_000_000_001,
     )
+    monkeypatch.setenv("CENTRAL_FALCON_PAPER_EPOCH_ID", second_id)
     second_dir = root / registry.EPOCHS_DIRECTORY / second_id
     marker_path = first_dir / marker_name
     marker_path.write_text("operator review required", encoding="utf-8")

@@ -519,6 +519,10 @@ HEALTH = {
         else "CONFIGURATION_INVALID" if FALCON_PAPER_EPOCH_CONFIGURED
         else "NOT_CONFIGURED"
     ),
+    "falcon_paper_epoch_manager_cycle_completed_monotonic": None,
+    "falcon_paper_epoch_manager_cycle_max_age_seconds": max(
+        60.0, float(max(1, MANAGEMENT_SLEEP_SECONDS) * 3)
+    ),
     "falcon_paper_epoch_routing_error_type": FALCON_PAPER_EPOCH_ROUTING_ERROR,
     "last_invalid_watchlist_check": None,
     "last_watchdog_alert": None,
@@ -968,11 +972,18 @@ def _append_falcon_event_bounded(item, *, key=None):
 
         try:
             with redis_lock:
-                bandwidth_redis_set(
+                write_result = bandwidth_redis_set(
                     redis,
                     event_key,
                     bounded["serialized"],
                     caller=__name__,
+                )
+            if write_result in (None, False):
+                return _fail_falcon_events_persist(
+                    "SET_FAILED",
+                    "SET_NOT_ACKNOWLEDGED",
+                    set_operation=True,
+                    key=event_key,
                 )
         except Exception as exc:
             return _fail_falcon_events_persist(
@@ -1646,6 +1657,9 @@ def falcon_persist_paper_persistence_latch(reason, *, signal=None):
                     "version": FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_VERSION,
                     "paper_epoch_id": epoch_context.epoch_id,
                     "reconciliation_required": True,
+                    "legacy_history_status": epoch_context.legacy_history_status,
+                    "legacy_latch_sha256": epoch_context.legacy_latch_sha256,
+                    "source_commit": epoch_context.source_commit,
                     "reason": str(reason or "PERSISTENCE_FAILURE")[:120],
                     "created_at": data_hora_sp_str(),
                 }
@@ -2377,19 +2391,19 @@ def record_event(event_type, pos, extra=None):
             HEALTH["falcon_paper_epoch_routing_status"] = (
                 "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID"
             )
-            return event
+            return None
         position_epoch_id = pos.get("paper_epoch_id")
         if position_epoch_id not in (None, "", epoch_id):
             HEALTH["falcon_paper_epoch_routing_status"] = (
                 "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
             )
-            return event
+            return None
         supplied_epoch_id = event.get("paper_epoch_id")
         if supplied_epoch_id not in (None, "", epoch_id):
             HEALTH["falcon_paper_epoch_routing_status"] = (
                 "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
             )
-            return event
+            return None
         event["paper_epoch_id"] = epoch_id
 
     if cq_framework is not None:
@@ -2414,7 +2428,16 @@ def record_event(event_type, pos, extra=None):
         except Exception as exc:
             HEALTH["last_warning"] = f"cq framework event falcon: {exc}"
 
-    redis_list_append(EVENTS_KEY, event)
+    event_persisted = redis_list_append(EVENTS_KEY, event)
+    if (
+        event_persisted is not True
+        and FALCON_PAPER_EPOCH_CONFIGURED
+        and position_mode == "PAPER"
+    ):
+        HEALTH["falcon_paper_epoch_event_projection_status"] = (
+            "FALCON_PAPER_EPOCH_EVENT_PROJECTION_FAILED"
+        )
+        return None
 
     et = str(event_type or "").upper()
     if et == "SIGNAL":
@@ -6987,7 +7010,7 @@ def _falcon_process_paper_epoch_entry(sig, positions):
     sig["execution_decision"] = decision
     HEALTH["last_execution_decision"] = decision
     try:
-        record_event(
+        event_recorded = record_event(
             "SIGNAL",
             sig,
             {
@@ -7000,9 +7023,38 @@ def _falcon_process_paper_epoch_entry(sig, positions):
             },
         )
     except Exception:
+        event_recorded = None
+    if event_recorded is None:
+        latch_writer = globals().get("falcon_persist_paper_persistence_latch")
+        if callable(latch_writer):
+            try:
+                latch_writer(
+                    "FALCON_EPOCH_EVENT_HISTORY_WRITE_FAILED", signal=sig
+                )
+            except Exception:
+                pass
+        HEALTH["falcon_paper_persistence_reconciliation_required"] = True
         HEALTH["falcon_paper_epoch_event_projection_status"] = (
             "FALCON_PAPER_EPOCH_EVENT_PROJECTION_FAILED"
         )
+        decision = {
+            "allowed": False,
+            "decision": "DENY",
+            "status": "FALCON_PAPER_EPOCH_EVENT_HISTORY_WRITE_FAILED",
+            "reasons": ["FALCON_PAPER_EPOCH_EVENT_HISTORY_WRITE_FAILED"],
+            "warnings": ["posição PAPER já persistida no ledger da epoch"],
+            "sent": False,
+            "send_attempted": False,
+            "exchange_executor_called": False,
+            "paper_executor_called": True,
+            "reconciliation_required": True,
+            "trade_id": position.get("trade_id"),
+        }
+        sig["execution_decision"] = decision
+        HEALTH["last_execution_decision"] = decision
+        HEALTH["last_warning"] = decision["status"]
+        return False, decision
+    HEALTH["falcon_paper_epoch_event_projection_status"] = "PERSISTED"
     funnel_inc("sinais_enviados")
     safe_send_telegram(
         signal_message(sig), event_type="PAPER_NOTIFICATION", mode="PAPER"
@@ -15475,21 +15527,27 @@ def _falcon_manage_paper_epoch_cycle():
         HEALTH["last_warning"] = result["status"]
         return result
 
-    health_reader = globals().get("paper_integrated_health")
-    positions_reader = globals().get("get_falcon_paper_epoch_positions") or globals().get(
-        "get_paper_integrated_open_positions"
+    # A manager pass in progress is not a completed integration check. Keep
+    # HTTP health/admission fail-closed if this worker stalls mid-cycle.
+    HEALTH["falcon_paper_epoch_manager_ready"] = False
+    HEALTH["falcon_paper_epoch_manager_status"] = "MANAGEMENT_CYCLE_IN_PROGRESS"
+    HEALTH["falcon_paper_epoch_runtime_integration_ready"] = False
+    HEALTH["falcon_paper_epoch_runtime_integration_status"] = (
+        "FALCON_PAPER_EPOCH_MANAGER_CYCLE_IN_PROGRESS"
+    )
+
+    management_state_reader = globals().get(
+        "get_falcon_paper_epoch_management_state"
     )
     lifecycle_updater = globals().get("update_paper_position_price")
-    if not all(callable(fn) for fn in (health_reader, positions_reader, lifecycle_updater)):
+    if not all(callable(fn) for fn in (management_state_reader, lifecycle_updater)):
         try:
             from paper_executor_integrated import (
-                get_falcon_paper_epoch_positions,
-                paper_integrated_health,
+                get_falcon_paper_epoch_management_state,
             )
             from paper_lifecycle import update_paper_position_price
 
-            health_reader = paper_integrated_health
-            positions_reader = get_falcon_paper_epoch_positions
+            management_state_reader = get_falcon_paper_epoch_management_state
             lifecycle_updater = update_paper_position_price
         except Exception as exc:
             status = f"FALCON_PAPER_EPOCH_MANAGER_IMPORT_FAILED:{type(exc).__name__}"
@@ -15516,15 +15574,23 @@ def _falcon_manage_paper_epoch_cycle():
         return {"ok": False, "status": stable_status}
 
     try:
-        state = health_reader()
+        state = management_state_reader()
     except Exception as exc:
         return fail(f"FALCON_PAPER_EPOCH_HEALTH_READ_FAILED:{type(exc).__name__}")
     if (
         not isinstance(state, dict)
+        or state.get("ok") is not True
         or state.get("data_mount_verified") is not True
         or state.get("falcon_paper_epoch_persistence_state_ready") is not True
-        or state.get("falcon_paper_epoch_persistence_state_status")
-        != "FALCON_PAPER_EPOCH_STATE_READY"
+        or (
+            state.get("falcon_paper_epoch_persistence_state_status")
+            != "FALCON_PAPER_EPOCH_STATE_READY"
+            and not (
+                state.get("falcon_paper_epoch_management_only") is True
+                and state.get("falcon_paper_epoch_persistence_state_status")
+                == "FALCON_PAPER_EPOCH_MANAGEMENT_ONLY_RECONCILIATION_REQUIRED"
+            )
+        )
         or state.get("falcon_paper_epoch_id") != epoch_context.epoch_id
     ):
         status = (
@@ -15534,15 +15600,7 @@ def _falcon_manage_paper_epoch_cycle():
         ) or "FALCON_PAPER_EPOCH_STATE_UNVERIFIED"
         return fail(status)
 
-    try:
-        snapshot = positions_reader()
-    except Exception as exc:
-        return fail(f"FALCON_PAPER_EPOCH_POSITIONS_READ_FAILED:{type(exc).__name__}")
-    if not isinstance(snapshot, dict) or snapshot.get("ok") is not True:
-        status = (
-            snapshot.get("status") if isinstance(snapshot, dict) else None
-        ) or "FALCON_PAPER_EPOCH_POSITIONS_UNAVAILABLE"
-        return fail(status)
+    snapshot = state
     all_open_positions = snapshot.get("positions")
     if not isinstance(all_open_positions, list):
         return fail("FALCON_PAPER_EPOCH_POSITIONS_INVALID")
@@ -15685,15 +15743,26 @@ def _falcon_manage_paper_epoch_cycle():
                 )
 
     try:
-        final_state = health_reader()
+        final_state = management_state_reader()
     except Exception as exc:
         return fail(f"FALCON_PAPER_EPOCH_HEALTH_RECHECK_FAILED:{type(exc).__name__}")
+    management_only = (
+        state.get("falcon_paper_epoch_management_only") is True
+    )
     if (
         not isinstance(final_state, dict)
+        or final_state.get("ok") is not True
         or final_state.get("data_mount_verified") is not True
         or final_state.get("falcon_paper_epoch_persistence_state_ready") is not True
-        or final_state.get("falcon_paper_epoch_persistence_state_status")
-        != "FALCON_PAPER_EPOCH_STATE_READY"
+        or (
+            final_state.get("falcon_paper_epoch_persistence_state_status")
+            != "FALCON_PAPER_EPOCH_STATE_READY"
+            and not (
+                final_state.get("falcon_paper_epoch_management_only") is True
+                and final_state.get("falcon_paper_epoch_persistence_state_status")
+                == "FALCON_PAPER_EPOCH_MANAGEMENT_ONLY_RECONCILIATION_REQUIRED"
+            )
+        )
         or final_state.get("falcon_paper_epoch_id") != epoch_context.epoch_id
         or final_state.get("falcon_paper_epoch_lifecycle_log_ready") is not True
         or final_state.get("falcon_paper_epoch_lifecycle_outbox_pending") != 0
@@ -15716,7 +15785,7 @@ def _falcon_manage_paper_epoch_cycle():
         final_state.get("falcon_paper_epoch_pending_outcome"),
         safe_float(snapshot.get("pending_outcome"), 0),
     ) or 0
-    if epoch_pending_outcome > 0:
+    if epoch_pending_outcome > 0 and not management_only:
         outcome_evaluator = globals().get("evaluate_closed_paper_trades")
         if not callable(outcome_evaluator):
             try:
@@ -15738,13 +15807,14 @@ def _falcon_manage_paper_epoch_cycle():
                         else "OUTCOME_RESULT_INVALID"
                     )
         try:
-            final_state = health_reader()
+            final_state = management_state_reader()
         except Exception as exc:
             return fail(
                 f"FALCON_PAPER_EPOCH_HEALTH_RECHECK_FAILED:{type(exc).__name__}"
             )
         if (
             not isinstance(final_state, dict)
+            or final_state.get("ok") is not True
             or final_state.get("data_mount_verified") is not True
             or final_state.get("falcon_paper_epoch_persistence_state_ready") is not True
             or final_state.get("falcon_paper_epoch_persistence_state_status")
@@ -15758,7 +15828,7 @@ def _falcon_manage_paper_epoch_cycle():
             ) or "FALCON_PAPER_EPOCH_STATE_RECHECK_FAILED"
             return fail(status)
     outcome_health_reader = globals().get("outcome_evaluator_health")
-    if not callable(outcome_health_reader):
+    if not management_only and not callable(outcome_health_reader):
         try:
             from outcome_evaluator import outcome_evaluator_health
         except Exception as exc:
@@ -15766,25 +15836,26 @@ def _falcon_manage_paper_epoch_cycle():
                 f"FALCON_PAPER_EPOCH_OUTCOME_HEALTH_IMPORT_FAILED:{type(exc).__name__}"
             )
         outcome_health_reader = outcome_evaluator_health
-    try:
-        outcome_state = outcome_health_reader()
-    except Exception as exc:
-        return fail(
-            f"FALCON_PAPER_EPOCH_OUTCOME_HEALTH_READ_FAILED:{type(exc).__name__}"
-        )
-    if (
-        not isinstance(outcome_state, dict)
-        or outcome_state.get("falcon_paper_epoch_routing_ready") is not True
-        or outcome_state.get("falcon_paper_epoch_id") != epoch_context.epoch_id
-    ):
-        status = (
-            outcome_state.get("falcon_paper_epoch_routing_status")
-            if isinstance(outcome_state, dict)
-            else None
-        ) or "FALCON_PAPER_EPOCH_OUTCOME_STATE_UNVERIFIED"
-        return fail(status)
-    if outcome_state.get("falcon_paper_epoch_identity_blocked") != 0:
-        return fail("FALCON_PAPER_EPOCH_OUTCOME_IDENTITY_BLOCKED")
+    if not management_only:
+        try:
+            outcome_state = outcome_health_reader()
+        except Exception as exc:
+            return fail(
+                f"FALCON_PAPER_EPOCH_OUTCOME_HEALTH_READ_FAILED:{type(exc).__name__}"
+            )
+        if (
+            not isinstance(outcome_state, dict)
+            or outcome_state.get("falcon_paper_epoch_routing_ready") is not True
+            or outcome_state.get("falcon_paper_epoch_id") != epoch_context.epoch_id
+        ):
+            status = (
+                outcome_state.get("falcon_paper_epoch_routing_status")
+                if isinstance(outcome_state, dict)
+                else None
+            ) or "FALCON_PAPER_EPOCH_OUTCOME_STATE_UNVERIFIED"
+            return fail(status)
+        if outcome_state.get("falcon_paper_epoch_identity_blocked") != 0:
+            return fail("FALCON_PAPER_EPOCH_OUTCOME_IDENTITY_BLOCKED")
     if failures:
         return fail("FALCON_PAPER_EPOCH_MANAGER_CYCLE_INCOMPLETE:" + ",".join(failures[:4]))
 
@@ -15792,15 +15863,27 @@ def _falcon_manage_paper_epoch_cycle():
         final_state.get("falcon_paper_epoch_pending_outcome"),
         epoch_pending_outcome,
     ) or 0
+    HEALTH["falcon_paper_epoch_manager_cycle_completed_monotonic"] = (
+        time.monotonic()
+    )
+    management_only = (
+        final_state.get("falcon_paper_epoch_management_only") is True
+    )
     HEALTH["falcon_paper_epoch_manager_ready"] = True
     HEALTH["falcon_paper_epoch_manager_status"] = (
-        "MANAGED_WITH_OUTCOME_PENDING"
+        "MANAGED_WITH_RECONCILIATION_REQUIRED"
+        if management_only
+        else "MANAGED_WITH_OUTCOME_PENDING"
         if pending_outcome > 0
         else "MANAGEMENT_CYCLE_COMPLETE"
     )
-    HEALTH["falcon_paper_epoch_runtime_integration_ready"] = pending_outcome == 0
+    HEALTH["falcon_paper_epoch_runtime_integration_ready"] = (
+        pending_outcome == 0 and not management_only
+    )
     HEALTH["falcon_paper_epoch_runtime_integration_status"] = (
-        "FALCON_PAPER_EPOCH_RUNTIME_INTEGRATED"
+        "FALCON_PAPER_EPOCH_RECONCILIATION_REQUIRED_MANAGEMENT_ONLY"
+        if management_only
+        else "FALCON_PAPER_EPOCH_RUNTIME_INTEGRATED"
         if pending_outcome == 0
         else "FALCON_PAPER_EPOCH_OUTCOME_PENDING"
     )
