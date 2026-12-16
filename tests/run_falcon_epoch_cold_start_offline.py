@@ -5,7 +5,10 @@ The parent only starts copies of this file. Each child installs the standard
 offline guards before importing project code. Redis scan and heartbeat are fake
 by default. Add --runtime for Flask, real manager cycles and fake Redis GET/SET.
 Use --fail-signals or --fail-events to lose a Redis acknowledgement after fill.
+Use --scanner for synthetic OHLCV through the actual Falcon scanner and analyzer.
 """
+from contextlib import ExitStack
+from datetime import datetime, timezone
 from pathlib import Path
 import json
 import os
@@ -56,12 +59,19 @@ def simulate(phase, root):
     assert executor.REAL_EXECUTION_ENABLED is False
     args = dict(data_root=root, epoch_id=EPOCH, source_commit=COMMIT)
     latch = root / registry.LEGACY_LATCH_FILENAME
+    runtime = os.environ.pop("CQ_OFFLINE_RUNTIME", "")
     if phase == "open":
         assert not list(root.iterdir())
         with latch.open("xb") as handle:
             handle.write(LATCH)
         scan = SimpleNamespace(scan=lambda cursor, match, count: (0, []))
-        with patch.object(activation, "_redis_client_from_env", return_value=scan):
+        with ExitStack() as setup:
+            setup.enter_context(patch.object(activation, "_redis_client_from_env", return_value=scan))
+            if runtime == "--scanner":
+                # Fixed activation boundary: 09:45 NY on the preceding session.
+                for module in (staging, activation):
+                    clock = setup.enter_context(patch.object(module, "datetime", wraps=datetime))
+                    clock.now.return_value = datetime(2026, 12, 15, 14, 45, tzinfo=timezone.utc)
             staging.prepare_falcon_paper_epoch(**args, signal_candle_cutoff_ms=1)
             assert activation.activate_falcon_paper_epoch(
                 **args, confirm_epoch_id=EPOCH, confirm_source_commit=COMMIT,
@@ -83,7 +93,6 @@ def simulate(phase, root):
     plan = build_falcon_paper_epoch_plan(signal, paper_epoch_id=EPOCH, signal_candle_cutoff_ms=cutoff)
     assert plan["capital_allocated"] == 10 and plan["requested_qty"] == 0.1
 
-    runtime = os.environ.pop("CQ_OFFLINE_RUNTIME", "")
     failure = runtime.removeprefix("--fail-") if runtime.startswith("--fail-") else None
     before = executor.paper_integrated_health()
     assert before["falcon_paper_epoch_runtime_integration_ready"] is False
@@ -115,7 +124,7 @@ def simulate(phase, root):
     positions = ctx.state_path("paper_positions")
     if runtime:
         fixture = runpy.run_path(str(HERE.with_name("falcon_epoch_runtime_fixture.py")))
-        fixture["runtime_cycle"](phase, ctx, signal, root, failure)
+        fixture["runtime_cycle"](phase, ctx, signal, root, failure, scanner=runtime == "--scanner")
     else:
         sys.modules["main"] = SimpleNamespace(LOADED_BOTS={"FALCON": SimpleNamespace(HEALTH=manager)})
         direct_cycle(phase, ctx, plan, manager, positions, assert_denied if phase == "open" else None)
@@ -222,8 +231,8 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] in ("open", "close", "replay"):
         simulate(sys.argv[1], Path(sys.argv[2]))
         return
-    if sys.argv[1:] not in ([], ["--runtime"], ["--fail-signals"], ["--fail-events"]):
-        raise SystemExit("Expected no flags, --runtime, --fail-signals or --fail-events")
+    if sys.argv[1:] not in ([], ["--runtime"], ["--scanner"], ["--fail-signals"], ["--fail-events"]):
+        raise SystemExit("Expected no flags, --runtime, --scanner, --fail-signals or --fail-events")
     allowed = ("SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "PATH", "LANG", "LC_ALL")
     env = {key: os.environ[key] for key in allowed if key in os.environ}
     if sys.argv[1:]:

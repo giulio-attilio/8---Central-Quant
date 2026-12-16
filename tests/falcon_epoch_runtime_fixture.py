@@ -6,10 +6,141 @@ No runtime threads, external Redis, notifications, venue or actual order endpoin
 import json
 import os
 import platform
+from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
-def runtime_cycle(phase, ctx, signal, root, failure):
+def start_falcon(main):
+    """Load through Central and capture its actual worker registrations, never start threads."""
+    load = main.load_bot
+    workers = {}
+
+    def load_offline(key, cfg):
+        assert key == "FALCON"
+        bot = load(key, cfg)
+        start = bot.start_central_bot_threads
+
+        def thread(*, target, args, daemon):
+            name, loop = args
+            assert daemon and target is bot.run_thread_guarded
+            assert name not in workers
+            return SimpleNamespace(start=lambda: workers.update({name: loop}))
+
+        def register():
+            with patch.object(bot, "threading", SimpleNamespace(Thread=thread)), patch.object(
+                bot, "safe_send_telegram", return_value=True
+            ):
+                start()
+
+        bot.start_central_bot_threads = register
+        return bot
+
+    assert not main.LOADED_BOTS and not main.BOT_THREADS_STARTED
+    with patch.object(main, "load_bot", load_offline):
+        main.start_enabled_bots()
+    assert set(main.LOADED_BOTS) == main.BOT_THREADS_STARTED == {"FALCON"}
+    bot = main.LOADED_BOTS["FALCON"]
+    assert bot.record_event._history_single_writer is True
+    assert workers == {"scanner": bot.scanner_loop, "management": bot.management_loop,
+                       "watchdog": bot.watchdog_loop, "summary": bot.summary_loop}
+    return bot
+
+
+def run_once(bot, name, loop, interval):
+    """Run the real guarded loop up to its first scheduled sleep."""
+    class EndCycle(BaseException):
+        pass
+
+    def stop(seconds):
+        assert seconds == interval
+        raise EndCycle
+
+    with patch.object(bot, "time", wraps=bot.time) as clock:
+        clock.sleep.side_effect = stop
+        try:
+            bot.run_thread_guarded(name, loop)
+        except EndCycle:
+            pass
+        else:
+            raise AssertionError(f"{name} returned before completing its cycle")
+    assert bot.HEALTH["last_error"] is None, bot.HEALTH["last_error"]
+    assert bot.RUNTIME_DRAIN.wait_for_shutdown_work(0)
+
+
+def scan_once(bot, root, candle_ts):
+    """One 09:45 NY breakout, followed by a deliberately extreme unclosed candle."""
+    interval = 900_000
+    prices = []
+    for back in range(100, 0, -1):
+        close = 98.5 - (back - 1) * 0.05
+        prices.append([candle_ts - back * interval, close - 0.05,
+                       close + 0.5, close - 0.5, close, 100.0])
+    prices.extend([
+        [candle_ts, 98.5, 100.5, 98.0, 100.0, 500.0],
+        [candle_ts + interval, 100.0, 190.0, 50.0, 185.0, 900.0],
+    ])
+    watchlist = root / "offline-watchlist.json"
+    watchlist.write_text('["BTCUSDT"]', encoding="utf-8")
+    calls = []
+
+    def candles(symbol, *, timeframe, limit):
+        calls.append((symbol, timeframe, limit))
+        return prices
+
+    with patch.object(bot, "WATCHLIST_FILE", str(watchlist)), patch.object(
+        bot, "exchange", SimpleNamespace(fetch_ohlcv=candles)
+    ):
+        run_once(bot, "scanner", bot.scanner_loop, bot.SCAN_SLEEP_SECONDS)
+    assert calls == [("BTC/USDT:USDT", "15m", bot.OHLCV_LIMIT)], calls
+    assert bot.HEALTH["watchlist_source"] == str(watchlist)
+    return bot.HEALTH["last_signals_sent"]
+
+
+def check_report(bot, ctx, phase, stored, records):
+    import outcome_evaluator
+    # Anchor daily assertions to the simulated trade, even across UTC midnight.
+    closed = phase != "open"
+    now = datetime.fromtimestamp(stored["closed_epoch" if closed else "opened_epoch"], bot.TIMEZONE_BR)
+    opened = datetime.fromtimestamp(stored["opened_epoch"], bot.TIMEZONE_BR)
+    with patch.object(bot, "agora_sp", return_value=now), patch.dict(records, {
+        bot.SIGNALS_KEY: "[]",
+        bot.TRADES_KEY: "[]",
+        bot.EVENTS_KEY: "[]",
+    }):
+        report = bot.health_payload()
+        assert report["ok"]
+        assert report["signals_today"] == int(opened.date() == now.date())
+        assert report["trades_closed_today"] == int(closed)
+        assert report["stops_today"] == int(closed)
+        trades = bot.trades_today()
+        if closed:
+            trade, = trades
+            assert trade["result_pct"] == -6 and trade["result_r"] == stored["r_result"]
+            assert trade["giveback_pct"] == 6
+            assert bot.trades_month() == trades
+            summary = bot.build_summary("DIA", trades)
+            assert "Trades encerrados: 1" in summary and "Stops hoje: 1" in summary
+            assert "-6,00%" in summary and "Loss: 1" in summary
+            with patch.object(outcome_evaluator, "_read_falcon_paper_epoch_outcome_log", return_value=[]):
+                import paper_executor_integrated as executor
+                status = "FALCON_PAPER_EPOCH_OUTCOME_RECONCILIATION_INVALID"
+                health = executor.paper_integrated_health()
+                assert not health["falcon_paper_epoch_admission_ready"], "missing outcome admitted"
+                assert health["falcon_paper_epoch_runtime_integration_status"] == status
+                attempt = executor.execute_paper_from_engine(stored["raw_plan"])
+                assert attempt["payload"]["status"] == status, attempt["payload"]["status"]
+                try:
+                    bot.health_payload()
+                except RuntimeError as exc:
+                    assert str(exc) == "FALCON_PAPER_EPOCH_REPORT_UNAVAILABLE"
+                else:
+                    raise AssertionError("reported a closed trade without its outcome")
+        else:
+            assert not trades
+
+
+def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False):
     import socket
     assert socket.create_connection.__name__ == "forbidden"
     assert os.environ["CENTRAL_AUTO_START_RUNTIME"] == "false"
@@ -26,10 +157,9 @@ def runtime_cycle(phase, ctx, signal, root, failure):
         exchange_manager, "get_exchange", return_value=object()
     ):
         import main
-        bot = main.load_bot("FALCON", main.BOT_CONFIGS["FALCON"])
+        bot = start_falcon(main)
     assert not main.CENTRAL_RUNTIME_STARTED and not main.CENTRAL_RUNTIME_READY
     assert bot.FALCON_PAPER_EPOCH_CONTEXT.epoch_id == ctx.epoch_id
-    main.LOADED_BOTS["FALCON"] = bot
     client = main.app.test_client()
     prefix = "/paper_integrated/"
     routes = ("health", "falcon_epoch/state", "falcon_epoch/events")
@@ -54,6 +184,8 @@ def runtime_cycle(phase, ctx, signal, root, failure):
     rejected = []
     busy_at_write = []
     allowed = {ctx.redis_key("falcon:" + key) for key in ("events", "signals", "trades", "funnel")}
+    if scanner:
+        allowed.add(ctx.redis_key("falcon:last_scanned_candles_by_symbol"))
     touched = set()
 
     def get(key):
@@ -85,12 +217,12 @@ def runtime_cycle(phase, ctx, signal, root, failure):
             assert len(initial["open_positions"]) == int(phase == "close")
         latch = ctx.state_path("reconciliation_latch")
         previous = latch.read_bytes()
-        result = bot._falcon_manage_paper_epoch_cycle()
-        assert result["ok"], result["status"]
+        run_once(bot, "management", bot.management_loop, bot.MANAGEMENT_SLEEP_SECONDS)
+        assert bot.HEALTH["falcon_paper_epoch_manager_ready"]
         assert quote.call_count == int(phase == "close")
         health = read("health")
         if latched:
-            assert result["status"] == "MANAGED_WITH_RECONCILIATION_REQUIRED"
+            assert bot.HEALTH["falcon_paper_epoch_manager_status"] == "MANAGED_WITH_RECONCILIATION_REQUIRED"
             assert not health["falcon_paper_epoch_admission_ready"]
             assert not health["falcon_paper_epoch_runtime_integration_ready"]
             assert latch.read_bytes() == previous
@@ -126,7 +258,27 @@ def runtime_cycle(phase, ctx, signal, root, failure):
                 assert not accepted and detail["status"] == "ENTRY_BLOCKED_RUNTIME_DRAIN"
                 assert not detail.get("paper_executor_called")
                 assert pristine == snapshot() and not touched
-        if phase != "close":
+        if scanner:
+            ts = ctx.signal_candle_cutoff_ms + 86_400_000
+            if phase == "open":
+                assert scan_once(bot, root, ctx.signal_candle_cutoff_ms) == 0
+                assert bot.HEALTH["last_execution_decision"]["status"] == (
+                    "FALCON_SIGNAL_CANDLE_PRECEDES_EPOCH_CUTOFF"
+                )
+                assert not read("falcon_epoch/state")["positions"] and not notify.called
+                assert scan_once(bot, root, ts) == 1, bot.HEALTH.get("last_warning")
+                assert notify.call_count == 1
+                assert bot.HEALTH["last_execution_decision"]["status"] == "PAPER_OPENED"
+            else:
+                assert json.loads(records[bot.LAST_CANDLES_KEY]) == {"BTCUSDT": ts}
+                if phase == "replay":
+                    assert scan_once(bot, root, ts) == 0
+                    records.pop(bot.LAST_CANDLES_KEY)
+                    assert scan_once(bot, root, ts) == 0
+                    assert bot.had_trade_today("BTCUSDT", "2026-12-16")
+                    assert not notify.called
+            assert bot.RUNTIME_DRAIN.wait_for_shutdown_work(0)
+        elif phase != "close":
             signal.update(direction="LONG", range_start_ny="09:30", range_end_ny="09:45",
                           range_minutes=15, range_high=99.0, range_low=95.0)
             assert bot.had_trade_today(signal["symbol"], signal["ny_date"]) == (phase == "replay")
@@ -158,11 +310,27 @@ def runtime_cycle(phase, ctx, signal, root, failure):
         position, = state["positions"]
         assert position["simulated_fill"]["filled_quantity"] == 0.1
         assert position["simulated_fill"]["exchange_order_sent"] is False
-        assert position["simulated_disaster_stop"]["trigger_price"] == 95
+        if scanner:
+            row, = json.loads(records[bot.SIGNALS_KEY])
+            stored, = json.loads(ctx.state_path("paper_positions").read_bytes())
+            payload = stored["raw_plan"]["payload"]
+            assert row["signal_ts"] == payload["signal_ts"] == ts
+            assert row["ny_date"] == position["ny_date"] == "2026-12-16"
+            assert row["setup"] == "FALCON15" and row["side"] == "LONG"
+            assert row["entry"] == position["entry"] == 100.0
+            assert row["range_low"] == 98 and row["range_high"] == 99
+            assert row["paper_executor_trade_id"] == stored["trade_id"]
+            assert row["signal_id"] == payload["signal_id"]
+            assert bot.falcon_signal_identity_receipt(row) == payload["signal_identity_receipt"]
+            assert 94 < row["stop"] == position["simulated_disaster_stop"]["trigger_price"] < 98
+            check_report(bot, ctx, phase, stored, records)
+        else:
+            assert position["simulated_disaster_stop"]["trigger_price"] == 95
         assert position["status"] == ("OPEN" if phase == "open" else "CLOSED")
         assert len(json.loads(records[bot.SIGNALS_KEY])) == 1
         assert events["count"] >= 1 and all(
             row["paper_epoch_id"] == ctx.epoch_id for row in events["events"]
         )
-        assert set(records) <= allowed and touched <= allowed
+        assert set(records) <= allowed, set(records) - allowed
+        assert touched <= allowed, touched - allowed
         assert not (root / "shared_registry.json").exists()

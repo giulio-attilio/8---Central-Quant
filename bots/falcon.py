@@ -49,6 +49,7 @@ from paper_state_storage import (
 )
 from falcon_paper_epoch_registry import (
     EPOCH_REDIS_KEYS,
+    PAPER_DISASTER_REASON,
     PERSISTENCE_LATCH_VERSION as FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_VERSION,
     falcon_paper_epoch_modes_are_paper,
     load_configured_active_falcon_paper_epoch_context,
@@ -7602,35 +7603,93 @@ def calc_stats(trades):
     }
 
 
+def _epoch_summary_rows():
+    """Project only validated epoch rows into the existing Falcon summary format."""
+    from paper_executor_integrated import falcon_paper_epoch_report_snapshot
+
+    def br_stamp(seconds):
+        if type(seconds) not in (float, int) or not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError("invalid epoch timestamp")
+        return datetime.fromtimestamp(seconds, TIMEZONE_BR).strftime("%d/%m/%Y %H:%M:%S")
+
+    try:
+        positions, transitions = falcon_paper_epoch_report_snapshot(
+            FALCON_PAPER_EPOCH_CONTEXT.epoch_id
+        )
+        signals, trades, events = [], [], []
+        for row in positions:
+            base = {key: row[key] for key in ("symbol", "side", "setup", "trade_id", "paper_epoch_id")}
+            signals.append(dict(base, created_at=br_stamp(row["opened_epoch"])))
+            if row["status"] != "CLOSED":
+                continue
+            if any(type(row[key]) not in (int, float) or not math.isfinite(row[key])
+                   for key in ("pnl_pct", "r_result")):
+                raise ValueError("invalid epoch result")
+            trades.append(dict(
+                base, closed_at=br_stamp(row["closed_epoch"]),
+                result_pct=row["pnl_pct"], result_r=row["r_result"],
+                giveback_pct=safe_float(row.get("mfe_pct")) - row["pnl_pct"],
+                giveback_r=safe_float(row.get("mfe_r")) - row["r_result"],
+                **{key: row.get(key) for key in (
+                    "tp50_hit", "mfe_pct", "mae_pct", "mfe_r", "mae_r"
+                )},
+            ))
+        kinds = {"PAPER_TP50_HIT": "TP50", "PAPER_BREAKEVEN_SET": "BE",
+                 "PAPER_TRAILING_STOP_SET": "TRAILING"}
+        for name, timestamp, reason in transitions:
+            kind = kinds.get(name)
+            if name == "PAPER_TRADE_CLOSED" and reason in ("STOP_HIT", PAPER_DISASTER_REASON):
+                kind = "STOP"
+            if kind:
+                events.append({"event_type": kind, "created_at": br_stamp(timestamp)})
+        return trades, signals, events
+    except Exception:
+        raise RuntimeError("FALCON_PAPER_EPOCH_REPORT_UNAVAILABLE") from None
+
+
 def trades_today():
     br_date = date_key_br()
-    return [t for t in get_trades() if str(t.get("closed_at", "")).startswith(br_date)]
+    trades = _epoch_summary_rows()[0] if FALCON_PAPER_EPOCH_CONFIGURED else get_trades()
+    return [t for t in trades if str(t.get("closed_at", "")).startswith(br_date)]
 
 
 def trades_month():
     br_month = month_key_br()
-    return [t for t in get_trades() if br_month in str(t.get("closed_at", ""))]
+    trades = _epoch_summary_rows()[0] if FALCON_PAPER_EPOCH_CONFIGURED else get_trades()
+    return [t for t in trades if br_month in str(t.get("closed_at", ""))]
 
 
 def signals_today():
     br_date = date_key_br()
-    return [s for s in get_signals() if str(s.get("created_at", "")).startswith(br_date)]
+    signals = _epoch_summary_rows()[1] if FALCON_PAPER_EPOCH_CONFIGURED else get_signals()
+    return [s for s in signals if str(s.get("created_at", "")).startswith(br_date)]
 
 
 def signals_month():
     br_month = month_key_br()
-    return [s for s in get_signals() if br_month in str(s.get("created_at", ""))]
+    signals = _epoch_summary_rows()[1] if FALCON_PAPER_EPOCH_CONFIGURED else get_signals()
+    return [s for s in signals if br_month in str(s.get("created_at", ""))]
 
 
 def refresh_health_stats():
     # Limpa warning antigo do getUpdates quando os comandos estão centralizados na Central.
     if "getUpdates 409" in str(HEALTH.get("last_warning") or ""):
         HEALTH["last_warning"] = None
-    month_trades = trades_month()
-    month_signals = signals_month()
-    today_trades = trades_today()
-    today_signals = signals_today()
-    today_events = [e for e in get_events() if str(e.get("created_at", "")).startswith(date_key_br())]
+    # Global incidents and Redis projections are not an epoch ledger.
+    if FALCON_PAPER_EPOCH_CONFIGURED:
+        trades, signals, events = _epoch_summary_rows()
+        today, month = date_key_br(), month_key_br()
+        month_trades = [t for t in trades if month in t["closed_at"]]
+        month_signals = [s for s in signals if month in s["created_at"]]
+        today_trades = [t for t in month_trades if t["closed_at"].startswith(today)]
+        today_signals = [s for s in month_signals if s["created_at"].startswith(today)]
+    else:
+        month_trades = trades_month()
+        month_signals = signals_month()
+        today_trades = trades_today()
+        today_signals = signals_today()
+        events = get_events()
+    today_events = [e for e in events if str(e.get("created_at", "")).startswith(date_key_br())]
     stats = calc_stats(month_trades)
 
     HEALTH["funnel_today"] = funnel_snapshot()
@@ -7756,8 +7815,12 @@ def maybe_send_monthly_summary():
     key = f"{MONTHLY_SUMMARY_KEY}:{previous_label}"
     if redis_get_json(key, False):
         return
-    trades = [t for t in get_trades() if previous_label in str(t.get("closed_at", ""))]
-    period_signals = [s for s in get_signals() if previous_label in str(s.get("created_at", ""))]
+    if FALCON_PAPER_EPOCH_CONFIGURED:
+        all_trades, all_signals, _ = _epoch_summary_rows()
+    else:
+        all_trades, all_signals = get_trades(), get_signals()
+    trades = [t for t in all_trades if previous_label in str(t.get("closed_at", ""))]
+    period_signals = [s for s in all_signals if previous_label in str(s.get("created_at", ""))]
     safe_send_telegram(build_summary(f"MÊS {previous_label}", trades, period_signals_override=period_signals), event_type="AUTOMATIC_MONTHLY_SUMMARY", mode="PAPER")
     redis_set_json(key, True)
 

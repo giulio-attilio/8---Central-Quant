@@ -119,6 +119,14 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         }
         for name in ("paper_log", "lifecycle_log", "outcome_log"):
             paths[name].touch(exist_ok=True)
+        if not paths["outcome_stats"].exists():
+            paths["outcome_stats"].write_text(json.dumps({
+                "falcon_paper_epoch_id": epoch_id,
+                "by_bot": {},
+                "evaluated_trade_ids": [],
+                "evaluated_closed_execution_keys": [],
+                "evaluated_closed_executions": [],
+            }), encoding="utf-8")
         return SimpleNamespace(
             epoch_id=epoch_id,
             source_commit="a" * 40,
@@ -1204,6 +1212,41 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         )
         self.assertFalse(self.positions_file.exists())
         self.assertFalse(self.seen_file.exists())
+
+    def test_epoch_rechecks_durable_results_even_with_fresh_manager(self):
+        context, paths = self._configure_epoch_fixture()
+        # Exercise the real latch gate instead of the fixture's default blanket denial.
+        self.enterContext(mock.patch.object(
+            paper_executor, "_falcon_paper_reconciliation_gate", _FALCON_PAPER_RECONCILIATION_GATE_IMPL
+        ))
+        self._install_ready_manager()
+        paths["paper_positions"].write_text("[]", encoding="utf-8")
+        paths["paper_seen"].write_text("{}", encoding="utf-8")
+        paths["reconciliation_latch"].write_text(
+            json.dumps(self._epoch_latch_payload(context)), encoding="utf-8"
+        )
+        plan = self._epoch_plan(context)
+        self.assertTrue(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
+        status = "FALCON_PAPER_EPOCH_OUTCOME_RECONCILIATION_INVALID"
+        for name, invalid in (
+            ("outcome_stats", "{}"),
+            ("outcome_stats", '{"falcon_paper_epoch_id":"foreign"}'),
+            ("outcome_log", "{"),
+            ("outcome_log", '{"event":"PAPER_OUTCOME_EVALUATED","paper_epoch_id":"foreign"}'),
+        ):
+            with self.subTest(name=name, invalid=invalid):
+                original = paths[name].read_bytes()
+                paths[name].write_text(invalid, encoding="utf-8")
+                before = {key: path.read_bytes() for key, path in paths.items()}
+                health = paper_executor.paper_integrated_health()
+                self.assertFalse(health["falcon_paper_epoch_admission_ready"])
+                self.assertFalse(health["falcon_paper_epoch_runtime_integration_ready"])
+                self.assertEqual(health["falcon_paper_epoch_admission_status"], status)
+                attempt = paper_executor.execute_paper_from_engine(plan)
+                self.assertFalse(attempt["ok"])
+                self.assertEqual(attempt["payload"]["status"], status)
+                self.assertEqual(before, {key: path.read_bytes() for key, path in paths.items()})
+                paths[name].write_bytes(original)
 
     def test_epoch_health_blocks_pending_or_invalid_lifecycle_storage(self):
         context, paths = self._configure_epoch_fixture("epoch-lifecycle-health-test")

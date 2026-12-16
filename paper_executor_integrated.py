@@ -718,6 +718,11 @@ def _falcon_paper_epoch_lifecycle_storage_state(context, positions):
                 else "FALCON_PAPER_EPOCH_LIFECYCLE_STORAGE_READY"
             ),
             "pending_count": pending_count,
+            "transitions": [
+                (event["paper_event"], event.get("epoch"), event.get("close_reason"))
+                for event in lifecycle_events.values()
+                if event["paper_event"] != "PAPER_PRICE_UPDATED"
+            ],
         }
     except Exception as exc:
         return {
@@ -987,6 +992,7 @@ def _falcon_paper_epoch_runtime_state(
         "lifecycle_log_ready": lifecycle_state.get("ready") is True,
         "lifecycle_log_status": lifecycle_state.get("status"),
         "lifecycle_outbox_pending_count": lifecycle_state.get("pending_count"),
+        "transitions": lifecycle_state.get("transitions"),
         "entry_log_ready": True,
         "entry_log_status": entry_log_state.get("status"),
         "entry_log_event_count": entry_log_state.get("event_count"),
@@ -1075,6 +1081,42 @@ def get_falcon_paper_epoch_state() -> Dict[str, Any]:
             "pending_outcome": state["pending_outcome_count"],
             "source": "falcon_paper_epoch_ledger",
         }
+
+
+def _epoch_result_error(context, positions):
+    """Caller holds the ledger lock. A manager heartbeat cannot prove current results."""
+    if any(row["status"] == "CLOSED" and row.get("outcome_evaluated") is not True
+           for row in positions):
+        return "FALCON_PAPER_EPOCH_OUTCOME_PENDING"
+    try:
+        from outcome_evaluator import require_reconciled_falcon_epoch_results
+
+        require_reconciled_falcon_epoch_results(context, positions)
+    except Exception:
+        return "FALCON_PAPER_EPOCH_OUTCOME_RECONCILIATION_INVALID"
+    return None
+
+
+def falcon_paper_epoch_report_snapshot(expected_epoch_id):
+    """One reconciled read for summaries; never use Redis or legacy fallback."""
+    with _PAPER_EXECUTION_LOCK:
+        state = _falcon_paper_epoch_runtime_state()
+        if (
+            state.get("ready") is not True
+            or state.get("epoch_id") != expected_epoch_id
+            or state.get("lifecycle_log_ready") is not True
+            or state.get("lifecycle_outbox_pending_count") != 0
+            or state.get("pending_outcome_count") != 0
+            or not isinstance(state.get("transitions"), list)
+        ):
+            raise ValueError("FALCON_PAPER_EPOCH_REPORT_UNAVAILABLE")
+        context = load_configured_active_falcon_paper_epoch_context(data_root=DATA_DIR)
+        if context is None or context.epoch_id != expected_epoch_id:
+            raise ValueError("FALCON_PAPER_EPOCH_REPORT_CONTEXT_INVALID")
+        error = _epoch_result_error(context, state["positions"])
+        if error:
+            raise ValueError(error)
+        return state["positions"], state["transitions"]
 
 
 def get_falcon_paper_epoch_management_state() -> Dict[str, Any]:
@@ -1603,11 +1645,8 @@ def execute_paper_from_engine(engine_payload: Dict[str, Any]) -> Dict[str, Any]:
                 error = epoch_plan_error(
                     plan, cutoff_ms=getattr(epoch_context, "signal_candle_cutoff_ms", None)
                 )
-            if not error and any(
-                row["status"] == "CLOSED" and row.get("outcome_evaluated") is not True
-                for row in positions
-            ):
-                error = "FALCON_PAPER_EPOCH_OUTCOME_PENDING"
+            if not error:
+                error = _epoch_result_error(epoch_context, positions)
             if not error:
                 manager = _falcon_paper_epoch_manager_gate()
                 if manager.get("ready") is not True:
@@ -2056,6 +2095,10 @@ def _paper_integrated_health_locked() -> Dict[str, Any]:
         epoch_admission_ready = False
         epoch_runtime_integration_ready = False
         epoch_admission_status = "FALCON_PAPER_EPOCH_LIFECYCLE_OUTBOX_PENDING"
+    elif result_error := _epoch_result_error(epoch_context, epoch_runtime_state["positions"]):
+        epoch_admission_ready = False
+        epoch_runtime_integration_ready = False
+        epoch_admission_status = result_error
     elif max_open_positions is None or max_open_positions <= 0:
         epoch_admission_ready = False
         epoch_runtime_integration_ready = False

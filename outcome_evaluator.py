@@ -500,6 +500,22 @@ def _falcon_epoch_outcome_records_reconcile(
     return True
 
 
+def require_reconciled_falcon_epoch_results(context, positions):
+    """For admission and reports: caller holds PAPER_STATE_LOCK on the validated snapshot."""
+    epoch_id = context.epoch_id
+    stats = _read_state_json(context.state_path("outcome_stats"), {}, required=True)
+    events = _read_falcon_paper_epoch_outcome_log(context.state_path("outcome_log"), epoch_id)
+    closed = [row for row in positions if row["status"] == "CLOSED"]
+    if (
+        not _falcon_epoch_outcome_stats_are_valid(stats, epoch_id)
+        or not _falcon_epoch_outcome_records_reconcile(positions, stats, events, epoch_id)
+        or len(events) != len(closed)
+        or len(stats["evaluated_closed_executions"]) != len(closed)
+        or any(row.get("outcome_evaluated") is not True for row in closed)
+    ):
+        raise ValueError("FALCON_PAPER_EPOCH_OUTCOME_RECONCILIATION_INVALID")
+
+
 def _safe_float(value: Any, default: float = 0.0) -> float:
     try:
         if value is None:
