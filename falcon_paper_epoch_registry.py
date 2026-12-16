@@ -695,7 +695,9 @@ def load_configured_active_falcon_paper_epoch_context(
     if not epoch_id or not source_commit:
         raise ValueError("FALCON_PAPER_EPOCH_CONFIGURATION_INCOMPLETE")
 
-    falcon_mode = os.environ.get("FALCON_MODE", "paper").strip().upper()
+    # Restart must attest the same explicit PAPER controls as activation.
+    # Do not infer readiness from absent settings when an epoch is selected.
+    falcon_mode = os.environ.get("FALCON_MODE", "").strip().upper()
     if falcon_mode != "PAPER":
         raise ValueError("FALCON_PAPER_EPOCH_REQUIRES_PAPER_MODE")
     paper_enabled = os.environ.get(
@@ -703,7 +705,7 @@ def load_configured_active_falcon_paper_epoch_context(
     ).strip().lower()
     if paper_enabled not in _TRUE_ENV_VALUES:
         raise ValueError("FALCON_PAPER_EPOCH_REQUIRES_PAPER_EXECUTION")
-    if os.environ.get("BROKER_DRY_RUN", "true").strip().lower() not in _TRUE_ENV_VALUES:
+    if os.environ.get("BROKER_DRY_RUN", "").strip().lower() not in _TRUE_ENV_VALUES:
         raise ValueError("FALCON_PAPER_EPOCH_REQUIRES_BROKER_DRY_RUN")
     for variable in (
         "ENABLE_REAL_TRADING",

@@ -254,11 +254,11 @@ def consultar_central_risk_manager(sinal, motivo="ENTRY"):
         if EXECUTION_MODE in {"PAPER", "VERIFY"} and callable(dispatcher):
             try:
                 data = dispatcher(payload)
-            except Exception as exc:
+            except Exception:
                 return {
                     "allowed": False,
                     "decision": "DENY",
-                    "reasons": [f"Falha no despacho local da Central: {exc}"],
+                    "reasons": ["CENTRAL_LOCAL_RISK_UNAVAILABLE"],
                     "warnings": [],
                     "source": "in_process_error",
                     "payload": payload,

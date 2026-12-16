@@ -806,8 +806,11 @@ def test_partial_epoch_configuration_fails_before_filesystem_access(
     "variable,value,error",
     [
         ("FALCON_MODE", "LIVE", "REQUIRES_PAPER_MODE"),
+        ("FALCON_MODE", None, "REQUIRES_PAPER_MODE"),
         ("CENTRAL_PAPER_EXECUTION_ENABLED", "false", "REQUIRES_PAPER_EXECUTION"),
+        ("CENTRAL_PAPER_EXECUTION_ENABLED", None, "REQUIRES_PAPER_EXECUTION"),
         ("BROKER_DRY_RUN", "false", "REQUIRES_BROKER_DRY_RUN"),
+        ("BROKER_DRY_RUN", None, "REQUIRES_BROKER_DRY_RUN"),
         ("ENABLE_REAL_TRADING", "true", "REJECTS_LIVE_CAPABILITY"),
         ("ENABLE_REAL_TRADING", "sim", "REJECTS_LIVE_CAPABILITY"),
         ("CENTRAL_REAL_EXECUTION_ENABLED", "true", "REJECTS_LIVE_CAPABILITY"),
@@ -825,7 +828,10 @@ def test_configured_epoch_rejects_live_capable_modes_before_file_access(
     monkeypatch.setenv("ENABLE_REAL_TRADING", "false")
     monkeypatch.setenv("CENTRAL_REAL_EXECUTION_ENABLED", "false")
     monkeypatch.setenv("CENTRAL_REAL_PILOT_ENABLED", "false")
-    monkeypatch.setenv(variable, value)
+    if value is None:
+        monkeypatch.delenv(variable, raising=False)
+    else:
+        monkeypatch.setenv(variable, value)
 
     with pytest.raises(ValueError, match=error):
         epoch_registry.load_configured_active_falcon_paper_epoch_context(

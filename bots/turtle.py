@@ -1578,14 +1578,14 @@ def call_turtle_risk_guard(sig):
         if callable(dispatcher):
             try:
                 data = dispatcher(payload)
-            except Exception as exc:
+            except Exception:
                 return {
                     "ok": False,
                     "allowed": False,
                     "decision": "DENY",
                     "source": "CENTRAL_IN_PROCESS_ERROR",
-                    "reasons": [f"Turtle Risk Guard Connector V1: despacho local falhou: {exc}"],
-                    "warnings": [str(exc)],
+                    "reasons": ["CENTRAL_LOCAL_RISK_UNAVAILABLE"],
+                    "warnings": [],
                     "payload": payload,
                     "version": TURTLE_RISK_GUARD_CONNECTOR_VERSION,
                 }

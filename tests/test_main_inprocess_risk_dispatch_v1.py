@@ -350,6 +350,8 @@ def test_invalid_or_raising_direct_provider_fails_closed_without_http_fallback(r
     failed = runner("PAPER", raises, requests)
     assert failed["allowed"] is False
     assert failed["decision"] == "DENY"
+    assert "synthetic provider failure" not in repr(failed)
+    assert "CENTRAL_LOCAL_RISK_UNAVAILABLE" in repr(failed)
     assert requests.calls == []
 
 
@@ -398,6 +400,8 @@ def test_other_official_paper_bots_fail_closed_on_invalid_local_result(runner):
 
     result = runner(raises, requests)
     assert result["allowed"] is False
+    assert "synthetic provider failure" not in repr(result)
+    assert "CENTRAL_LOCAL_RISK_UNAVAILABLE" in repr(result)
     assert requests.calls == []
 
 

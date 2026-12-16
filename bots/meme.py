@@ -622,11 +622,11 @@ def consultar_central_risk_manager(s):
         if MEME_EXECUTION_MODE in {"PAPER", "VERIFY"} and callable(dispatcher):
             try:
                 data = dispatcher(payload)
-            except Exception as exc:
+            except Exception:
                 return {
                     "allowed": False,
                     "decision": "DENY",
-                    "reason": f"Erro no despacho local do Risk Manager: {exc}",
+                    "reason": "CENTRAL_LOCAL_RISK_UNAVAILABLE",
                     "raw": {},
                     "http_status": None,
                     "dispatch_transport": "IN_PROCESS",

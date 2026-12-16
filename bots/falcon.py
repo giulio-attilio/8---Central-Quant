@@ -3302,7 +3302,18 @@ def central_can_open_trade(sig, positions=None):
     try:
         dispatcher = globals().get("CENTRAL_CAN_OPEN_TRADE_DISPATCH")
         if FALCON_MODE in {"PAPER", "VERIFY"} and callable(dispatcher):
-            data = dispatcher(payload)
+            try:
+                data = dispatcher(payload)
+            except Exception:
+                return {
+                    "allowed": False,
+                    "decision": "DENY",
+                    "reasons": ["CENTRAL_LOCAL_RISK_UNAVAILABLE"],
+                    "warnings": [],
+                    "dispatch_transport": "IN_PROCESS",
+                    "central_risk_required": True,
+                    "central_risk_verified": False,
+                }
             if not isinstance(data, dict) or not isinstance(data.get("allowed"), bool):
                 return {
                     "allowed": False,
