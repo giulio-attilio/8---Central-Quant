@@ -24,7 +24,7 @@ def _load_functions(names: tuple[str, ...], globals_dict: dict) -> dict:
     if "_falcon_process_paper_entry_serialized" in names:
         names = tuple(
             dict.fromkeys(
-                (*names, "_falcon_process_paper_epoch_entry")
+                (*names, "_falcon_process_paper_epoch_entry", "_falcon_runtime_drain_denial")
             )
         )
     if "management_loop" in names:
@@ -65,6 +65,8 @@ def _load_functions(names: tuple[str, ...], globals_dict: dict) -> dict:
         selected.append(definitions[-1])
     module = ast.Module(body=sorted(selected, key=lambda node: node.lineno), type_ignores=[])
     namespace = dict(globals_dict)
+    if "_falcon_process_paper_entry_serialized" in names:
+        namespace.setdefault("RUNTIME_DRAIN", RuntimeDrainState())
     if "_falcon_manage_paper_epoch_cycle" in names:
         namespace.setdefault("time", real_time)
     if "management_loop" in names:
@@ -173,6 +175,45 @@ def test_paper_entry_calls_executor_with_refreshed_snapshot_while_lock_is_held()
     assert allowed is True
     assert seen == {"positions": current, "lock_held": True}
     assert stale == current
+
+
+def test_falcon_epoch_scanner_shutdown_after_waiting_for_lock_skips_entry():
+    state = RuntimeDrainState()
+
+    class Lock:
+        def __enter__(self):
+            state.begin_draining()  # scanner had started while the manager held the lock
+
+        def __exit__(self, *_args):
+            pass
+
+    namespace = _load_functions(("_falcon_process_paper_entry_serialized",), {
+        "RUNTIME_DRAIN": state, "HEALTH": {}, "position_mutation_lock": Lock(),
+        "FALCON_PAPER_EPOCH_CONFIGURED": True,
+    })
+    namespace["_falcon_process_paper_epoch_entry"] = lambda *_a: pytest.fail("late write")
+    allowed, reason = namespace["_falcon_process_paper_entry_serialized"]({}, {})
+    assert not allowed and reason["status"] == "ENTRY_BLOCKED_RUNTIME_DRAIN"
+    assert state.wait_for_shutdown_work(0)
+
+
+def test_falcon_epoch_scanner_shutdown_waits_for_projection_even_on_exception():
+    state = RuntimeDrainState()
+    namespace = _load_functions(("_falcon_process_paper_entry_serialized",), {
+        "RUNTIME_DRAIN": state, "HEALTH": {}, "position_mutation_lock": threading.RLock(),
+        "FALCON_PAPER_EPOCH_CONFIGURED": True,
+    })
+
+    def projection(*_args):
+        state.begin_draining()
+        assert not state.wait_for_shutdown_work(0)
+        assert not state.active_live_entries()
+        raise OSError("simulated failure")
+
+    namespace["_falcon_process_paper_epoch_entry"] = projection
+    with pytest.raises(OSError, match="simulated failure"):
+        namespace["_falcon_process_paper_entry_serialized"]({}, {})
+    assert state.wait_for_shutdown_work(0)
 
 
 def test_falcon_epoch_scanner_denies_before_executor_until_integrated_health_is_ready():

@@ -632,6 +632,42 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         self.assertFalse(self.positions_file.exists())
         self.assertFalse(self.seen_file.exists())
 
+    def test_falcon_epoch_scanner_direct_write_drain_waits_through_entry_log(self):
+        from runtime_drain_v1 import RuntimeDrainState
+
+        state = RuntimeDrainState()
+        self._install_ready_manager()
+        context, paths = self._configure_epoch_fixture("epoch-drain-write")
+        paths["paper_positions"].write_text("[]", encoding="utf-8")
+        paths["paper_seen"].write_text("{}", encoding="utf-8")
+        paths["reconciliation_latch"].write_text(
+            json.dumps(self._epoch_latch_payload(context)), encoding="utf-8"
+        )
+        plan = self._epoch_plan(context)
+        append = paper_executor._append_jsonl
+        observed = []
+
+        def shutdown_during_log(path, payload):
+            state.begin_draining()
+            observed.append((state.wait_for_shutdown_work(0), state.active_live_entries()))
+            return append(path, payload)
+
+        with mock.patch.object(paper_executor, "RUNTIME_DRAIN", state), mock.patch.object(
+            paper_executor, "_falcon_paper_reconciliation_gate",
+            return_value={"blocked": False, "status": "FALCON_PAPER_LEGACY_HISTORY_QUARANTINED"},
+        ), mock.patch.object(
+            paper_executor, "_append_jsonl", side_effect=shutdown_during_log
+        ):
+            opened = paper_executor.execute_paper_from_engine(plan)
+            self.assertTrue(opened["ok"], opened["payload"]["status"])
+            self.assertEqual(observed, [(False, 0)])
+            self.assertTrue(state.wait_for_shutdown_work(0))
+            previous = {k: p.read_bytes() for k, p in paths.items() if p.is_file()}
+            retry = paper_executor.execute_paper_from_engine(plan)
+            self.assertFalse(retry["ok"])
+            self.assertEqual(retry["payload"]["status"], "ENTRY_BLOCKED_RUNTIME_DRAIN")
+            self.assertEqual(previous, {k: p.read_bytes() for k, p in paths.items() if p.is_file()})
+
     def test_concurrent_falcon_epoch_entry_opens_one_isolated_position(self):
         self._initialize_state()
         legacy_positions_before = self.positions_file.read_bytes()
@@ -2045,6 +2081,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         selected = []
         for function_name in (
             "_falcon_process_paper_entry_serialized",
+            "_falcon_runtime_drain_denial",
             "_falcon_process_paper_epoch_entry",
             "_falcon_manage_paper_epoch_cycle",
             "scanner_loop",
@@ -2075,6 +2112,8 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         # The first price is consumed by the simulated post-restart manager
         # pass; the next reaches TP50 and the final one triggers the stop.
         prices = iter((100.0, 110.0, 99.0))
+        from runtime_drain_v1 import RuntimeDrainState
+        runtime_drain = RuntimeDrainState()
         drain_checks = {"count": 0}
 
         def drain_after_one_scan():
@@ -2167,7 +2206,11 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             "funnel_inc": lambda *_args, **_kwargs: None,
             "safe_send_telegram": lambda *_args, **_kwargs: None,
             "signal_message": lambda _signal: "paper-only fixture",
-            "RUNTIME_DRAIN": SimpleNamespace(is_draining=drain_after_one_scan),
+            "RUNTIME_DRAIN": SimpleNamespace(
+                is_draining=drain_after_one_scan,
+                try_enter_management_cycle=runtime_drain.try_enter_management_cycle,
+                leave_management_cycle=runtime_drain.leave_management_cycle,
+            ),
             "ENABLE_FALCON": True,
             "STARTUP_GUARD_SECONDS": -1,
             "SCAN_SLEEP_SECONDS": 0,
@@ -2306,6 +2349,12 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             encoding="utf-8",
         )
         quarantined_health = paper_executor.paper_integrated_health()
+        self.assertTrue(quarantined_health["falcon_legacy_history_quarantined"])
+        self.assertTrue(quarantined_health["falcon_reconciliation_required"])
+        self.assertEqual(
+            quarantined_health["falcon_reconciliation_status"],
+            "FALCON_PAPER_EPOCH_RECONCILIATION_REQUIRED",
+        )
         self.assertFalse(quarantined_health["falcon_paper_epoch_admission_ready"])
         self.assertFalse(
             quarantined_health["falcon_paper_epoch_runtime_integration_ready"]

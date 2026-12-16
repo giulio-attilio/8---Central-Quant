@@ -2,7 +2,9 @@
 
 Run from an isolated checkout: python -I -B tests/run_falcon_epoch_cold_start_offline.py
 The parent only starts copies of this file. Each child installs the standard
-offline guards before importing project code. Redis scan and heartbeat are fake.
+offline guards before importing project code. Redis scan and heartbeat are fake
+by default. Add --runtime for Flask, real manager cycles and fake Redis GET/SET.
+Use --fail-signals or --fail-events to lose a Redis acknowledgement after fill.
 """
 from pathlib import Path
 import json
@@ -81,9 +83,16 @@ def simulate(phase, root):
     plan = build_falcon_paper_epoch_plan(signal, paper_epoch_id=EPOCH, signal_candle_cutoff_ms=cutoff)
     assert plan["capital_allocated"] == 10 and plan["requested_qty"] == 0.1
 
+    runtime = os.environ.pop("CQ_OFFLINE_RUNTIME", "")
+    failure = runtime.removeprefix("--fail-") if runtime.startswith("--fail-") else None
     before = executor.paper_integrated_health()
     assert before["falcon_paper_epoch_runtime_integration_ready"] is False
-    assert before["falcon_paper_epoch_open_positions"] == int(phase == "close")
+    if failure and phase != "open":
+        assert before["falcon_paper_epoch_open_positions"] is None
+        assert before["falcon_reconciliation_required"] is True
+        assert before["falcon_reconciliation_status"] == "FALCON_PAPER_EPOCH_RECONCILIATION_REQUIRED"
+    else:
+        assert before["falcon_paper_epoch_open_positions"] == int(phase == "close")
     if phase == "open":
         def assert_denied(expected):
             def snapshot():
@@ -103,8 +112,21 @@ def simulate(phase, root):
         falcon_paper_epoch_manager_cycle_completed_monotonic=time.monotonic(),
         falcon_paper_epoch_manager_cycle_max_age_seconds=60.0,
     )
-    sys.modules["main"] = SimpleNamespace(LOADED_BOTS={"FALCON": SimpleNamespace(HEALTH=manager)})
     positions = ctx.state_path("paper_positions")
+    if runtime:
+        fixture = runpy.run_path(str(HERE.with_name("falcon_epoch_runtime_fixture.py")))
+        fixture["runtime_cycle"](phase, ctx, signal, root, failure)
+    else:
+        sys.modules["main"] = SimpleNamespace(LOADED_BOTS={"FALCON": SimpleNamespace(HEALTH=manager)})
+        direct_cycle(phase, ctx, plan, manager, positions, assert_denied if phase == "open" else None)
+
+    check_persistence(phase, ctx, positions, latch, root, failure)
+
+
+def direct_cycle(phase, ctx, plan, manager, positions, assert_denied):
+    import paper_executor_integrated as executor
+    import paper_lifecycle as lifecycle
+    cutoff = ctx.signal_candle_cutoff_ms
     if phase == "open":
         with patch.dict(manager, falcon_paper_epoch_manager_cycle_completed_monotonic=time.monotonic() - 61):
             assert_denied("FALCON_PAPER_EPOCH_MANAGER_STALE")
@@ -155,23 +177,39 @@ def simulate(phase, root):
         assert duplicate["payload"]["exchange_executor_called"] is False
         assert initial == durable()
 
-    if phase != "open":
-        pos, = json.loads(positions.read_bytes())
-        assert pos["status"] == "CLOSED" and pos["outcome_evaluated"] is True
-        assert pos["close_reason"] == "PAPER_DISASTER_STOP" and pos["exit_price"] == 94
-        for name in ("lifecycle_log", "outcome_log"):
-            assert len(ctx.state_path(name).read_bytes().splitlines()) == 1
+
+def check_persistence(phase, ctx, positions, latch, root, failure):
+    import paper_executor_integrated as executor
     h = executor.paper_integrated_health()
-    assert h["falcon_paper_epoch_runtime_integration_ready"] is True
-    assert h["falcon_paper_epoch_open_positions"] == int(phase == "open")
-    assert h["falcon_paper_epoch_simulated_disaster_closes"] == int(phase != "open")
-    assert h["falcon_paper_epoch_pending_outcome"] == h["falcon_paper_epoch_lifecycle_outbox_pending"] == 0
     assert h["falcon_legacy_history_quarantined"] is True
     assert h["state_files_status"] == "PAPER_STATE_FILES_MISSING"
     assert h["real_execution_enabled"] is False
     assert latch.read_bytes() == LATCH
     assert not executor.PAPER_POSITIONS_FILE.exists() and not executor.PAPER_SEEN_FILE.exists()
     assert not (root / "shared_registry.json").exists()
+    if failure:
+        assert h["falcon_reconciliation_required"] is True
+        assert not h["falcon_paper_epoch_admission_ready"]
+        assert not h["falcon_paper_epoch_runtime_integration_ready"]
+        pos, = json.loads(positions.read_bytes())
+        assert pos["status"] == ("OPEN" if phase == "open" else "CLOSED")
+        if phase != "open":
+            assert pos["close_reason"] == "PAPER_DISASTER_STOP" and pos["exit_price"] == 94
+            assert pos["outcome_evaluated"] is False
+            assert len(ctx.state_path("lifecycle_log").read_bytes().splitlines()) == 1
+            assert not ctx.state_path("outcome_log").read_bytes()
+        print(f"{phase}: fault={failure} pid={os.getpid()} status={pos['status']} admission=blocked")
+        return
+    if phase != "open":
+        pos, = json.loads(positions.read_bytes())
+        assert pos["status"] == "CLOSED" and pos["outcome_evaluated"] is True
+        assert pos["close_reason"] == "PAPER_DISASTER_STOP" and pos["exit_price"] == 94
+        for name in ("lifecycle_log", "outcome_log"):
+            assert len(ctx.state_path(name).read_bytes().splitlines()) == 1
+    assert h["falcon_paper_epoch_runtime_integration_ready"] is True
+    assert h["falcon_paper_epoch_open_positions"] == int(phase == "open")
+    assert h["falcon_paper_epoch_simulated_disaster_closes"] == int(phase != "open")
+    assert h["falcon_paper_epoch_pending_outcome"] == h["falcon_paper_epoch_lifecycle_outbox_pending"] == 0
     print(f"{phase}: pid={os.getpid()} open={h['falcon_paper_epoch_open_positions']} "
           f"disaster={h['falcon_paper_epoch_simulated_disaster_closes']} pending=0 legacy=quarantined")
 
@@ -184,10 +222,12 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] in ("open", "close", "replay"):
         simulate(sys.argv[1], Path(sys.argv[2]))
         return
-    if len(sys.argv) != 1:
-        raise SystemExit("No arguments expected")
+    if sys.argv[1:] not in ([], ["--runtime"], ["--fail-signals"], ["--fail-events"]):
+        raise SystemExit("Expected no flags, --runtime, --fail-signals or --fail-events")
     allowed = ("SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "PATH", "LANG", "LC_ALL")
     env = {key: os.environ[key] for key in allowed if key in os.environ}
+    if sys.argv[1:]:
+        env["CQ_OFFLINE_RUNTIME"] = sys.argv[1]
     with tempfile.TemporaryDirectory(prefix="cq-synthetic-restart-") as data:
         env["CQ_OFFLINE_RESTART_ROOT"] = str(Path(data).resolve())
         for phase in ("open", "close", "replay"):

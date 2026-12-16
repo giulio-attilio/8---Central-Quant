@@ -7136,7 +7136,15 @@ def _falcon_process_paper_entry_serialized(sig, positions):
         positions = {}
     with position_mutation_lock:
         if globals().get("FALCON_PAPER_EPOCH_CONFIGURED") is True:
-            return _falcon_process_paper_epoch_entry(sig, positions)
+            # A scan can wait here while shutdown begins. Recheck after the
+            # lock and hold the shutdown lease through both Redis projections,
+            # including any reconciliation latch written after a local fill.
+            if not RUNTIME_DRAIN.try_enter_management_cycle():
+                return _falcon_runtime_drain_denial((sig,), {})
+            try:
+                return _falcon_process_paper_epoch_entry(sig, positions)
+            finally:
+                RUNTIME_DRAIN.leave_management_cycle()
 
         latest_positions = get_positions()
         positions.clear()
@@ -7229,6 +7237,12 @@ def scanner_loop():
                             _falcon_process_entry_signal(sig, positions)
                         )
                     if not execution_allowed:
+                        if (
+                            FALCON_MODE == "PAPER"
+                            and globals().get("FALCON_PAPER_EPOCH_CONFIGURED") is True
+                            and execution_decision.get("status") == "ENTRY_BLOCKED_RUNTIME_DRAIN"
+                        ):
+                            return
                         funnel_inc("reprovados_risco")
                         HEALTH["last_warning"] = "execução bloqueada: " + "; ".join([str(x) for x in execution_decision.get("reasons", [])[:3]])
                         record_event(

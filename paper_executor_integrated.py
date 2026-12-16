@@ -20,6 +20,7 @@ import sys
 import time
 import hashlib
 import math
+from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime
 from typing import Any, Dict, Optional
@@ -35,6 +36,7 @@ from paper_state_storage import (
     write_json_atomically,
 )
 from falcon_paper_epoch_sizing import epoch_plan_error
+from runtime_drain_v1 import RUNTIME_DRAIN
 from falcon_paper_epoch_registry import (
     EPOCH_ID_ENV as FALCON_PAPER_EPOCH_ID_ENV,
     PAPER_DISASTER_REASON,
@@ -1272,6 +1274,21 @@ def validate_paper_plan(plan: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+@contextmanager
+def _epoch_entry_lease(epoch_context):
+    """Count local PAPER writes as shutdown work, without taking the LIVE entry lock."""
+    if epoch_context is None:
+        yield True
+        return
+    if not RUNTIME_DRAIN.try_enter_management_cycle():
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        RUNTIME_DRAIN.leave_management_cycle()
+
+
 def execute_paper_from_engine(engine_payload: Dict[str, Any]) -> Dict[str, Any]:
     """
     Função chamada pelo Execution Engine V2 quando mode=PAPER.
@@ -1482,7 +1499,15 @@ def execute_paper_from_engine(engine_payload: Dict[str, Any]) -> Dict[str, Any]:
                 "paper_executor_called": True,
             }}
 
-    with _PAPER_EXECUTION_LOCK:
+    with _PAPER_EXECUTION_LOCK, _epoch_entry_lease(epoch_context) as admitted:
+        if not admitted:
+            return {"ok": False, "payload": {
+                "ok": False,
+                "status": "ENTRY_BLOCKED_RUNTIME_DRAIN",
+                "errors": ["RUNTIME_DRAINING"],
+                "exchange_executor_called": False,
+                "paper_executor_called": True,
+            }}
         if str(normalized.get("bot") or "").upper().strip() == "FALCON":
             reconciliation_gate = _falcon_paper_reconciliation_gate()
             if reconciliation_gate.get("blocked") is True:
@@ -1855,6 +1880,20 @@ def _paper_integrated_health_locked() -> Dict[str, Any]:
         if epoch_configured
         else {"ready": False, "status": "NOT_CONFIGURED"}
     )
+    # The verified ACTIVE manifest quarantines the legacy latch independently
+    # of any newer failure in the selected epoch. A process restart clears the
+    # in-memory warning, not the epoch's own persisted reconciliation request.
+    legacy_quarantined = bool(
+        epoch_configured
+        and epoch_context is not None
+        and getattr(epoch_context, "legacy_history_status", None) == "QUARANTINED_UNRECONCILED"
+    )
+    if (
+        epoch_configured
+        and epoch_runtime_state.get("status") == "FALCON_PAPER_EPOCH_RECONCILIATION_REQUIRED"
+        and falcon_reconciliation.get("blocked") is False
+    ):
+        falcon_reconciliation = {"blocked": True, "status": epoch_runtime_state["status"]}
     epoch_manager = (
         _falcon_paper_epoch_manager_gate()
         if epoch_configured
@@ -1991,6 +2030,10 @@ def _paper_integrated_health_locked() -> Dict[str, Any]:
         epoch_admission_ready = False
         epoch_runtime_integration_ready = False
         epoch_admission_status = "PAPER_EXECUTOR_DISABLED"
+    elif RUNTIME_DRAIN.is_draining():
+        epoch_admission_ready = False
+        epoch_runtime_integration_ready = False
+        epoch_admission_status = "ENTRY_BLOCKED_RUNTIME_DRAIN"
     elif not mount_verified:
         epoch_admission_ready = False
         epoch_runtime_integration_ready = False
@@ -2090,12 +2133,7 @@ def _paper_integrated_health_locked() -> Dict[str, Any]:
             falcon_reconciliation.get("blocked") is True
         ),
         "falcon_reconciliation_status": falcon_reconciliation.get("status"),
-        "falcon_legacy_history_quarantined": bool(
-            epoch_configured
-            and falcon_reconciliation.get("blocked") is False
-            and falcon_reconciliation.get("status")
-            == "FALCON_PAPER_LEGACY_HISTORY_QUARANTINED"
-        ),
+        "falcon_legacy_history_quarantined": legacy_quarantined,
         "falcon_paper_epoch_routing_ready": (
             bool(
                 epoch_configured
