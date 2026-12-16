@@ -1,7 +1,8 @@
 """Real Flask routes, Falcon manager and serialized scanner entry on synthetic data.
 
 Called only in guarded children by run_falcon_epoch_cold_start_offline.py --runtime.
-No runtime threads, external Redis, notifications, venue or actual order endpoints.
+No background workers, external Redis, notifications, venue or actual order endpoints.
+Only --race starts bounded test threads, joined before checking persistence.
 """
 import json
 import os
@@ -47,7 +48,7 @@ def start_falcon(main):
     return bot
 
 
-def run_once(bot, name, loop, interval):
+def run_once(bot, name, loop, interval, *, concurrent=False):
     """Run the real guarded loop up to its first scheduled sleep."""
     class EndCycle(BaseException):
         pass
@@ -63,9 +64,10 @@ def run_once(bot, name, loop, interval):
         except EndCycle:
             pass
         else:
-            raise AssertionError(f"{name} returned before completing its cycle")
+            assert concurrent and bot.RUNTIME_DRAIN.is_draining(), f"{name} returned early"
     assert bot.HEALTH["last_error"] is None, bot.HEALTH["last_error"]
-    assert bot.RUNTIME_DRAIN.wait_for_shutdown_work(0)
+    if not concurrent:
+        assert bot.RUNTIME_DRAIN.wait_for_shutdown_work(0)
 
 
 def scan_once(bot, root, candle_ts):
@@ -140,7 +142,112 @@ def check_report(bot, ctx, phase, stored, records):
             assert not trades
 
 
-def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False):
+def race_cycle(bot, phase, ctx, signal, read):
+    """Park a real writer after its position commit, before seen/outbox commit."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, local
+    from runtime_drain_v1 import RuntimeDrainState
+    import paper_executor_integrated as executor
+    import paper_lifecycle as lifecycle
+
+    opening = phase == "open"
+    assert opening or phase == "close"
+    assert bot.RUNTIME_DRAIN is executor.RUNTIME_DRAIN
+    assert executor._PAPER_EXECUTION_LOCK is lifecycle._PAPER_LIFECYCLE_LOCK
+    drain = bot.RUNTIME_DRAIN if opening else RuntimeDrainState()
+    writer = executor if opening else lifecycle
+    write = writer._write_json
+    written, resume = Event(), Event()
+    blocked = {name: Event() for name in ("duplicate", "reader")}
+    if opening:
+        blocked["manager"] = Event()
+    role = local()
+
+    class Probe:
+        """Signal only after a nonblocking acquire on the underlying lock failed."""
+        def __init__(self, lock, roles):
+            self.lock, self.roles = lock, roles
+
+        def acquire(self):
+            name = getattr(role, "name", None)
+            if name in self.roles and name in blocked:
+                if self.lock.acquire(False):
+                    return True
+                blocked[name].set()
+            if not self.lock.acquire(timeout=15):
+                raise AssertionError("lock timeout: " + role.name)
+            return True
+
+        def release(self):
+            self.lock.release()
+
+        def __enter__(self):
+            return self.acquire()
+
+        def __exit__(self, *_):
+            self.release()
+
+    def pause(path, payload):
+        ok = write(path, payload)
+        if ok and path == ctx.state_path("paper_positions") and not written.is_set():
+            row, = payload
+            assert row["status"] == ("OPEN" if opening else "CLOSED")
+            written.set()
+            assert resume.wait(15), "test did not release position writer"
+        return ok
+
+    def worker(name):
+        role.name = name
+        if name == "manager":
+            return run_once(bot, "management", bot.management_loop,
+                            bot.MANAGEMENT_SLEEP_SECONDS, concurrent=True)
+        if name == "reader":
+            return read("health")
+        return bot._falcon_process_paper_entry_serialized(dict(signal), {})
+
+    positions = Probe(bot.position_mutation_lock, {"manager", "duplicate"})
+    storage = Probe(executor._PAPER_EXECUTION_LOCK, {"reader"})
+    with patch.object(bot, "RUNTIME_DRAIN", drain), patch.object(
+        executor, "RUNTIME_DRAIN", drain
+    ), patch.object(bot, "position_mutation_lock", positions), patch.object(
+        executor, "_PAPER_EXECUTION_LOCK", storage
+    ), patch.object(writer, "_write_json", pause), ThreadPoolExecutor(max_workers=4) as pool:
+        owner = pool.submit(worker, "entry" if opening else "manager")
+        try:
+            assert written.wait(10), "position not persisted"
+            jobs = {name: pool.submit(worker, name) for name in blocked}
+            for name, event in blocked.items():
+                assert event.wait(5) and not jobs[name].done(), name
+            if not opening:
+                assert drain.begin_draining()
+            assert not drain.wait_for_shutdown_work(0)
+        finally:
+            resume.set()
+        first = owner.result(timeout=15)
+        accepted, denial = jobs["duplicate"].result(timeout=15)
+        health = jobs["reader"].result(timeout=15)
+        if opening:
+            jobs["manager"].result(timeout=15)
+        assert drain.wait_for_shutdown_work(0)
+        assert not accepted and not denial.get("paper_executor_called")
+        assert not health["real_execution_enabled"]
+        assert health["falcon_paper_epoch_open_positions"] == int(opening)
+        assert health["falcon_paper_epoch_lifecycle_outbox_pending"] == 0
+        assert health["falcon_paper_epoch_entry_log_ready"]
+        if opening:
+            assert first[0] and first[1]["status"] == "PAPER_OPENED"
+            assert denial["status"] == "FALCON_PAPER_ADMISSION_STATE_CHANGED"
+            assert denial["reasons"] == ["FALCON_POSITION_ALREADY_OPEN"]
+            assert health["falcon_paper_epoch_pending_outcome"] == 0
+        else:
+            assert denial["status"] == "ENTRY_BLOCKED_RUNTIME_DRAIN"
+            assert not health["falcon_paper_epoch_runtime_integration_ready"]
+            assert health["falcon_paper_epoch_admission_status"] == denial["status"]
+        print(f"race={phase} waited={','.join(blocked)} duplicate={denial['status']}")
+        return first
+
+
+def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=False):
     import socket
     assert socket.create_connection.__name__ == "forbidden"
     assert os.environ["CENTRAL_AUTO_START_RUNTIME"] == "false"
@@ -169,7 +276,7 @@ def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False):
     main.CENTRAL_RUNTIME_READY = True
 
     def read(route):
-        response = client.get(prefix + route, auth=auth)
+        response = main.app.test_client().get(prefix + route, auth=auth)
         data = response.get_json()
         assert response.status_code == 200, (route, response.status_code, data.get("status"))
         if route != "health":
@@ -217,7 +324,10 @@ def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False):
             assert len(initial["open_positions"]) == int(phase == "close")
         latch = ctx.state_path("reconciliation_latch")
         previous = latch.read_bytes()
-        run_once(bot, "management", bot.management_loop, bot.MANAGEMENT_SLEEP_SECONDS)
+        if race and phase == "close":
+            race_cycle(bot, phase, ctx, signal, read)
+        else:
+            run_once(bot, "management", bot.management_loop, bot.MANAGEMENT_SLEEP_SECONDS)
         assert bot.HEALTH["falcon_paper_epoch_manager_ready"]
         assert quote.call_count == int(phase == "close")
         health = read("health")
@@ -282,7 +392,12 @@ def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False):
             signal.update(direction="LONG", range_start_ny="09:30", range_end_ny="09:45",
                           range_minutes=15, range_high=99.0, range_low=95.0)
             assert bot.had_trade_today(signal["symbol"], signal["ny_date"]) == (phase == "replay")
-            accepted, decision = bot._falcon_process_paper_entry_serialized(signal, {})
+            if race and phase == "open":
+                quote.return_value = 100.0
+                accepted, decision = race_cycle(bot, phase, ctx, signal, read)
+                assert quote.call_count == 1
+            else:
+                accepted, decision = bot._falcon_process_paper_entry_serialized(signal, {})
             assert bot.RUNTIME_DRAIN.wait_for_shutdown_work(0)
             if phase == "open":
                 assert busy_at_write and all(busy_at_write)

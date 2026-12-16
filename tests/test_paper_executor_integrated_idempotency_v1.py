@@ -1213,9 +1213,8 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         self.assertFalse(self.positions_file.exists())
         self.assertFalse(self.seen_file.exists())
 
-    def test_epoch_rechecks_durable_results_even_with_fresh_manager(self):
+    def _ready_epoch(self):
         context, paths = self._configure_epoch_fixture()
-        # Exercise the real latch gate instead of the fixture's default blanket denial.
         self.enterContext(mock.patch.object(
             paper_executor, "_falcon_paper_reconciliation_gate", _FALCON_PAPER_RECONCILIATION_GATE_IMPL
         ))
@@ -1225,6 +1224,79 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         paths["reconciliation_latch"].write_text(
             json.dumps(self._epoch_latch_payload(context)), encoding="utf-8"
         )
+        return context, paths
+
+    def test_epoch_rejects_changed_admission_fields_in_opening_history(self):
+        context, paths = self._ready_epoch()
+        plan = self._epoch_plan(context)
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan)["ok"])
+        position, = json.loads(paths["paper_positions"].read_bytes())
+        for field, value in (("ny_date", "2026-12-07"), ("setup", "FALCON30"),
+                             ("opened_epoch", 1), ("risk_pct", True)):
+            with self.subTest(field=field):
+                paths["paper_positions"].write_text(
+                    json.dumps([{**position, field: value}]), encoding="utf-8"
+                )
+                health = paper_executor.paper_integrated_health()
+                self.assertFalse(health["falcon_paper_epoch_admission_ready"])
+                self.assertFalse(health["falcon_paper_epoch_entry_log_ready"])
+                self.assertFalse(paper_executor.get_falcon_paper_epoch_state()["ok"])
+
+    def test_epoch_direct_executor_respects_symbol_limits_after_idempotency_check(self):
+        context, paths = self._ready_epoch()
+        long = self._epoch_plan(context)
+        short = self._epoch_plan(context, short=True)
+        self.assertNotEqual(short["idempotency_key"], long["idempotency_key"])
+        self.assertTrue(paper_executor.execute_paper_from_engine(long)["ok"])
+        self.assertEqual(paper_executor.execute_paper_from_engine(long)["payload"]["status"],
+                         "PAPER_DUPLICATE_BLOCKED")
+        before = {name: path.read_bytes() for name, path in paths.items()}
+        denial = paper_executor.execute_paper_from_engine(short)
+        self.assertFalse(denial["ok"])
+        self.assertEqual(denial["payload"]["status"], "FALCON_POSITION_ALREADY_OPEN")
+        self.assertEqual(before, {name: path.read_bytes() for name, path in paths.items()})
+
+    def test_epoch_concurrent_distinct_signals_share_the_symbol_limit(self):
+        context, paths = self._ready_epoch()
+        plans = [self._epoch_plan(context, short=short) for short in (False, True)]
+        barrier = threading.Barrier(2)
+
+        def admit(plan):
+            barrier.wait(timeout=5)
+            return paper_executor.execute_paper_from_engine(plan)["payload"]["status"]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertCountEqual(list(pool.map(admit, plans)),
+                                  ["PAPER_OPENED", "FALCON_POSITION_ALREADY_OPEN"])
+        position, = json.loads(paths["paper_positions"].read_bytes())
+        marker, = json.loads(paths["paper_seen"].read_bytes()).values()
+        self.assertEqual(marker["trade_id"], position["trade_id"])
+        self.assertEqual(len(paths["paper_log"].read_bytes().splitlines()), 1)
+
+    def test_epoch_lost_seen_write_keeps_audited_position_authoritative(self):
+        context, paths = self._ready_epoch()
+        plan = self._epoch_plan(context)
+        write = paper_executor._write_json
+
+        def lose_marker(path, data):
+            return False if path == paths["paper_seen"] else write(path, data)
+
+        with mock.patch.object(paper_executor, "_write_json", side_effect=lose_marker):
+            opened = paper_executor.execute_paper_from_engine(plan)
+        self.assertTrue(opened["ok"] and opened["payload"]["warnings"])
+        self.assertEqual(json.loads(paths["paper_seen"].read_bytes()), {})
+        original = paths["paper_positions"].read_bytes()
+        retry = paper_executor.execute_paper_from_engine(plan)
+        self.assertEqual(retry["payload"]["status"], "PAPER_DUPLICATE_BLOCKED")
+        self.assertEqual(paths["paper_positions"].read_bytes(), original)
+        seen = json.loads(paths["paper_seen"].read_bytes())
+        marker = seen[plan["idempotency_key"]]
+        self.assertTrue(marker["recovered_from_position_ledger"])
+        self.assertEqual(marker["trade_id"], opened["payload"]["trade_id"])
+        self.assertTrue(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
+
+    def test_epoch_rechecks_durable_results_even_with_fresh_manager(self):
+        context, paths = self._ready_epoch()
         plan = self._epoch_plan(context)
         self.assertTrue(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
         status = "FALCON_PAPER_EPOCH_OUTCOME_RECONCILIATION_INVALID"
@@ -4397,6 +4469,10 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             self.assertEqual(duplicate["payload"]["status"], "PAPER_DUPLICATE_BLOCKED")
             self.assertEqual(duplicate["payload"]["trade_id"], trade_id)
             self.assertIs(duplicate["payload"]["exchange_executor_called"], False)
+            other = self._epoch_plan(context, short=not short)
+            denial = paper_executor.execute_paper_from_engine(other)
+            self.assertFalse(denial["ok"])
+            self.assertEqual(denial["payload"]["status"], "FALCON_DAILY_TRADE_ALREADY_RECORDED")
             after = paper_executor.paper_integrated_health()
         self.assertTrue(after["falcon_paper_epoch_runtime_integration_ready"], after)
         self.assertEqual(after["falcon_paper_epoch_open_positions"], 0)

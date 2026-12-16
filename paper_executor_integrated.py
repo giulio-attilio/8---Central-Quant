@@ -782,6 +782,9 @@ def _falcon_paper_epoch_entry_log_state(context, positions):
             "paper_epoch_id",
             "symbol",
             "side",
+            "setup",
+            "ny_date",
+            "risk_pct",
             "entry",
             "sl_initial",
             "tp50",
@@ -790,6 +793,7 @@ def _falcon_paper_epoch_entry_log_state(context, positions):
             "raw_plan",
             "source",
             "opened_at",
+            "opened_epoch",
             "simulated_disaster_stop",
             "simulated_fill",
             "exchange_executor_called",
@@ -1316,6 +1320,30 @@ def validate_paper_plan(plan: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _epoch_symbol_denial(positions, incoming):
+    """Recheck Falcon's symbol policy under the ledger lock, even outside the scanner."""
+    bots = getattr(sys.modules.get("main"), "LOADED_BOTS", None)
+    falcon = bots.get("FALCON") if isinstance(bots, dict) else None
+    # Relax a limit only when the active Falcon explicitly does so.
+    allow_setups = getattr(falcon, "ALLOW_SAME_SYMBOL_BOTH_SETUPS", False) is True
+    daily = getattr(falcon, "ONE_TRADE_PER_SYMBOL_PER_DAY", True) is not False
+    symbol = incoming["symbol"].strip().upper()
+    setup = incoming["setup"]
+    if not symbol or not isinstance(setup, str) or not setup.strip():
+        return "FALCON_PAPER_EPOCH_SIGNAL_IDENTITY_INVALID"
+    for row in positions:
+        if str(row.get("symbol") or "").strip().upper() != symbol:
+            continue
+        if row["status"] == "OPEN" and (
+            not allow_setups or not row.get("setup")
+            or str(row["setup"]).strip().upper() == setup.strip().upper()
+        ):
+            return "FALCON_POSITION_ALREADY_OPEN"
+        if daily and (not row.get("ny_date") or row["ny_date"] == incoming["ny_date"]):
+            return "FALCON_DAILY_TRADE_ALREADY_RECORDED"
+    return None
+
+
 @contextmanager
 def _epoch_entry_lease(epoch_context):
     """Count local PAPER writes as shutdown work, without taking the LIVE entry lock."""
@@ -1727,6 +1755,16 @@ def execute_paper_from_engine(engine_payload: Dict[str, Any]) -> Dict[str, Any]:
             except Exception:
                 pass
             return {"ok": False, "payload": result}
+
+        if epoch_context is not None:
+            denial = _epoch_symbol_denial(positions, normalized)
+            if denial:
+                return {"ok": False, "payload": {
+                    "ok": False, "status": denial, "errors": [denial],
+                    "version": VERSION, "generated_at": _now_br(),
+                    "idempotency_key": idem,
+                    "exchange_executor_called": False, "paper_executor_called": True,
+                }}
 
         open_position_count = sum(
             1

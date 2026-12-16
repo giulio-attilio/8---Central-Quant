@@ -6,6 +6,7 @@ offline guards before importing project code. Redis scan and heartbeat are fake
 by default. Add --runtime for Flask, real manager cycles and fake Redis GET/SET.
 Use --fail-signals or --fail-events to lose a Redis acknowledgement after fill.
 Use --scanner for synthetic OHLCV through the actual Falcon scanner and analyzer.
+Use --race for concurrent PAPER admission, management, authenticated HTTP and drain.
 """
 from contextlib import ExitStack
 from datetime import datetime, timezone
@@ -124,7 +125,8 @@ def simulate(phase, root):
     positions = ctx.state_path("paper_positions")
     if runtime:
         fixture = runpy.run_path(str(HERE.with_name("falcon_epoch_runtime_fixture.py")))
-        fixture["runtime_cycle"](phase, ctx, signal, root, failure, scanner=runtime == "--scanner")
+        fixture["runtime_cycle"](phase, ctx, signal, root, failure,
+                                 scanner=runtime == "--scanner", race=runtime == "--race")
     else:
         sys.modules["main"] = SimpleNamespace(LOADED_BOTS={"FALCON": SimpleNamespace(HEALTH=manager)})
         direct_cycle(phase, ctx, plan, manager, positions, assert_denied if phase == "open" else None)
@@ -231,8 +233,9 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] in ("open", "close", "replay"):
         simulate(sys.argv[1], Path(sys.argv[2]))
         return
-    if sys.argv[1:] not in ([], ["--runtime"], ["--scanner"], ["--fail-signals"], ["--fail-events"]):
-        raise SystemExit("Expected no flags, --runtime, --scanner, --fail-signals or --fail-events")
+    modes = ("--runtime", "--scanner", "--race", "--fail-signals", "--fail-events")
+    if sys.argv[1:] and (len(sys.argv) != 2 or sys.argv[1] not in modes):
+        raise SystemExit("Expected no flags or one of: " + ", ".join(modes))
     allowed = ("SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "PATH", "LANG", "LC_ALL")
     env = {key: os.environ[key] for key in allowed if key in os.environ}
     if sys.argv[1:]:
