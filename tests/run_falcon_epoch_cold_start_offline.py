@@ -3,7 +3,7 @@
 Run from an isolated checkout: python -I -B tests/run_falcon_epoch_cold_start_offline.py
 The parent only starts copies of this file. Each child installs the standard
 offline guards before importing project code. Redis scan and heartbeat are fake
-by default. Add --runtime for Flask, real manager cycles and fake Redis GET/SET.
+by default. Add --runtime for WSGI hooks, Flask, real manager cycles and fake Redis GET/SET.
 Use --fail-signals or --fail-events to lose a Redis acknowledgement after fill.
 Use --scanner for synthetic OHLCV through the actual Falcon scanner and analyzer.
 Use --race for concurrent PAPER admission, management, authenticated HTTP and drain.
@@ -125,13 +125,19 @@ def simulate(phase, root):
     positions = ctx.state_path("paper_positions")
     if runtime:
         fixture = runpy.run_path(str(HERE.with_name("falcon_epoch_runtime_fixture.py")))
-        fixture["runtime_cycle"](phase, ctx, signal, root, failure,
-                                 scanner=runtime == "--scanner", race=runtime == "--race")
+        shutdown = fixture["runtime_cycle"](
+            phase, ctx, signal, root, failure, scanner=runtime == "--scanner", race=runtime == "--race"
+        )
     else:
-        sys.modules["main"] = SimpleNamespace(LOADED_BOTS={"FALCON": SimpleNamespace(HEALTH=manager)})
+        sys.modules["main"] = SimpleNamespace(
+            CENTRAL_RUNTIME_READY=True, LOADED_BOTS={"FALCON": SimpleNamespace(HEALTH=manager)}
+        )
         direct_cycle(phase, ctx, plan, manager, positions, assert_denied if phase == "open" else None)
 
     check_persistence(phase, ctx, positions, latch, root, failure)
+    if runtime:
+        shutdown()
+        assert latch.read_bytes() == LATCH
 
 
 def direct_cycle(phase, ctx, plan, manager, positions, assert_denied):

@@ -450,7 +450,9 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             "falcon_paper_epoch_manager_cycle_completed_monotonic": paper_executor.time.monotonic(),
             "falcon_paper_epoch_manager_cycle_max_age_seconds": 60.0,
         }
-        runtime = SimpleNamespace(LOADED_BOTS={"FALCON": SimpleNamespace(HEALTH=heartbeat)})
+        runtime = SimpleNamespace(
+            CENTRAL_RUNTIME_READY=True, LOADED_BOTS={"FALCON": SimpleNamespace(HEALTH=heartbeat)}
+        )
         module = mock.patch.dict(sys.modules, {"main": runtime})
         module.start()
         self.addCleanup(module.stop)
@@ -1584,10 +1586,15 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             return SimpleNamespace(HEALTH=health)
 
         time_monotonic = paper_executor.time.monotonic()
-        with mock.patch.dict(
-            sys.modules,
-            {"main": SimpleNamespace(LOADED_BOTS={"FALCON": runtime_health()})},
-        ):
+        runtime = SimpleNamespace(LOADED_BOTS={"FALCON": runtime_health()})
+        with mock.patch.dict(sys.modules, {"main": runtime}):
+            self.assertFalse(paper_executor._falcon_paper_epoch_manager_gate()["ready"])
+            for value in (None, False, 1, "true"):
+                runtime.CENTRAL_RUNTIME_READY = value
+                result = paper_executor._falcon_paper_epoch_manager_gate()
+                self.assertFalse(result["ready"])
+                self.assertEqual(result["status"], "FALCON_PAPER_EPOCH_CENTRAL_RUNTIME_NOT_READY")
+            runtime.CENTRAL_RUNTIME_READY = True
             self.assertTrue(paper_executor._falcon_paper_epoch_manager_gate()["ready"])
 
         for health, expected_status in (
@@ -1608,7 +1615,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         ):
             with mock.patch.dict(
                 sys.modules,
-                {"main": SimpleNamespace(LOADED_BOTS={"FALCON": health})},
+                {"main": SimpleNamespace(CENTRAL_RUNTIME_READY=True, LOADED_BOTS={"FALCON": health})},
             ):
                 result = paper_executor._falcon_paper_epoch_manager_gate()
             self.assertFalse(result["ready"])
@@ -2158,7 +2165,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             "falcon_paper_epoch_manager_cycle_max_age_seconds"
         ] = 60.0
         falcon_runtime = SimpleNamespace(HEALTH=runtime_health)
-        fake_main = SimpleNamespace(LOADED_BOTS={"FALCON": falcon_runtime})
+        fake_main = SimpleNamespace(CENTRAL_RUNTIME_READY=True, LOADED_BOTS={"FALCON": falcon_runtime})
         main_patch = mock.patch.dict(sys.modules, {"main": fake_main})
         main_patch.start()
         self.addCleanup(main_patch.stop)
@@ -4188,6 +4195,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         plan = self._epoch_plan(context, short=short)
         initial = 105.0 if short else 95.0
         test_runtime_main = SimpleNamespace(
+            CENTRAL_RUNTIME_READY=True,
             LOADED_BOTS={
                 "FALCON": SimpleNamespace(
                     HEALTH={

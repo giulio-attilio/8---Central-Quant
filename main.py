@@ -35385,11 +35385,9 @@ def _central_persistent_registry_startup_admission_v1():
         return {"ok": False, "status": "PERSISTENT_REGISTRY_PATH_INVALID"}
     if not active_text.startswith("/data/"):
         try:
-            environment = getattr(os, "environ", {})
-            render_runtime = (
-                str(environment.get("RENDER", "")).strip().lower() == "true"
-                or bool(environment.get("RENDER_SERVICE_ID"))
-            )
+            env = os.environ
+            render_runtime = str(env.get("RENDER", "")).strip().lower() == "true"
+            render_runtime = render_runtime or bool(env.get("RENDER_SERVICE_ID"))
         except Exception:
             return {"ok": False, "status": "RENDER_RUNTIME_IDENTITY_UNAVAILABLE"}
         if render_runtime:
@@ -35397,20 +35395,18 @@ def _central_persistent_registry_startup_admission_v1():
         return {"ok": True, "status": "NON_PERSISTENT_PATH_NOT_GATED"}
 
     try:
-        persistent_root = Path("/data").resolve()
-        active = active.resolve()
-        active.relative_to(persistent_root)
-        active_text = str(active).replace("\\", "/")
+        resolved = active.resolve()
+        resolved.relative_to(Path("/data").resolve())
+        if str(resolved) != str(active):
+            return {"ok": False, "status": "PERSISTENT_REGISTRY_PATH_REDIRECTED"}
     except Exception:
         return {"ok": False, "status": "PERSISTENT_REGISTRY_PATH_OUTSIDE_DATA"}
 
-    if os.name != "nt":
-        try:
-            mount_check = getattr(Path("/data"), "is_mount", None)
-            if not callable(mount_check) or not mount_check():
-                return {"ok": False, "status": "PERSISTENT_DATA_MOUNT_NOT_VERIFIED"}
-        except Exception:
+    try:
+        if os.name != "nt" and not Path("/data").is_mount():
             return {"ok": False, "status": "PERSISTENT_DATA_MOUNT_NOT_VERIFIED"}
+    except Exception:
+        return {"ok": False, "status": "PERSISTENT_DATA_MOUNT_NOT_VERIFIED"}
 
     try:
         if not active.is_file():
@@ -35420,10 +35416,14 @@ def _central_persistent_registry_startup_admission_v1():
         if not callable(read_json) or not callable(shape_errors_fn):
             return {"ok": False, "status": "PERSISTENT_REGISTRY_VALIDATOR_UNAVAILABLE"}
         registry = read_json(active)
-        required_fields = {"version", "open_trades", "closed_trades"}
-        if not isinstance(registry, dict) or not required_fields.issubset(registry):
-            return {"ok": False, "status": "PERSISTENT_TRADE_REGISTRY_INVALID_SHAPE"}
-        if shape_errors_fn(registry):
+        # Match the runtime reader, not the more permissive legacy importer.
+        if (
+            not isinstance(registry, dict) or registry.get("ok", True) is not True
+            or not isinstance(registry.get("version"), str) or not registry["version"].strip()
+            or not isinstance(registry.get("open_trades"), dict)
+            or not isinstance(registry.get("closed_trades"), (dict, list))
+            or shape_errors_fn(registry)
+        ):
             return {"ok": False, "status": "PERSISTENT_TRADE_REGISTRY_INVALID_SHAPE"}
     except Exception:
         return {"ok": False, "status": "PERSISTENT_TRADE_REGISTRY_READ_FAILED"}

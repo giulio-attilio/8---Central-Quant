@@ -307,7 +307,7 @@ def _paper_persistence_guard() -> Dict[str, Any]:
 
 
 def _falcon_paper_epoch_manager_gate() -> Dict[str, Any]:
-    """Read the active Falcon manager's latest in-process readiness only."""
+    """Require a complete Central boot as well as a fresh Falcon manager cycle."""
     runtime_main = sys.modules.get("main")
     loaded_bots = getattr(runtime_main, "LOADED_BOTS", None)
     falcon_module = (
@@ -318,6 +318,13 @@ def _falcon_paper_epoch_manager_gate() -> Dict[str, Any]:
         return {
             "ready": False,
             "status": "FALCON_PAPER_EPOCH_MANAGER_NOT_LOADED",
+        }
+    # The manager and scanner may already be running while other startup
+    # hooks are still pending or have failed. Do not admit internal entries.
+    if getattr(runtime_main, "CENTRAL_RUNTIME_READY", None) is not True:
+        return {
+            "ready": False,
+            "status": "FALCON_PAPER_EPOCH_CENTRAL_RUNTIME_NOT_READY",
         }
     if falcon_health.get("falcon_paper_epoch_manager_ready") is not True:
         return {

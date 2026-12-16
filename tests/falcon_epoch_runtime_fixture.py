@@ -1,19 +1,83 @@
 """Real Flask routes, Falcon manager and serialized scanner entry on synthetic data.
 
 Called only in guarded children by run_falcon_epoch_cold_start_offline.py --runtime.
-No background workers, external Redis, notifications, venue or actual order endpoints.
-Only --race starts bounded test threads, joined before checking persistence.
+Gunicorn startup and drain use bounded threads. Bot workers are captured, not started.
+No external Redis, notifications, venue or actual order endpoints.
 """
+import importlib.util
 import json
 import os
 import platform
+import threading
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 
-def start_falcon(main):
-    """Load through Central and capture its actual worker registrations, never start threads."""
+def start_worker(main, client):
+    """Use the deployed hooks without binding a port or installing process signals."""
+    import trade_evidence_identity_offset_maintenance_v1 as maintenance
+    spec = importlib.util.spec_from_file_location(
+        "offline_gunicorn", Path(__file__).resolve().parents[1] / "gunicorn.conf.py"
+    )
+    config = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(config)
+    installed = {}
+    delegated = []
+    config.signal = SimpleNamespace(
+        SIGTERM=15, SIGINT=2, getsignal=lambda n: lambda sig, frame: delegated.append(sig),
+        signal=installed.__setitem__,
+    )
+    config.on_starting(SimpleNamespace(cfg=config))
+    pending, resume = threading.Event(), threading.Event()
+    routers = main.start_central_command_routers
+    workers = []
+
+    def before_ready():
+        pending.set()
+        assert resume.wait(15)
+        routers()
+
+    def register(*, target, daemon, **kwargs):
+        assert daemon
+        return SimpleNamespace(start=lambda: workers.append(target))
+
+    with (
+        patch.object(main, "threading", wraps=threading) as threads,
+        patch.object(main, "acquire_runtime_file_lock", return_value=False),
+        patch.object(main, "MEMORY_PROFILER_LOADED", False),
+        patch.object(maintenance, "start_auto_maintenance"),
+        patch.object(main, "start_central_command_routers", before_ready),
+    ):
+        threads.Thread.side_effect = register
+        config.post_worker_init(None)
+        try:
+            assert pending.wait(15)
+            assert main.CENTRAL_RUNTIME_STARTED and not main.CENTRAL_RUNTIME_READY
+            assert client.get("/healthz").status_code == 503
+        finally:
+            resume.set()
+            config._RUNTIME_START_THREAD.join(15)
+        assert not config._RUNTIME_START_THREAD.is_alive()
+        assert main.CENTRAL_RUNTIME_READY and client.get("/healthz").status_code == 200
+        main.start_central_runtime_once()
+        assert workers == [main.central_watchdog_loop, main.memory_monitor_loop]
+
+    def shutdown():
+        installed[15](15, None)
+        config.worker_exit(None, None)
+        config._DRAIN_MONITOR_THREAD.join(5)
+        assert config._DRAIN_COMPLETE.is_set() and delegated == [15]
+        assert not config._DRAIN_MONITOR_THREAD.is_alive()
+        assert main.RUNTIME_DRAIN.is_draining() and main.RUNTIME_DRAIN.wait_for_shutdown_work(0)
+        assert client.get("/healthz").status_code == 503
+
+    return shutdown
+
+
+def start_falcon(main, client):
+    """Run the WSGI startup hook, capturing worker registrations instead of running loops."""
     load = main.load_bot
     workers = {}
 
@@ -39,13 +103,13 @@ def start_falcon(main):
 
     assert not main.LOADED_BOTS and not main.BOT_THREADS_STARTED
     with patch.object(main, "load_bot", load_offline):
-        main.start_enabled_bots()
+        shutdown = start_worker(main, client)
     assert set(main.LOADED_BOTS) == main.BOT_THREADS_STARTED == {"FALCON"}
     bot = main.LOADED_BOTS["FALCON"]
     assert bot.record_event._history_single_writer is True
     assert workers == {"scanner": bot.scanner_loop, "management": bot.management_loop,
                        "watchdog": bot.watchdog_loop, "summary": bot.summary_loop}
-    return bot
+    return bot, shutdown
 
 
 def run_once(bot, name, loop, interval, *, concurrent=False):
@@ -311,17 +375,20 @@ def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=Fals
     with patch.object(platform, "machine", return_value="AMD64"), patch.object(
         exchange_manager, "get_exchange", return_value=object()
     ):
-        import main
-        bot = start_falcon(main)
+        import central_wsgi
+    main = central_wsgi.central_main
     assert not main.CENTRAL_RUNTIME_STARTED and not main.CENTRAL_RUNTIME_READY
-    assert bot.FALCON_PAPER_EPOCH_CONTEXT.epoch_id == ctx.epoch_id
-    client = main.app.test_client()
+    client = central_wsgi.app.test_client()
     prefix = "/paper_integrated/"
     routes = ("health", "falcon_epoch/state", "falcon_epoch/events")
     for route in routes:
         assert client.get(prefix + route).status_code == 401
         assert client.get(prefix + route, auth=auth).status_code == 503
-    main.CENTRAL_RUNTIME_READY = True
+    with patch.object(platform, "machine", return_value="AMD64"), patch.object(
+        exchange_manager, "get_exchange", return_value=object()
+    ):
+        bot, shutdown = start_falcon(main, client)
+    assert bot.FALCON_PAPER_EPOCH_CONTEXT.epoch_id == ctx.epoch_id
 
     def read(route):
         response = main.app.test_client().get(prefix + route, auth=auth)
@@ -386,7 +453,7 @@ def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=Fals
             assert latch.read_bytes() == previous
             assert not rejected and not notify.called
             assert set(records) <= allowed and touched <= allowed
-            return
+            return shutdown
         assert health["falcon_paper_epoch_admission_ready"], health["falcon_paper_epoch_admission_status"]
         assert health["falcon_paper_epoch_runtime_integration_ready"]
         assert not health["real_execution_enabled"]
@@ -403,6 +470,25 @@ def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=Fals
             def snapshot():
                 return {p.name: p.read_bytes() for p in ctx.epoch_dir.iterdir() if p.is_file()}
             pristine = snapshot()
+            with patch.object(main, "CENTRAL_RUNTIME_READY", False):
+                assert client.get("/healthz").status_code == 503
+                starting = executor.paper_integrated_health()
+                attempt = executor.execute_paper_from_engine(plan)
+                assert not attempt["ok"], attempt["payload"]["status"]
+                reason = "FALCON_PAPER_EPOCH_CENTRAL_RUNTIME_NOT_READY"
+                assert attempt["payload"]["status"] == reason
+                assert not starting["falcon_paper_epoch_runtime_integration_ready"]
+                assert starting["falcon_paper_epoch_runtime_integration_status"] == reason
+                accepted, detail = bot._falcon_process_paper_entry_serialized(dict(signal), {})
+                assert not accepted and detail["status"] == reason
+                assert not detail.get("paper_executor_called")
+                assert pristine == snapshot() and not touched and not notify.called
+            assert client.get("/healthz").status_code == 200
+            # A denied scanner attempt invalidates integration until a fresh cycle.
+            assert not read("health")["falcon_paper_epoch_runtime_integration_ready"]
+            run_once(bot, "management", bot.management_loop, bot.MANAGEMENT_SLEEP_SECONDS)
+            assert read("health")["falcon_paper_epoch_runtime_integration_ready"]
+            assert pristine == snapshot() and not touched and not notify.called
             with patch.object(bot, "RUNTIME_DRAIN", drained), patch.object(
                 executor, "RUNTIME_DRAIN", drained
             ):
@@ -459,7 +545,7 @@ def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=Fals
                 assert payload["reason"] == "FALCON_EPOCH_" + failure[:-1].upper() + "_HISTORY_WRITE_FAILED"
                 assert payload["paper_epoch_id"] == ctx.epoch_id
                 assert set(records) <= allowed and touched <= allowed
-                return
+                return shutdown
             assert accepted == (phase == "open"), decision.get("status")
             assert decision["exchange_executor_called"] is False
             if accepted:
@@ -500,3 +586,4 @@ def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=Fals
         assert set(records) <= allowed, set(records) - allowed
         assert touched <= allowed, touched - allowed
         assert not (root / "shared_registry.json").exists()
+    return shutdown
