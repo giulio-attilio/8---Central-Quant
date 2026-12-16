@@ -267,8 +267,22 @@ def test_epoch_outcome_health_blocks_stats_without_matching_event(
         {"bot": "FALCON", "mode": "PAPER", "paper_epoch_id": epoch_id}
     )
     epoch_positions = tmp_path / "epoch-positions.json"
+    import paper_executor_integrated as executor
+
+    position.update(
+        source="PAPER_EXECUTOR_INTEGRATED_V2", exchange_executor_called=False,
+        requested_qty=10.0, opened_at="23/07/2026 09:00:00",
+        sl_initial=0.99, sl_current=0.99, last_price=position["exit_price"],
+        close_reason="MANUAL_CLOSE",
+    )
+    position["simulated_disaster_stop"] = executor.build_epoch_disaster_stop(position)
+    # Unit scope: corrupt just the outcome event after a validated close.
+    monkeypatch.setattr(executor, "epoch_snapshot_error", lambda *_: None)
     epoch_positions.write_text(json.dumps([position]), encoding="utf-8")
     epoch_stats = tmp_path / "epoch-stats.json"
+    epoch_stats.write_text(json.dumps({
+        "falcon_paper_epoch_id": epoch_id, "evaluated_closed_executions": [],
+    }), encoding="utf-8")
     epoch_log = tmp_path / "epoch-outcomes.jsonl"
     epoch_log.write_text("", encoding="utf-8")
 
@@ -307,6 +321,9 @@ def test_epoch_outcome_health_blocks_stats_without_matching_event(
     assert health["falcon_paper_epoch_routing_status"] == (
         "FALCON_PAPER_EPOCH_OUTCOME_RECONCILIATION_INVALID"
     )
+    before = {p: p.read_bytes() for p in (epoch_stats, epoch_log, epoch_positions)}
+    assert evaluator.evaluate_closed_paper_trades(epoch_only=True)["ok"] is False
+    assert {p: p.read_bytes() for p in before} == before
 
 
 @pytest.mark.skipif(os.name == "nt", reason="directory-anchored append fsync is POSIX-only")

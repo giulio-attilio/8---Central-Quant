@@ -36,7 +36,9 @@ from paper_state_storage import (
 )
 from falcon_paper_epoch_registry import (
     EPOCH_ID_ENV as FALCON_PAPER_EPOCH_ID_ENV,
+    PAPER_DISASTER_REASON,
     EPOCH_SOURCE_COMMIT_ENV as FALCON_PAPER_EPOCH_SOURCE_COMMIT_ENV,
+    build_epoch_disaster_stop,
     falcon_paper_epoch_modes_are_paper,
     falcon_paper_epoch_stop_is_consistent,
     load_configured_active_falcon_paper_epoch_context,
@@ -614,6 +616,14 @@ def _falcon_paper_epoch_lifecycle_storage_state(context, positions):
                 or event.get("event_type") != event_types[paper_event]
                 or event.get("raw_event") != paper_event
                 or not isinstance(after, dict)
+                or not falcon_paper_epoch_stop_is_consistent(after)
+                or not _paper_json_values_match_exactly(
+                    after.get("simulated_disaster_stop"), owner_position.get("simulated_disaster_stop")
+                )
+                or not _paper_json_values_match_exactly(
+                    event.get("quantity"), owner_position.get("requested_qty")
+                )
+                or not _paper_json_values_match_exactly(event.get("qty"), event.get("quantity"))
                 or str(after.get("trade_id") or "") != trade_id
                 or str(after.get("bot") or "").strip().upper() != "FALCON"
                 or not falcon_paper_epoch_modes_are_paper(after)
@@ -737,8 +747,8 @@ def _falcon_paper_epoch_entry_log_state(context, positions):
         positions_by_trade_id = {}
         positions_by_idempotency_key = {}
         for position in positions:
-            if position.get("source") != "PAPER_EXECUTOR_INTEGRATED_V2":
-                continue
+            if not falcon_paper_epoch_stop_is_consistent(position):
+                raise ValueError("FALCON_PAPER_EPOCH_PROTECTION_INVALID")
             trade_id = position.get("trade_id")
             idem = position.get("idempotency_key")
             if (
@@ -769,6 +779,9 @@ def _falcon_paper_epoch_entry_log_state(context, positions):
             "tp50",
             "requested_qty",
             "capital_allocated",
+            "source",
+            "opened_at",
+            "simulated_disaster_stop",
             "simulated_fill",
             "exchange_executor_called",
             "real_exchange_order_id",
@@ -800,6 +813,9 @@ def _falcon_paper_epoch_entry_log_state(context, positions):
                 or result.get("exchange_executor_called") is not False
                 or result.get("paper_executor_called") is not True
                 or not isinstance(logged_position, dict)
+                or logged_position.get("status") != "OPEN"
+                or logged_position.get("sl_current") != logged_position.get("sl_initial")
+                or not falcon_paper_epoch_stop_is_consistent(logged_position)
                 or not falcon_paper_epoch_modes_are_paper(logged_position)
                 or not isinstance(trade_id, str)
                 or not trade_id.strip()
@@ -830,8 +846,6 @@ def _falcon_paper_epoch_entry_log_state(context, positions):
             opened_by_idempotency_key[idem] = event
 
         for position in positions:
-            if position.get("source") != "PAPER_EXECUTOR_INTEGRATED_V2":
-                continue
             trade_id = position.get("trade_id")
             idem = position.get("idempotency_key")
             if (
@@ -985,6 +999,23 @@ def _falcon_paper_epoch_runtime_state(
     }
 
 
+def epoch_snapshot_error(context, positions):
+    """Require the exact reconciled epoch snapshot before a manual write or outcome."""
+    with _PAPER_EXECUTION_LOCK:
+        state = _falcon_paper_epoch_runtime_state()
+        if state.get("ready") is not True:
+            return state.get("status") or "FALCON_PAPER_EPOCH_STATE_UNAVAILABLE"
+        if state.get("epoch_id") != context.epoch_id or not _paper_json_values_match_exactly(
+            state.get("positions"), positions
+        ):
+            return "FALCON_PAPER_EPOCH_SNAPSHOT_MISMATCH"
+        if state.get("lifecycle_log_ready") is not True:
+            return state.get("lifecycle_log_status") or "FALCON_PAPER_EPOCH_LIFECYCLE_STORAGE_INVALID"
+        if state.get("lifecycle_outbox_pending_count") != 0:
+            return "FALCON_PAPER_EPOCH_LIFECYCLE_OUTBOX_PENDING"
+    return None
+
+
 def get_falcon_paper_epoch_positions() -> Dict[str, Any]:
     """Read only Falcon's active epoch ledger; never project shared history."""
     state = get_falcon_paper_epoch_state()
@@ -1076,7 +1107,11 @@ def get_falcon_paper_epoch_management_state() -> Dict[str, Any]:
             "lifecycle_outbox_pending_count"
         ],
         "falcon_paper_epoch_management_only": state.get("management_only") is True,
-        "falcon_paper_epoch_admission_ready": state.get("management_only") is not True,
+        "falcon_paper_epoch_admission_ready": (
+            state.get("management_only") is not True
+            and state["lifecycle_log_ready"] is True
+            and state["lifecycle_outbox_pending_count"] == 0
+        ),
         "source": "validated_epoch_management_ledger",
     }
 
@@ -1429,6 +1464,16 @@ def execute_paper_from_engine(engine_payload: Dict[str, Any]) -> Dict[str, Any]:
             "Próxima integração: Trade Lifecycle Manager.",
         ],
     }
+
+    if epoch_context is not None:
+        position["simulated_disaster_stop"] = build_epoch_disaster_stop(position)
+        if not falcon_paper_epoch_stop_is_consistent(position):
+            return {"ok": False, "payload": {
+                "ok": False,
+                "status": "FALCON_PAPER_EPOCH_PROTECTION_INVALID",
+                "exchange_executor_called": False,
+                "paper_executor_called": True,
+            }}
 
     with _PAPER_EXECUTION_LOCK:
         if str(normalized.get("bot") or "").upper().strip() == "FALCON":
@@ -2120,6 +2165,14 @@ def _paper_integrated_health_locked() -> Dict[str, Any]:
             epoch_runtime_state.get("status")
             if epoch_configured
             else "NOT_CONFIGURED"
+        ),
+        "falcon_paper_epoch_simulated_disaster_closes": (
+            sum(p.get("close_reason") == PAPER_DISASTER_REASON for p in epoch_runtime_state["positions"])
+            if epoch_configured and epoch_runtime_state.get("ready") is True
+            and epoch_runtime_state.get("lifecycle_log_ready") is True
+            and epoch_runtime_state.get("lifecycle_outbox_pending_count") == 0
+            and isinstance(epoch_runtime_state.get("positions"), list)
+            else None
         ),
         "falcon_paper_epoch_open_positions": (
             epoch_runtime_state.get("open_position_count")

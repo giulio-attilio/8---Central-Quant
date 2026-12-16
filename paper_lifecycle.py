@@ -36,6 +36,8 @@ from paper_state_storage import (
     write_json_atomically,
 )
 from falcon_paper_epoch_registry import (
+    PAPER_DISASTER_REASON,
+    epoch_disaster_stop_hit,
     falcon_paper_epoch_modes_are_paper,
     falcon_paper_epoch_stop_is_consistent,
     load_configured_active_falcon_paper_epoch_context,
@@ -363,6 +365,8 @@ def _stop_current(position: Dict[str, Any]) -> Optional[float]:
 
 
 def _quantity(position: Dict[str, Any]) -> Optional[float]:
+    if position.get("paper_epoch_id") and isinstance(position.get("simulated_disaster_stop"), dict):
+        return _safe_float(position["simulated_disaster_stop"].get("quantity"))
     return _safe_float(_first(position, ["qty", "quantity", "size", "amount", "contracts", "position_size"]))
 
 
@@ -634,6 +638,7 @@ def paper_lifecycle_health() -> Dict[str, Any]:
                 and isinstance(epoch_positions, list)
                 and all(
                     _is_falcon_paper_epoch_position(position, epoch_context.epoch_id)
+                    and falcon_paper_epoch_stop_is_consistent(position)
                     for position in epoch_positions
                 )
             )
@@ -752,8 +757,8 @@ def update_paper_position_price(
             "version": VERSION,
         }
 
-    price = _safe_float(price)
-    if price is None or price <= 0:
+    price = None if isinstance(price, bool) else _safe_float(price)
+    if price is None or price <= 0 or not math.isfinite(price):
         return {
             "ok": False,
             "status": "INVALID_PRICE",
@@ -813,12 +818,17 @@ def update_paper_position_price(
             "ready": False,
             "status": f"FALCON_PAPER_EPOCH_STATE_READ_FAILED:{type(exc).__name__}",
         }
-    if epoch_runtime_state.get("ready") is not True:
+    if (
+        epoch_runtime_state.get("ready") is not True
+        or epoch_runtime_state.get("lifecycle_log_ready") is not True
+        or epoch_runtime_state.get("lifecycle_outbox_pending_count") != 0
+    ):
         # A completed lifecycle close may safely remain pending outcome while
         # reconciliation is required. Never aggregate results across a latch.
         result["outcome_evaluation"] = {
             "ok": False,
-            "status": epoch_runtime_state.get("status")
+            "status": epoch_runtime_state.get("lifecycle_log_status")
+            or epoch_runtime_state.get("status")
             or "FALCON_PAPER_EPOCH_RECONCILIATION_REQUIRED",
         }
         result["outcome_evaluation_pending"] = True
@@ -942,6 +952,16 @@ def _update_paper_position_price_locked(
                 "events_count": 0,
             }
 
+        if falcon_manager_cycle:
+            from paper_executor_integrated import _paper_json_values_match_exactly
+
+            if not _paper_json_values_match_exactly(epoch_runtime_state.get("positions"), epoch_positions):
+                return {
+                    "ok": False, "status": "FALCON_PAPER_EPOCH_SNAPSHOT_MISMATCH",
+                    "generated_at": _now_br(), "version": VERSION,
+                    "updated_count": 0, "events_count": 0,
+                }
+
     legacy_targets = [
         position
         for position in legacy_positions
@@ -959,6 +979,18 @@ def _update_paper_position_price_locked(
         and (not trade_id or str(position.get("trade_id")) == str(trade_id))
         and (not symbol or _normalize_symbol(position.get("symbol", "")) == _normalize_symbol(symbol))
     ]
+    if epoch_targets and not falcon_manager_cycle:
+        try:
+            from paper_executor_integrated import epoch_snapshot_error
+
+            error = epoch_snapshot_error(epoch_context, epoch_positions)
+        except Exception:
+            error = "FALCON_PAPER_EPOCH_SNAPSHOT_UNAVAILABLE"
+        if error:
+            return {
+                "ok": False, "status": error, "generated_at": _now_br(),
+                "version": VERSION, "updated_count": 0, "events_count": 0,
+            }
     if legacy_targets and epoch_targets:
         return {
             "ok": False,
@@ -1091,12 +1123,15 @@ def _update_paper_position_price_locked(
                 pos["r_result"] = _r_result(pos, price)
                 event_names.append("PAPER_BREAKEVEN_SET")
 
-        if _hit_stop(pos, price):
+        # The fixed initial threshold survives BE/trailing changes and does
+        # not depend on the regular stop evaluator. One sample, one close.
+        disaster_hit = id(pos) in epoch_position_objects and epoch_disaster_stop_hit(pos, price)
+        if disaster_hit or _hit_stop(pos, price):
             pos["status"] = "CLOSED"
             pos["closed_at"] = _now_br()
             pos["closed_epoch"] = time.time()
             pos["exit_price"] = price
-            pos["close_reason"] = close_reason or "STOP_HIT"
+            pos["close_reason"] = PAPER_DISASTER_REASON if disaster_hit else close_reason or "STOP_HIT"
             pos["pnl_pct"] = _pnl_pct(pos, price)
             pos["r_result"] = _r_result(pos, price)
             event_names.append("PAPER_TRADE_CLOSED")
@@ -1152,6 +1187,16 @@ def _update_paper_position_price_locked(
                     pos["pnl_pct"] = _pnl_pct(pos, price)
                     pos["r_result"] = _r_result(pos, price)
                     event_names.append("PAPER_TRADE_CLOSED")
+
+        if id(pos) in epoch_position_objects and not falcon_paper_epoch_stop_is_consistent(pos):
+            return {
+                "ok": False,
+                "status": "FALCON_PAPER_EPOCH_PROTECTION_INVALID",
+                "generated_at": _now_br(),
+                "version": VERSION,
+                "updated_count": 0,
+                "events_count": 0,
+            }
 
         if not event_names:
             event_names.append("PAPER_PRICE_UPDATED")
@@ -1336,6 +1381,7 @@ def get_paper_lifecycle_positions(status: Optional[str] = None) -> Dict[str, Any
             }
         if any(
             not _is_falcon_paper_epoch_position(p, epoch_context.epoch_id)
+            or not falcon_paper_epoch_stop_is_consistent(p)
             for p in epoch_positions
         ):
             return {

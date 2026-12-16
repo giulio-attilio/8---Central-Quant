@@ -47,10 +47,12 @@ except Exception as _closed_identity_import_exc:
 try:
     from falcon_paper_epoch_registry import (
         falcon_paper_epoch_modes_are_paper,
+        falcon_paper_epoch_stop_is_consistent,
         load_configured_active_falcon_paper_epoch_context,
     )
 except Exception:
     falcon_paper_epoch_modes_are_paper = None
+    falcon_paper_epoch_stop_is_consistent = None
     load_configured_active_falcon_paper_epoch_context = None
 
 
@@ -962,6 +964,8 @@ def outcome_evaluator_health() -> Dict[str, Any]:
                     and isinstance(epoch_positions, list)
                     and all(
                         _is_falcon_paper_epoch_position(pos, epoch_context.epoch_id)
+                        and callable(falcon_paper_epoch_stop_is_consistent)
+                        and falcon_paper_epoch_stop_is_consistent(pos)
                         for pos in epoch_positions
                     )
                     and paper_data_mount_verified(epoch_stats_path)
@@ -1067,9 +1071,10 @@ def _evaluate_closed_paper_trades_locked(
     positions_path: Path | None = None,
     stats_path: Path | None = None,
     log_path: Path | None = None,
-    epoch_falcon_store: bool = False,
-    epoch_id: str | None = None,
+    epoch_context=None,
 ) -> Dict[str, Any]:
+    epoch_falcon_store = epoch_context is not None
+    epoch_id = getattr(epoch_context, "epoch_id", None)
     if not OUTCOME_EVALUATOR_ENABLED:
         return {
             "ok": False,
@@ -1153,22 +1158,41 @@ def _evaluate_closed_paper_trades_locked(
                 "generated_at": _now_br(),
                 "version": VERSION,
             }
-        if paper_file_exists(stats_path):
-            if not _falcon_epoch_outcome_stats_are_valid(stats, epoch_id):
-                return {
-                    "ok": False,
-                    "status": "FALCON_PAPER_EPOCH_OUTCOME_STATS_INVALID",
-                    "generated_at": _now_br(),
-                    "version": VERSION,
-                }
-        else:
-            stats["falcon_paper_epoch_id"] = epoch_id
+        if not _falcon_epoch_outcome_stats_are_valid(stats, epoch_id):
+            return {
+                "ok": False,
+                "status": "FALCON_PAPER_EPOCH_OUTCOME_STATS_INVALID",
+                "generated_at": _now_br(),
+                "version": VERSION,
+            }
         if any(not _is_falcon_paper_epoch_position(pos, epoch_id) for pos in positions):
             return {
                 "ok": False,
                 "status": "FALCON_PAPER_EPOCH_STATE_OWNERSHIP_INVALID",
                 "generated_at": _now_br(),
                 "version": VERSION,
+            }
+
+        try:
+            from paper_executor_integrated import epoch_snapshot_error
+
+            error = epoch_snapshot_error(epoch_context, positions)
+        except Exception:
+            error = "FALCON_PAPER_EPOCH_SNAPSHOT_UNAVAILABLE"
+        if error:
+            return {
+                "ok": False, "status": error, "generated_at": _now_br(),
+                "version": VERSION,
+            }
+        try:
+            events = _read_falcon_paper_epoch_outcome_log(log_path, epoch_id)
+            reconciled = _falcon_epoch_outcome_records_reconcile(positions, stats, events, epoch_id)
+        except Exception:
+            reconciled = False
+        if not reconciled:
+            return {
+                "ok": False, "status": "FALCON_PAPER_EPOCH_OUTCOME_RECONCILIATION_INVALID",
+                "generated_at": _now_br(), "version": VERSION,
             }
 
     evaluated_ids = set(str(x) for x in stats.get("evaluated_trade_ids", []))
@@ -1470,8 +1494,7 @@ def evaluate_closed_paper_trades(
             positions_path=epoch_positions_path,
             stats_path=epoch_stats_path,
             log_path=epoch_log_path,
-            epoch_falcon_store=True,
-            epoch_id=epoch_context.epoch_id,
+            epoch_context=epoch_context,
         )
         if not epoch_result.get("ok"):
             return {

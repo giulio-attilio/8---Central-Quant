@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 import paper_lifecycle
+from falcon_paper_epoch_registry import build_epoch_disaster_stop
 
 
 socket.socket.connect = lambda *_args, **_kwargs: (_ for _ in ()).throw(
@@ -224,8 +225,16 @@ def test_epoch_mark_to_market_updates_snapshot_without_unbounded_log_events(
     assert log_path.read_bytes() == b""
 
     position["entry"] = position.pop("entry_price")
+    position.update(source="PAPER_EXECUTOR_INTEGRATED_V2", exchange_executor_called=False,
+                    requested_qty=1.0, opened_at="16/12/2026 12:00:00")
+    position["simulated_disaster_stop"] = build_epoch_disaster_stop(position)
     positions_path.write_text(json.dumps([position]), encoding="utf-8")
 
+    # This unit test isolates the price outbox. The executor integration
+    # suite exercises the complete state/latch/opening journal guard.
+    import paper_executor_integrated
+
+    monkeypatch.setattr(paper_executor_integrated, "epoch_snapshot_error", lambda *_: None)
     for price in (101.0, 102.0, 103.0, 104.0, 105.0):
         result = paper_lifecycle.update_paper_position_price(
             trade_id="PAPER-1", price=price

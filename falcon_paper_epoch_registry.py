@@ -218,6 +218,79 @@ def falcon_paper_epoch_modes_are_paper(record: object) -> bool:
     return bool(declared_modes) and all(mode == "PAPER" for mode in declared_modes)
 
 
+PAPER_DISASTER_REASON = "PAPER_DISASTER_STOP"
+
+
+def build_epoch_disaster_stop(position: dict) -> dict:
+    """Fixed, zero-buffer PAPER backstop. This is not a venue order or ACK."""
+    return {
+        "version": "FALCON_PAPER_DISASTER_STOP_V1",
+        "paper_epoch_id": position["paper_epoch_id"],
+        "trade_id": position["trade_id"],
+        "symbol": position["symbol"],
+        "position_side": position["side"],
+        "close_side": "SELL" if position["side"] == "LONG" else "BUY",
+        "trigger_price": position["sl_initial"],
+        "quantity": position["requested_qty"],
+        "armed_at": position["opened_at"],
+        "price_source": "PAPER_LIFECYCLE_SAMPLE",
+        "exchange_order_sent": False,
+    }
+
+
+def epoch_disaster_stop_hit(position: dict, price: float) -> bool:
+    """Only call with a validated epoch row and a finite positive price."""
+    stop = position["simulated_disaster_stop"]
+    trigger = stop["trigger_price"]
+    return price <= trigger if stop["position_side"] == "LONG" else price >= trigger
+
+
+def _epoch_protection_matches(position: dict) -> bool:
+    if (
+        position.get("source") != "PAPER_EXECUTOR_INTEGRATED_V2"
+        or position.get("exchange_executor_called") is not False
+        or position.get("real_exchange_order_id") is not None
+        or any(
+            not isinstance(position.get(key), str) or not position[key].strip()
+            for key in ("paper_epoch_id", "trade_id", "symbol", "opened_at")
+        )
+    ):
+        return False
+    qty = position.get("requested_qty")
+    try:
+        if type(qty) not in (int, float) or qty <= 0 or not math.isfinite(qty):
+            return False
+    except OverflowError:
+        return False
+    stop = position.get("simulated_disaster_stop")
+    expected = build_epoch_disaster_stop(position)
+    if not isinstance(stop, dict) or stop.keys() != expected.keys() or any(
+        type(stop[k]) is not type(v) or stop[k] != v for k, v in expected.items()
+    ):
+        return False
+    status = position.get("status")
+    if status == "OPEN":
+        if position.get("close_reason") is not None or position.get("exit_price") is not None:
+            return False
+        sample = position.get("last_price")
+        if sample is None:
+            return True
+    elif status == "CLOSED":
+        sample = position.get("exit_price")
+        if type(sample) is not type(position.get("last_price")) or sample != position.get("last_price"):
+            return False
+    else:
+        return False
+    try:
+        if type(sample) not in (float, int) or sample <= 0 or not math.isfinite(sample):
+            return False
+    except OverflowError:
+        return False
+    return epoch_disaster_stop_hit(position, sample) == (
+        status == "CLOSED" and position.get("close_reason") == PAPER_DISASTER_REASON
+    )
+
+
 def falcon_paper_epoch_stop_is_consistent(position: object) -> bool:
     """Check the persisted stop against the allowed PAPER lifecycle stages."""
     if not isinstance(position, dict):
@@ -237,6 +310,8 @@ def falcon_paper_epoch_stop_is_consistent(position: object) -> bool:
         except OverflowError:
             return False
     if (initial >= entry if side == "LONG" else initial <= entry):
+        return False
+    if not _epoch_protection_matches(position):
         return False
     breakeven = position.get("breakeven", False)
     trailing = position.get("trailing_active", False)
