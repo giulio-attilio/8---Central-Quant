@@ -66,6 +66,18 @@ EPOCH_REDIS_KEYS = {
     "falcon:management_alert_guard:v1": "management_alert_guard_v1",
     "falcon:central_only_reconcile:tombstones:v1": "central_only_reconcile_tombstones_v1",
 }
+# Runtime bindings, not the global event stream or Telegram dedup markers.
+EPOCH_REDIS_BINDINGS = {
+    "POSITIONS_KEY": "falcon:positions",
+    "SIGNALS_KEY": "falcon:signals",
+    "TRADES_KEY": "falcon:trades",
+    "FALCON_PAPER_EPOCH_EVENTS_KEY": "falcon:events",
+    "FUNNEL_KEY": "falcon:funnel",
+    "LAST_CANDLES_KEY": "falcon:last_scanned_candles_by_symbol",
+    "COOLDOWN_KEY": "falcon:cooldowns",
+    "FALCON_MANAGEMENT_ALERT_GUARD_KEY": "falcon:management_alert_guard:v1",
+    "FALCON_CENTRAL_ONLY_TOMBSTONES_KEY": "falcon:central_only_reconcile:tombstones:v1",
+}
 
 _SAFE_EPOCH_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")

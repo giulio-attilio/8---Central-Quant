@@ -39,6 +39,9 @@ from falcon_paper_epoch_sizing import epoch_plan_error
 from runtime_drain_v1 import RUNTIME_DRAIN
 from falcon_paper_epoch_registry import (
     EPOCH_ID_ENV as FALCON_PAPER_EPOCH_ID_ENV,
+    EPOCH_REDIS_BINDINGS,
+    EPOCH_REDIS_KEYS,
+    REGISTRY_FILENAME,
     PAPER_DISASTER_REASON,
     EPOCH_SOURCE_COMMIT_ENV as FALCON_PAPER_EPOCH_SOURCE_COMMIT_ENV,
     build_epoch_disaster_stop,
@@ -306,7 +309,41 @@ def _paper_persistence_guard() -> Dict[str, Any]:
     }
 
 
-def _falcon_paper_epoch_manager_gate() -> Dict[str, Any]:
+def _epoch_manager_bound_to(falcon, context) -> bool:
+    """A fresh heartbeat from another ledger or namespace is not authority."""
+    active = getattr(falcon, "FALCON_PAPER_EPOCH_CONTEXT", None)
+    if (
+        context is None or active is None
+        or getattr(falcon, "FALCON_PAPER_EPOCH_CONFIGURED", None) is not True
+        or getattr(falcon, "FALCON_MODE", None) != "PAPER"
+        or getattr(falcon, "FALCON_PAPER_EPOCH_ROUTING_ERROR", None) is not None
+    ):
+        return False
+    for name in (
+        "epoch_id", "epoch_dir", "source_commit", "signal_candle_cutoff_ms",
+        "legacy_latch_sha256", "legacy_history_status",
+    ):
+        expected = getattr(context, name, None)
+        if expected is None or getattr(active, name, None) != expected:
+            return False
+    # The epoch loader caches its isolated module (and lock) by id and path.
+    registry = getattr(context, "registry", None)
+    path = str(context.epoch_dir / REGISTRY_FILENAME)
+    if (
+        registry is None or getattr(active, "registry", None) is not registry
+        or getattr(falcon, "central_trade_registry", None) is not registry
+        or getattr(registry, "DATA_DIR", None) != str(context.epoch_dir)
+        or getattr(registry, "TRADE_REGISTRY_FILE", None) != path
+        or getattr(registry, "TRADE_REGISTRY_LEGACY_FILE", None) != path
+    ):
+        return False
+    return set(EPOCH_REDIS_BINDINGS.values()) == set(EPOCH_REDIS_KEYS) and all(
+        getattr(falcon, attr, None) == context.redis_key(legacy_key)
+        for attr, legacy_key in EPOCH_REDIS_BINDINGS.items()
+    )
+
+
+def _falcon_paper_epoch_manager_gate(epoch_context) -> Dict[str, Any]:
     """Require a complete Central boot as well as a fresh Falcon manager cycle."""
     runtime_main = sys.modules.get("main")
     loaded_bots = getattr(runtime_main, "LOADED_BOTS", None)
@@ -326,6 +363,13 @@ def _falcon_paper_epoch_manager_gate() -> Dict[str, Any]:
             "ready": False,
             "status": "FALCON_PAPER_EPOCH_CENTRAL_RUNTIME_NOT_READY",
         }
+    if not _epoch_manager_bound_to(falcon_module, epoch_context):
+        return {"ready": False, "status": "FALCON_PAPER_EPOCH_MANAGER_BINDING_MISMATCH"}
+    limit = getattr(falcon_module, "MAX_OPEN_POSITIONS", None)
+    if type(limit) is not int or limit < 0:
+        return {"ready": False, "status": "FALCON_PAPER_EPOCH_MANAGER_LIMIT_INVALID"}
+    if limit == 0:
+        return {"ready": False, "status": "FALCON_MAX_OPEN_POSITIONS_REACHED"}
     if falcon_health.get("falcon_paper_epoch_manager_ready") is not True:
         return {
             "ready": False,
@@ -365,6 +409,7 @@ def _falcon_paper_epoch_manager_gate() -> Dict[str, Any]:
         }
     return {
         "ready": True,
+        "manager_limit": limit,
         "status": falcon_health.get("falcon_paper_epoch_manager_status")
         or "FALCON_PAPER_EPOCH_MANAGER_READY",
     }
@@ -1683,9 +1728,13 @@ def execute_paper_from_engine(engine_payload: Dict[str, Any]) -> Dict[str, Any]:
             if not error:
                 error = _epoch_result_error(epoch_context, positions)
             if not error:
-                manager = _falcon_paper_epoch_manager_gate()
+                manager = _falcon_paper_epoch_manager_gate(epoch_context)
                 if manager.get("ready") is not True:
                     error = manager.get("status") or "FALCON_PAPER_EPOCH_MANAGER_NOT_READY"
+                else:
+                    # An aggregate override must not relax the scanner's own
+                    # cap when a second producer enters the locked executor.
+                    max_open_positions = min(max_open_positions, manager["manager_limit"])
             if error:
                 return {"ok": False, "payload": {
                     "ok": False,
@@ -1979,7 +2028,7 @@ def _paper_integrated_health_locked() -> Dict[str, Any]:
     ):
         falcon_reconciliation = {"blocked": True, "status": epoch_runtime_state["status"]}
     epoch_manager = (
-        _falcon_paper_epoch_manager_gate()
+        _falcon_paper_epoch_manager_gate(epoch_context)
         if epoch_configured
         else {"ready": False, "status": "NOT_CONFIGURED"}
     )
@@ -2242,6 +2291,11 @@ def _paper_integrated_health_locked() -> Dict[str, Any]:
         ),
         "falcon_paper_epoch_admission_ready": epoch_admission_ready,
         "falcon_paper_epoch_admission_status": epoch_admission_status,
+        "falcon_paper_epoch_max_open_positions": (
+            min(max_open_positions, epoch_manager["manager_limit"])
+            if max_open_positions is not None and "manager_limit" in epoch_manager
+            else None
+        ),
         "falcon_paper_epoch_manager_ready": (
             epoch_manager.get("ready") if epoch_configured else None
         ),

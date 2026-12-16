@@ -470,6 +470,21 @@ def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=Fals
             def snapshot():
                 return {p.name: p.read_bytes() for p in ctx.epoch_dir.iterdir() if p.is_file()}
             pristine = snapshot()
+            # A healthy heartbeat is insufficient if the worker has drifted
+            # from the verified disk authority, Registry or Redis namespace.
+            reason = "FALCON_PAPER_EPOCH_MANAGER_BINDING_MISMATCH"
+            with patch.object(bot, "SIGNALS_KEY", "falcon:signals"):
+                split = read("health")
+                assert not split["falcon_paper_epoch_runtime_integration_ready"]
+                assert split["falcon_paper_epoch_runtime_integration_status"] == reason
+                attempt = executor.execute_paper_from_engine(plan)
+                assert not attempt["ok"] and attempt["payload"]["status"] == reason
+                accepted, detail = bot._falcon_process_paper_entry_serialized(dict(signal), {})
+                assert not accepted and detail["status"] == reason
+                assert not detail.get("paper_executor_called")
+                assert pristine == snapshot() and not touched and not notify.called
+            run_once(bot, "management", bot.management_loop, bot.MANAGEMENT_SLEEP_SECONDS)
+            assert read("health")["falcon_paper_epoch_runtime_integration_ready"]
             with patch.object(main, "CENTRAL_RUNTIME_READY", False):
                 assert client.get("/healthz").status_code == 503
                 starting = executor.paper_integrated_health()

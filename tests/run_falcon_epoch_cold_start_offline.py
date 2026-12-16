@@ -130,7 +130,11 @@ def simulate(phase, root):
         )
     else:
         sys.modules["main"] = SimpleNamespace(
-            CENTRAL_RUNTIME_READY=True, LOADED_BOTS={"FALCON": SimpleNamespace(HEALTH=manager)}
+            CENTRAL_RUNTIME_READY=True, LOADED_BOTS={"FALCON": SimpleNamespace(
+                HEALTH=manager, MAX_OPEN_POSITIONS=10, FALCON_MODE="PAPER", FALCON_PAPER_EPOCH_CONFIGURED=True,
+                FALCON_PAPER_EPOCH_CONTEXT=ctx, central_trade_registry=ctx.registry,
+                **{attr: ctx.redis_key(key) for attr, key in registry.EPOCH_REDIS_BINDINGS.items()},
+            )}
         )
         direct_cycle(phase, ctx, plan, manager, positions, assert_denied if phase == "open" else None)
 
