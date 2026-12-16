@@ -174,6 +174,42 @@ def test_epoch_outcome_records_reconcile_stats_log_and_closed_position(evaluator
     ) is False
 
 
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        {"execution_mode": "LIVE"},
+        {"registry_mode": "REAL"},
+        {"metadata": {"execution_mode": "LIVE"}},
+        {"metadata": {"registry_mode": "REAL"}},
+    ],
+)
+def test_epoch_outcome_position_rejects_conflicting_declared_modes(
+    evaluator, conflict
+):
+    epoch_id = "paper-epoch-outcome-mode-conflict"
+    position = {
+        "bot": "FALCON",
+        "mode": "PAPER",
+        "paper_epoch_id": epoch_id,
+        **conflict,
+    }
+
+    assert evaluator._is_falcon_paper_epoch_position(position, epoch_id) is False
+
+
+def test_epoch_outcome_position_accepts_consistent_paper_modes(evaluator):
+    epoch_id = "paper-epoch-outcome-paper-modes"
+    position = {
+        "bot": "FALCON",
+        "mode": "PAPER",
+        "execution_mode": "paper",
+        "paper_epoch_id": epoch_id,
+        "metadata": {"registry_mode": "PAPER"},
+    }
+
+    assert evaluator._is_falcon_paper_epoch_position(position, epoch_id) is True
+
+
 def test_epoch_outcome_reconcile_allows_durable_event_pending_stats_retry(evaluator):
     epoch_id = "paper-epoch-outcome-partial-write"
     position = _closed(
@@ -329,6 +365,44 @@ def test_epoch_outcome_log_rejects_missing_nested_epoch_identity(evaluator, tmp_
         evaluator._existing_outcome_event_ids(
             path, expected_epoch_id="active-epoch"
         )
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        {"execution_mode": "LIVE"},
+        {"registry_mode": "REAL"},
+        {"metadata": {"execution_mode": "LIVE"}},
+        {"metadata": {"registry_mode": "REAL"}},
+    ],
+)
+@pytest.mark.parametrize("target", ["event", "outcome"])
+def test_epoch_outcome_log_rejects_conflicting_declared_modes(
+    evaluator, tmp_path, conflict, target
+):
+    epoch_id = "paper-epoch-mode-conflict-log"
+    outcome = {
+        "bot": "FALCON",
+        "paper_epoch_id": epoch_id,
+        "trade_id": "FALCON:SMART:BTCUSDT:LONG",
+    }
+    event = {
+        "event": "PAPER_OUTCOME_EVALUATED",
+        "paper_epoch_id": epoch_id,
+        "mode": "PAPER",
+        "bot": "FALCON",
+        "outcome": outcome,
+    }
+    if target == "event":
+        event.update(conflict)
+    else:
+        outcome.update(conflict)
+    event["event_id"] = evaluator._outcome_event_id(outcome)
+    path = tmp_path / "epoch-outcomes.jsonl"
+    path.write_text(json.dumps(event) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="OWNERSHIP_INVALID"):
+        evaluator._read_falcon_paper_epoch_outcome_log(path, epoch_id)
 
 
 def test_epoch_outcome_reader_rejects_missing_nested_epoch_identity(

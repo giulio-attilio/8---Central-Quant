@@ -553,13 +553,22 @@ def resolve_executive_policy_priority(
     policies: Optional[List[Dict[str, Any]]] = None,
     commit: bool = True,
 ) -> Dict[str, Any]:
-    manager_result = _load_active_policies_from_manager()
-
     if isinstance(policies, list):
         active_policies = _extract_active_policies_from_any(policies)
         policy_source = "provided_policies"
-        manager_ok = manager_result.get("ok")
+        # A caller-provided snapshot is already the manager's validated output.
+        # Re-reading the manager here would allow one risk decision to mix two
+        # policy versions and adds another synchronous disk read.
+        manager_result = {
+            "ok": True,
+            "source": "provided_policies",
+            "manager_loaded": EXECUTIVE_POLICY_MANAGER_LOADED,
+            "manager_function": "request_scoped_snapshot",
+            "policies": active_policies,
+        }
+        manager_ok = True
     else:
+        manager_result = _load_active_policies_from_manager()
         active_policies = manager_result.get("policies") or []
         policy_source = "executive_policy_manager"
         manager_ok = manager_result.get("ok")

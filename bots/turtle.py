@@ -1574,6 +1574,41 @@ def call_turtle_risk_guard(sig):
 
     payload = build_turtle_risk_guard_payload(sig)
     try:
+        dispatcher = globals().get("CENTRAL_CAN_OPEN_TRADE_DISPATCH")
+        if callable(dispatcher):
+            try:
+                data = dispatcher(payload)
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "allowed": False,
+                    "decision": "DENY",
+                    "source": "CENTRAL_IN_PROCESS_ERROR",
+                    "reasons": [f"Turtle Risk Guard Connector V1: despacho local falhou: {exc}"],
+                    "warnings": [str(exc)],
+                    "payload": payload,
+                    "version": TURTLE_RISK_GUARD_CONNECTOR_VERSION,
+                }
+            if not isinstance(data, dict) or type(data.get("allowed")) is not bool:
+                return {
+                    "ok": False,
+                    "allowed": False,
+                    "decision": "DENY",
+                    "source": "CENTRAL_IN_PROCESS_INVALID_RESPONSE",
+                    "reasons": ["Turtle Risk Guard Connector V1: resposta local inválida."],
+                    "warnings": [],
+                    "payload": payload,
+                    "version": TURTLE_RISK_GUARD_CONNECTOR_VERSION,
+                }
+            allowed = data["allowed"]
+            data["ok"] = bool(data.get("ok", True)) and allowed
+            data["decision"] = "ALLOW" if allowed else "DENY"
+            data.setdefault("source", "CENTRAL_CAN_OPEN_TRADE")
+            data.setdefault("version", TURTLE_RISK_GUARD_CONNECTOR_VERSION)
+            data.setdefault("payload", payload)
+            data["dispatch_transport"] = "IN_PROCESS"
+            return data
+
         r = requests.post(
             TURTLE_RISK_GUARD_URL,
             json=payload,

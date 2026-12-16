@@ -61,11 +61,16 @@ class _FakeTradeRegistry:
         self._lock = threading.RLock()
         self.registry = {"open_trades": copy.deepcopy(open_trades or {})}
         self.load_calls = 0
+        self.read_only_load_calls = 0
         self.register_calls = []
         self.save_calls = []
 
     def load_registry(self):
         self.load_calls += 1
+        return self.registry
+
+    def load_registry_read_only(self):
+        self.read_only_load_calls += 1
         return self.registry
 
     def get_trade_registry_snapshot(self):
@@ -277,6 +282,8 @@ def test_falcon_epoch_sync_excludes_falcon_and_preserves_legacy_rows(commit, epo
         "FALCON_EXCLUDED_FROM_LEGACY_REGISTRY_SYNC"
     )
     assert result["falcon_paper_epoch_excluded_from_legacy_registry"] is True
+    assert registry.load_calls == 0
+    assert registry.read_only_load_calls == 1
     assert result["removed_count"] == 0
     assert result["missing_mutation_blocked"] is False
     assert result["_position_snapshots_internal"] == {"TURTLE": [turtle_position]}
@@ -288,6 +295,28 @@ def test_falcon_epoch_sync_excludes_falcon_and_preserves_legacy_rows(commit, epo
         ["TURTLE"] if commit else []
     )
     assert registry.save_calls == []
+
+
+def test_falcon_epoch_sync_fails_closed_without_read_only_registry_reader():
+    class LegacyOnlyRegistry:
+        def __init__(self):
+            self.load_calls = 0
+
+        def load_registry(self):
+            self.load_calls += 1
+            raise AssertionError("mutating Registry reader must not be called")
+
+    registry = LegacyOnlyRegistry()
+    result = _sync(
+        registry,
+        {"TURTLE": []},
+        falcon_epoch_env={"CENTRAL_FALCON_PAPER_EPOCH_ID": "paper-epoch-a"},
+    )
+
+    assert result["ok"] is False
+    assert result["missing_mutation_blocked"] is True
+    assert result["errors"][0]["error"] == "REGISTRY_READ_FAILED:RuntimeError"
+    assert registry.load_calls == 0
 
 
 @pytest.mark.parametrize("write_gate", (True, False))

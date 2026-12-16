@@ -46,9 +46,11 @@ except Exception as _closed_identity_import_exc:
 
 try:
     from falcon_paper_epoch_registry import (
+        falcon_paper_epoch_modes_are_paper,
         load_configured_active_falcon_paper_epoch_context,
     )
 except Exception:
+    falcon_paper_epoch_modes_are_paper = None
     load_configured_active_falcon_paper_epoch_context = None
 
 
@@ -88,10 +90,31 @@ def _is_falcon_paper_epoch_position(position: Any, epoch_id: str) -> bool:
     return (
         isinstance(position, dict)
         and str(position.get("bot") or "").strip().upper() == "FALCON"
-        and str(position.get("mode") or "").strip().upper() == "PAPER"
+        and callable(falcon_paper_epoch_modes_are_paper)
+        and falcon_paper_epoch_modes_are_paper(position)
         and isinstance(epoch_id, str)
         and bool(epoch_id.strip())
         and position.get("paper_epoch_id") == epoch_id
+    )
+
+
+def _falcon_epoch_nested_modes_are_compatible(record: Any) -> bool:
+    """Allow older outcomes without mode fields, but reject explicit conflicts."""
+    if not isinstance(record, dict):
+        return False
+    metadata = record.get("metadata")
+    containers = (record, metadata if isinstance(metadata, dict) else {})
+    has_declared_mode = any(
+        value is not None and str(value).strip()
+        for container in containers
+        for field in ("mode", "execution_mode", "registry_mode")
+        for value in (container.get(field),)
+    )
+    if not has_declared_mode:
+        return True
+    return bool(
+        callable(falcon_paper_epoch_modes_are_paper)
+        and falcon_paper_epoch_modes_are_paper(record)
     )
 
 
@@ -261,10 +284,13 @@ def _read_falcon_paper_epoch_outcome_log(path: Path, epoch_id: str) -> list[dict
             or event.get("event") != "PAPER_OUTCOME_EVALUATED"
             or event.get("paper_epoch_id") != epoch_id
             or event.get("mode") != "PAPER"
+            or not callable(falcon_paper_epoch_modes_are_paper)
+            or not falcon_paper_epoch_modes_are_paper(event)
             or str(event.get("bot") or "").strip().upper() != "FALCON"
             or not isinstance(outcome, dict)
             or str(outcome.get("bot") or "").strip().upper() != "FALCON"
             or outcome.get("paper_epoch_id") != epoch_id
+            or not _falcon_epoch_nested_modes_are_compatible(outcome)
         ):
             raise ValueError("FALCON_PAPER_EPOCH_OUTCOME_LOG_OWNERSHIP_INVALID")
         event_id = event.get("event_id")

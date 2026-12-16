@@ -147,13 +147,13 @@ class RegistryA(unittest.TestCase):
 
 
 class PolicyB(unittest.TestCase):
-    def policy(self, manager=None, sync=None, priority=None):
+    def policy(self, manager=None, sync=None, priority=None, priority_resolver=None):
         ns = {
             "EXECUTIVE_POLICY_MANAGER_LOADED": manager is not None,
             "EXECUTIVE_POLICY_MANAGER_ERROR": "synthetic missing",
             "executive_policy_manager": manager,
             "_ensure_executive_policy_manager_synced_for_risk": lambda force=False: sync if sync is not None else {"ok": True},
-            "resolve_executive_policy_priority": lambda **kwargs: priority if priority is not None else {"ok": True, "allowed": True},
+            "resolve_executive_policy_priority": priority_resolver or (lambda **kwargs: priority if priority is not None else {"ok": True, "allowed": True}),
             "extract_policy_decision_link": lambda *args: {},
             "_executive_policy_for_can_open_trade": lambda: {"ok": False, "available": False, "error": "synthetic missing"},
         }
@@ -189,6 +189,28 @@ class PolicyB(unittest.TestCase):
         result, reasons = self.evaluate(self.policy(manager=manager, priority={"ok": True, "allowed": False, "reasons": []}))
         self.assertIs(result["allowed"], False)
         self.assertIn("FALCON_LIVE_EXECUTIVE_POLICY_PRIORITY_DENIED_WITHOUT_REASON", reasons)
+
+    def test_risk_evaluation_and_priority_share_the_same_request_snapshot(self):
+        policies = [{"code": "BLOCK_ALL", "payload": {}}]
+        sync = {"ok": True, "_active_policies_internal": policies}
+        observed = {}
+
+        def evaluate(_trade, *, active_policies):
+            observed["evaluation_snapshot"] = active_policies
+            return {"ok": True, "allowed": True}
+
+        def resolve(**kwargs):
+            observed["priority_kwargs"] = kwargs
+            return {"ok": True, "allowed": True}
+
+        manager = types.SimpleNamespace(evaluate_trade_against_policies=evaluate)
+        function = self.policy(manager=manager, sync=sync, priority_resolver=resolve)
+        result, reasons = self.evaluate(function)
+
+        self.assertEqual(reasons, [])
+        self.assertIs(observed["evaluation_snapshot"], policies)
+        self.assertIs(observed["priority_kwargs"]["policies"], policies)
+        self.assertNotIn("_active_policies_internal", result["sync"])
 
 
 class ExchangeC(unittest.TestCase):

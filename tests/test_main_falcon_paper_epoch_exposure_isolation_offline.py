@@ -18,19 +18,29 @@ class _Registry:
         self.rows = rows or []
         self.error = error
         self.read_only_error = read_only_error
+        self.load_calls = 0
+        self.read_only_calls = 0
 
     def load_registry(self):
+        self.load_calls += 1
         if self.error:
             raise self.error
         return {"open_trades": copy.deepcopy(self.rows)}
 
     def load_registry_read_only(self):
+        self.read_only_calls += 1
         if self.read_only_error:
             raise self.read_only_error
-        return {"ok": True, "open_trades": copy.deepcopy(self.rows)}
+        return {
+            "ok": True,
+            "version": "fixture",
+            "updated_at": "fixture",
+            "open_trades": copy.deepcopy(self.rows),
+            "closed_trades": [],
+        }
 
 
-def _position(*, bot, trade_id, epoch_id=None):
+def _position(*, bot, trade_id, epoch_id=None, mode=None):
     row = {
         "bot": bot,
         "trade_id": trade_id,
@@ -40,6 +50,8 @@ def _position(*, bot, trade_id, epoch_id=None):
     }
     if epoch_id is not None:
         row.update({"mode": "PAPER", "paper_epoch_id": epoch_id})
+    elif mode is not None:
+        row["mode"] = mode
     return row
 
 
@@ -61,10 +73,15 @@ def _namespace(*, epoch=False, registry=None, snapshot=None, state=None):
         "get_falcon_paper_epoch_state": lambda: copy.deepcopy(state),
         "paper_integrated_health": lambda: {},
         "normalize_registry_bot": lambda value: str(value or "").upper().strip(),
+        "normalize_registry_symbol": lambda value: str(value or "").upper().strip(),
+        "TRADE_REGISTRY_IMPORT_ERROR": None,
         "memory_profile_step": lambda *_args: None,
     }
     selected_names = {
         "_falcon_paper_epoch_selected",
+        "_falcon_paper_epoch_modes_are_paper",
+        "_is_unbound_falcon_paper_trade",
+        "central_trade_registry_snapshot",
         "_central_trade_registry_scope_metadata",
         "_falcon_paper_epoch_open_positions",
         "_falcon_paper_epoch_entry_gate_status",
@@ -72,15 +89,28 @@ def _namespace(*, epoch=False, registry=None, snapshot=None, state=None):
         "central_exposure_snapshot",
         "central_positions_route",
         "trade_registry_route",
+        "trade_registry_reset_route",
         "trade_registry_health_route",
+        "risk_registry_check_route",
         "build_trade_registry_report",
         "falcon_paper_epoch_state_route",
+        "falcon_paper_epoch_events_route",
     }
     selected = [
         copy.deepcopy(node)
         for node in TREE.body
-        if isinstance(node, ast.FunctionDef) and node.name in selected_names
+        if isinstance(node, ast.FunctionDef)
+        and node.name in selected_names
+        and node.name != "central_trade_registry_snapshot"
     ]
+    snapshot_definitions = [
+        node
+        for node in TREE.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "central_trade_registry_snapshot"
+    ]
+    if snapshot_definitions:
+        selected.append(copy.deepcopy(snapshot_definitions[0]))
     for node in selected:
         node.decorator_list = []
     module = ast.Module(body=sorted(selected, key=lambda node: node.lineno), type_ignores=[])
@@ -99,7 +129,7 @@ def _epoch_state(rows):
 
 
 def test_epoch_composes_active_falcon_with_nonfalcon_legacy_and_excludes_legacy_falcon():
-    legacy_falcon = _position(bot="FALCON", trade_id="legacy-uncertain")
+    legacy_falcon = _position(bot="FALCON", trade_id="legacy-paper", mode="PAPER")
     turtle = _position(bot="TURTLE", trade_id="turtle-1")
     epoch_falcon = _position(
         bot="FALCON", trade_id="paper-20261210-a:trade-1", epoch_id="paper-20261210-a"
@@ -122,7 +152,7 @@ def test_epoch_uses_read_only_registry_when_mutating_reader_fails():
     turtle = _position(bot="TURTLE", trade_id="turtle-1")
     snapshot = {
         "open_trades": [
-            _position(bot="FALCON", trade_id="legacy-uncertain"),
+            _position(bot="FALCON", trade_id="legacy-paper", mode="PAPER"),
             turtle,
         ]
     }
@@ -172,7 +202,7 @@ def test_central_exposure_counts_epoch_positions_and_not_quarantined_legacy_rows
     namespace = _namespace(
         epoch=True,
         registry=_Registry([
-            _position(bot="FALCON", trade_id="legacy-uncertain"),
+            _position(bot="FALCON", trade_id="legacy-paper", mode="PAPER"),
             _position(bot="TURTLE", trade_id="turtle-1"),
         ]),
         state=_epoch_state([epoch_falcon]),
@@ -199,6 +229,225 @@ def test_central_exposure_counts_epoch_positions_and_not_quarantined_legacy_rows
     assert result["total_positions_open"] == 2
     assert result["long_positions_open"] == 2
     assert result["by_bot"]["FALCON"]["total"] == 1
+
+
+def test_epoch_exposure_preserves_nonpaper_and_unknown_legacy_falcon_rows():
+    live_falcon = _position(bot="FALCON", trade_id="legacy-live", mode="LIVE")
+    unknown_falcon = _position(bot="FALCON", trade_id="legacy-unknown-mode")
+    legacy_paper = _position(bot="FALCON", trade_id="legacy-paper", mode="PAPER")
+    epoch_falcon = _position(
+        bot="FALCON", trade_id="paper-20261210-a:trade-1", epoch_id="paper-20261210-a"
+    )
+    namespace = _namespace(
+        epoch=True,
+        registry=_Registry([live_falcon, unknown_falcon, legacy_paper]),
+        state=_epoch_state([epoch_falcon]),
+    )
+
+    rows = namespace["get_open_positions_central"]()
+
+    assert [row["trade_id"] for row in rows] == [
+        "legacy-live",
+        "legacy-unknown-mode",
+        "paper-20261210-a:trade-1",
+    ]
+
+
+def test_epoch_exposure_does_not_quarantine_conflicting_mode_fields():
+    conflict_registry_mode = _position(
+        bot="FALCON", trade_id="legacy-conflict-registry-mode", mode="PAPER"
+    )
+    conflict_registry_mode.update({"execution_mode": "PAPER", "registry_mode": "REAL"})
+    conflict_metadata_mode = _position(
+        bot="FALCON", trade_id="legacy-conflict-metadata-mode", mode="PAPER"
+    )
+    conflict_metadata_mode["metadata"] = {"execution_mode": "LIVE"}
+    registry = _Registry([conflict_registry_mode, conflict_metadata_mode])
+    namespace = _namespace(
+        epoch=True,
+        registry=registry,
+        state=_epoch_state([]),
+    )
+
+    rows = namespace["get_open_positions_central"]()
+    snapshot = namespace["central_trade_registry_snapshot"](include_trades=False)
+
+    assert [row["trade_id"] for row in rows] == [
+        "legacy-conflict-registry-mode",
+        "legacy-conflict-metadata-mode",
+    ]
+    assert snapshot["falcon_paper_legacy_quarantined_open_count"] == 0
+
+
+def test_epoch_registry_snapshot_is_read_only_and_counts_only_proven_legacy_paper():
+    registry = _Registry([
+        _position(bot="FALCON", trade_id="legacy-paper", mode="PAPER"),
+        _position(bot="FALCON", trade_id="legacy-live", mode="LIVE"),
+        _position(bot="FALCON", trade_id="legacy-unknown-mode"),
+        _position(bot="TURTLE", trade_id="turtle-1"),
+    ])
+    namespace = _namespace(epoch=True, registry=registry)
+
+    snapshot = namespace["central_trade_registry_snapshot"](include_trades=True)
+
+    assert snapshot["ok"] is True
+    assert snapshot["open_count"] == 4
+    assert snapshot["falcon_paper_legacy_quarantined_open_count"] == 1
+    assert registry.read_only_calls == 1
+    assert registry.load_calls == 0
+
+
+def test_epoch_registry_snapshot_fails_closed_without_read_only_reader():
+    class _MutatingOnlyRegistry:
+        def __init__(self):
+            self.load_calls = 0
+
+        def load_registry(self):
+            self.load_calls += 1
+            return {"ok": True, "open_trades": []}
+
+    registry = _MutatingOnlyRegistry()
+    namespace = _namespace(epoch=True, registry=registry)
+
+    snapshot = namespace["central_trade_registry_snapshot"](include_trades=False)
+
+    assert snapshot["ok"] is False
+    assert snapshot["open_count"] is None
+    assert registry.load_calls == 0
+
+
+def test_epoch_registry_snapshot_fails_closed_on_unhealthy_or_malformed_read_only_state():
+    invalid_payloads = (
+        {"ok": False, "open_trades": {}, "closed_trades": []},
+        {"ok": True, "open_trades": None, "closed_trades": []},
+        {"ok": True, "open_trades": {"bad": None}, "closed_trades": []},
+    )
+    for payload in invalid_payloads:
+        registry = _Registry()
+        registry.load_registry_read_only = lambda payload=payload: copy.deepcopy(payload)
+        namespace = _namespace(epoch=True, registry=registry)
+
+        snapshot = namespace["central_trade_registry_snapshot"](
+            include_trades=False
+        )
+
+        assert snapshot["ok"] is False, payload
+        assert snapshot["open_count"] is None, payload
+        assert registry.load_calls == 0
+
+
+def test_epoch_risk_registry_comparison_subtracts_only_quarantined_paper_rows():
+    namespace = _namespace(epoch=True)
+    namespace.update({
+        "request": type("_Request", (), {"method": "GET"})(),
+        "central_exposure_snapshot": lambda: {
+            "ok": True,
+            "source": "trade_registry_plus_falcon_paper_epoch",
+            "falcon_paper_epoch_included": True,
+            "falcon_paper_epoch_open_count": 1,
+            "total_positions_open": 4,
+            "long_positions_open": 3,
+            "short_positions_open": 1,
+            "by_bot": {"FALCON": {"total": 3}},
+        },
+        "central_trade_registry_snapshot": lambda **_kwargs: {
+            "ok": True,
+            "loaded": True,
+            "open_count": 4,
+            "falcon_paper_legacy_quarantined_open_count": 1,
+        },
+    })
+
+    result = namespace["risk_registry_check_route"]()
+
+    assert result["ok"] is True
+    assert result["registry"]["legacy_falcon_quarantined_open_count"] == 1
+    assert result["registry"]["comparable_open_count"] == 4
+
+
+def test_epoch_risk_registry_read_failure_is_not_reported_as_zero_positions():
+    namespace = _namespace(epoch=True)
+    namespace.update({
+        "request": type("_Request", (), {"method": "GET"})(),
+        "central_exposure_snapshot": lambda: {
+            "ok": True,
+            "source": "trade_registry_plus_falcon_paper_epoch",
+            "falcon_paper_epoch_included": True,
+            "falcon_paper_epoch_open_count": 0,
+            "total_positions_open": 0,
+            "long_positions_open": 0,
+            "short_positions_open": 0,
+        },
+        "central_trade_registry_snapshot": lambda **_kwargs: {
+            "ok": False,
+            "loaded": False,
+            "open_count": None,
+            "falcon_paper_legacy_quarantined_open_count": None,
+        },
+    })
+
+    result = namespace["risk_registry_check_route"]()
+
+    assert result["ok"] is False
+    assert result["status"] == "ALERTA"
+    assert "Trade Registry não carregado." in result["issues"]
+    assert "Trade Registry retornou ok=False." in result["issues"]
+    assert "Contadores de exposição/Registry ausentes ou inválidos." in result["issues"]
+    assert result["registry"]["open_count"] is None
+    assert result["registry"]["comparable_open_count"] is None
+
+
+def test_epoch_risk_registry_post_does_not_autosync_shared_registry():
+    namespace = _namespace(epoch=True)
+    sync_calls = []
+    namespace.update({
+        "request": type("_Request", (), {"method": "POST"})(),
+        "autosync_trade_registry": lambda **kwargs: sync_calls.append(kwargs),
+        "central_exposure_snapshot": lambda: {
+            "ok": True,
+            "source": "trade_registry_plus_falcon_paper_epoch",
+            "falcon_paper_epoch_included": True,
+            "falcon_paper_epoch_open_count": 0,
+            "total_positions_open": 0,
+            "long_positions_open": 0,
+            "short_positions_open": 0,
+            "by_bot": {},
+        },
+        "central_trade_registry_snapshot": lambda **_kwargs: {
+            "ok": True,
+            "loaded": True,
+            "open_count": 0,
+            "falcon_paper_legacy_quarantined_open_count": 0,
+        },
+    })
+
+    result = namespace["risk_registry_check_route"]()
+
+    assert sync_calls == []
+    assert result["registry_sync"] == {
+        "attempted": True,
+        "error": "FALCON_EPOCH_SHARED_REGISTRY_AUTOSYNC_BLOCKED",
+    }
+
+
+def test_epoch_blocks_reset_of_shared_legacy_registry():
+    class _ResettableRegistry:
+        def __init__(self):
+            self.reset_calls = 0
+
+        def reset_trade_registry(self, **_kwargs):
+            self.reset_calls += 1
+            return {"ok": True}
+
+    registry = _ResettableRegistry()
+    namespace = _namespace(epoch=True, registry=registry)
+
+    result, status = namespace["trade_registry_reset_route"]()
+
+    assert status == 409
+    assert result["status"] == "FALCON_EPOCH_SHARED_REGISTRY_RESET_FORBIDDEN"
+    assert result["reset_performed"] is False
+    assert registry.reset_calls == 0
 
 
 def test_central_positions_route_labels_epoch_and_legacy_quarantine_separately():
@@ -346,6 +595,75 @@ def test_dedicated_epoch_state_route_fails_closed_when_ledger_read_raises():
     assert headers["Cache-Control"] == "no-store, no-cache, must-revalidate, max-age=0"
 
 
+def test_dedicated_epoch_events_route_exposes_only_valid_active_epoch_events():
+    epoch_id = "paper-20261210-a"
+    event = {
+        "event_type": "TRADE_OPENED",
+        "execution_mode": "PAPER",
+        "paper_epoch_id": epoch_id,
+        "trade_id": f"{epoch_id}:trade-1",
+    }
+    bot = type("Falcon", (), {})()
+    bot.FALCON_PAPER_EPOCH_CONFIGURED = True
+    bot.FALCON_PAPER_EPOCH_CONTEXT = type("Context", (), {"epoch_id": epoch_id})()
+    bot.HEALTH = {"falcon_paper_epoch_routing_status": "UNRELATED_STALE_ERROR"}
+    def forbidden_global_read():
+        raise AssertionError("audit route must not consult the global stream")
+
+    bot.get_events = forbidden_global_read
+    bot.read_falcon_paper_epoch_events = lambda: ("CONFIGURED", [event])
+    route = next(
+        node for node in TREE.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "falcon_paper_epoch_events_route"
+    )
+    mode_helper = next(
+        node for node in TREE.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_falcon_paper_epoch_modes_are_paper"
+    )
+    app = Flask("falcon_paper_epoch_events_route_test")
+    namespace = {
+        "app": app,
+        "request": request,
+        "LOADED_BOTS": {"FALCON": bot},
+        "data_hora_sp_str": lambda: "10/12/2026 18:00:00",
+    }
+    module = ast.Module(
+        body=[copy.deepcopy(mode_helper), copy.deepcopy(route)], type_ignores=[]
+    )
+    exec(compile(ast.fix_missing_locations(module), str(SOURCE), "exec"), namespace)
+
+    response = app.test_client().get("/paper/integrated/falcon-epoch/events?limit=1")
+
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"].startswith("no-store")
+    assert response.get_json() == {
+        "ok": True,
+        "status": "FALCON_PAPER_EPOCH_EVENTS_READ_ONLY",
+        "generated_at": "10/12/2026 18:00:00",
+        "falcon_paper_epoch_id": epoch_id,
+        "count": 1,
+        "events": [event],
+        "read_scope": "ACTIVE_FALCON_PAPER_EPOCH_EVENT_STREAM_ONLY",
+        "runtime_admission_evaluated": False,
+    }
+
+    bot.read_falcon_paper_epoch_events = lambda: ("CONFIGURED", [dict(event, mode="LIVE")])
+    invalid = app.test_client().get("/paper_integrated/falcon_epoch/events")
+    assert invalid.status_code == 503
+    assert invalid.get_json()["status"] == "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
+    assert invalid.get_json()["events"] is None
+
+    for wrong_row in (dict(event, paper_epoch_id="other"), {}, None):
+        bot.read_falcon_paper_epoch_events = lambda: ("CONFIGURED", [event, wrong_row])
+        mixed = app.test_client().get("/paper_integrated/falcon_epoch/events")
+        assert mixed.status_code == 503 and mixed.get_json()["events"] is None
+
+    bad_limit = app.test_client().get("/paper_integrated/falcon_epoch/events?limit=501")
+    assert bad_limit.status_code == 400
+
+
 def test_partial_epoch_configuration_fails_closed_in_exposure_snapshot():
     namespace = _namespace()
     namespace["os"].environ["CENTRAL_FALCON_PAPER_EPOCH_ID"] = "paper-20261210-a"
@@ -358,12 +676,15 @@ def test_partial_epoch_configuration_fails_closed_in_exposure_snapshot():
 
 
 def test_invalid_or_unavailable_epoch_state_fails_closed_without_legacy_fallback():
-    registry = _Registry([_position(bot="FALCON", trade_id="legacy-uncertain")])
+    registry = _Registry([_position(bot="FALCON", trade_id="legacy-paper", mode="PAPER")])
     for state in (
         {"ok": False, "falcon_paper_epoch_id": "paper-20261210-a", "open_positions": []},
         {"ok": True, "falcon_paper_epoch_id": "wrong-epoch", "open_positions": []},
         _epoch_state([_position(bot="FALCON", trade_id="bad", epoch_id="wrong-epoch")]),
         _epoch_state([_position(bot="FALCON", trade_id="") | {"mode": "PAPER", "paper_epoch_id": "paper-20261210-a"}]),
+        _epoch_state([_position(bot="FALCON", trade_id="conflicting-execution", epoch_id="paper-20261210-a") | {"execution_mode": "LIVE"}]),
+        _epoch_state([_position(bot="FALCON", trade_id="conflicting-registry", epoch_id="paper-20261210-a") | {"registry_mode": "REAL"}]),
+        _epoch_state([_position(bot="FALCON", trade_id="conflicting-metadata", epoch_id="paper-20261210-a") | {"metadata": {"execution_mode": "LIVE"}}]),
     ):
         namespace = _namespace(epoch=True, registry=registry, state=state)
 
@@ -452,11 +773,65 @@ def test_base_risk_decision_uses_epoch_entry_gate_and_blocks_failed_exposure():
     )
 
 
+def test_final_risk_provider_preserves_epoch_gate_through_wrappers():
+    providers = [
+        node for node in TREE.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "can_open_trade_decision"
+    ]
+    assert len(providers) >= 3
+    base, bridge_wrapper, final_provider = providers[0], providers[1], providers[-1]
+    falcon_audit_wrapper = next(
+        node for node in TREE.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_can_open_trade_decision_v1_final"
+    )
+
+    def capture_line(variable):
+        lines = [
+            node.lineno
+            for node in ast.walk(TREE)
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == variable
+                for target in node.targets
+            )
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "can_open_trade_decision"
+        ]
+        assert len(lines) == 1, variable
+        return lines[0]
+
+    bridge_capture = capture_line(
+        "_ORIGINAL_CAN_OPEN_TRADE_DECISION_FOR_AUTO_REAL_BRIDGE_V1"
+    )
+    audit_capture = capture_line(
+        "_ORIGINAL_CAN_OPEN_TRADE_DECISION_FOR_FALCON_LIVE_AUDIT_GUARD_V1"
+    )
+
+    def contains_call(node, name):
+        return any(
+            isinstance(item, ast.Call)
+            and isinstance(item.func, ast.Name)
+            and item.func.id == name
+            for item in ast.walk(node)
+        )
+
+    assert contains_call(base, "_falcon_paper_epoch_entry_gate_status")
+    assert base.lineno < bridge_capture < bridge_wrapper.lineno
+    assert bridge_wrapper.lineno < audit_capture < falcon_audit_wrapper.lineno
+    assert falcon_audit_wrapper.lineno < final_provider.lineno
+    assert contains_call(bridge_wrapper, "auto_real_execution_bridge_v1_process")
+    assert contains_call(falcon_audit_wrapper, "original")
+    assert contains_call(final_provider, "_can_open_trade_decision_v1_final")
+
+
 def test_falcon_paper_epoch_http_routes_dispatch_and_fail_closed():
     names = {
         "paper_integrated_health_route",
         "paper_integrated_open_route",
         "falcon_paper_epoch_state_route",
+        "falcon_paper_epoch_events_route",
         "paper_integrated_log_route",
     }
     route_nodes = [
@@ -465,6 +840,13 @@ def test_falcon_paper_epoch_http_routes_dispatch_and_fail_closed():
         if isinstance(node, ast.FunctionDef) and node.name in names
     ]
     assert {node.name for node in route_nodes} == names
+    mode_helper = next(
+        copy.deepcopy(node)
+        for node in TREE.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_falcon_paper_epoch_modes_are_paper"
+    )
+    route_nodes.append(mode_helper)
     app = Flask("falcon_paper_epoch_route_smoke")
     calls = []
     namespace = {
@@ -479,6 +861,8 @@ def test_falcon_paper_epoch_http_routes_dispatch_and_fail_closed():
         },
         "read_paper_integrated_log": lambda *, limit: calls.append(limit)
         or {"ok": True, "items": []},
+        "LOADED_BOTS": {},
+        "data_hora_sp_str": lambda: "10/12/2026 18:00:00",
     }
     module = ast.Module(body=route_nodes, type_ignores=[])
     exec(compile(ast.fix_missing_locations(module), str(SOURCE), "exec"), namespace)
@@ -507,6 +891,35 @@ def test_falcon_paper_epoch_http_routes_dispatch_and_fail_closed():
         "items": [],
     }
     assert calls == [3]
+
+    event_bot = type("Falcon", (), {})()
+    event_bot.FALCON_PAPER_EPOCH_CONFIGURED = True
+    event_bot.FALCON_PAPER_EPOCH_CONTEXT = type(
+        "Context", (), {"epoch_id": "paper-route-test"}
+    )()
+    event_bot.HEALTH = {"falcon_paper_epoch_routing_status": "CONFIGURED"}
+    event_bot.read_falcon_paper_epoch_events = lambda: ("CONFIGURED", [{
+        "event_type": "TRADE_OPENED",
+        "execution_mode": "PAPER",
+        "paper_epoch_id": "paper-route-test",
+    }])
+    namespace["LOADED_BOTS"]["FALCON"] = event_bot
+    event_response = client.get("/paper/integrated/falcon-epoch/events")
+    assert event_response.status_code == 200
+    assert event_response.get_json()["read_scope"] == (
+        "ACTIVE_FALCON_PAPER_EPOCH_EVENT_STREAM_ONLY"
+    )
+
+    # A concurrent call can have set HEALTH to CONFIGURED after a failed read.
+    event_bot.read_falcon_paper_epoch_events = lambda: (
+        "FALCON_PAPER_EPOCH_EVENT_READ_FAILED", None
+    )
+    failed_event_response = client.get("/paper/integrated/falcon-epoch/events")
+    assert failed_event_response.status_code == 503
+    assert failed_event_response.get_json()["status"] == (
+        "FALCON_PAPER_EPOCH_EVENT_READ_FAILED"
+    )
+    assert failed_event_response.get_json()["events"] is None
 
     namespace["get_falcon_paper_epoch_state"] = lambda: (_ for _ in ()).throw(
         RuntimeError("sensitive test detail")

@@ -250,6 +250,37 @@ def consultar_central_risk_manager(sinal, motivo="ENTRY"):
     }
 
     try:
+        dispatcher = globals().get("CENTRAL_CAN_OPEN_TRADE_DISPATCH")
+        if EXECUTION_MODE in {"PAPER", "VERIFY"} and callable(dispatcher):
+            try:
+                data = dispatcher(payload)
+            except Exception as exc:
+                return {
+                    "allowed": False,
+                    "decision": "DENY",
+                    "reasons": [f"Falha no despacho local da Central: {exc}"],
+                    "warnings": [],
+                    "source": "in_process_error",
+                    "payload": payload,
+                    "checked_at": data_hora_sp_str(),
+                }
+            if not isinstance(data, dict) or type(data.get("allowed")) is not bool:
+                return {
+                    "allowed": False,
+                    "decision": "DENY",
+                    "reasons": ["Resposta inválida do despacho local da Central"],
+                    "warnings": [],
+                    "source": "in_process_invalid_response",
+                    "payload": payload,
+                    "checked_at": data_hora_sp_str(),
+                }
+            data["decision"] = "ALLOW" if data["allowed"] else "DENY"
+            data.setdefault("source", "central_in_process")
+            data.setdefault("payload", payload)
+            data.setdefault("checked_at", data_hora_sp_str())
+            data["dispatch_transport"] = "IN_PROCESS"
+            return data
+
         response = requests.post(
             url,
             json=payload,

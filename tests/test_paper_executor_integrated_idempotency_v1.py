@@ -29,6 +29,11 @@ _FALCON_PAPER_RECONCILIATION_GATE_IMPL = (
 )
 
 
+class _EmptyEpochRedisScan:
+    def scan(self, cursor, *, match, count):
+        return 0, []
+
+
 class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -49,6 +54,11 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                     paper_executor.FALCON_PAPER_EPOCH_ID_ENV: "",
                     paper_executor.FALCON_PAPER_EPOCH_SOURCE_COMMIT_ENV: "",
                 },
+            ),
+            mock.patch.object(
+                epoch_activation,
+                "_redis_client_from_env",
+                return_value=_EmptyEpochRedisScan(),
             ),
             mock.patch.object(
                 paper_executor,
@@ -575,6 +585,18 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             ],
             context.epoch_id,
         )
+        entry_events = [
+            json.loads(line)
+            for line in paths["paper_log"].read_text(encoding="utf-8").splitlines()
+        ]
+        entry_events[0]["execution_mode"] = "LIVE"
+        paths["paper_log"].write_text(
+            "\n".join(json.dumps(event) for event in entry_events) + "\n",
+            encoding="utf-8",
+        )
+        invalid_entry_state = paper_executor._falcon_paper_epoch_runtime_state()
+        self.assertFalse(invalid_entry_state["ready"])
+        self.assertIn("FALCON_PAPER_EPOCH_ENTRY_LOG_INVALID", invalid_entry_state["status"])
         self.assertFalse(self.positions_file.exists())
         self.assertFalse(self.seen_file.exists())
 
@@ -802,6 +824,26 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         valid = paper_executor.paper_integrated_health()
         self.assertTrue(valid["falcon_paper_epoch_persistence_state_ready"], valid)
         self.assertEqual(valid["falcon_paper_epoch_open_positions"], 1)
+
+        for conflict in (
+            {"execution_mode": "LIVE"},
+            {"registry_mode": "REAL"},
+            {"metadata": {"execution_mode": "LIVE"}},
+        ):
+            conflicting_position = {**position, **conflict}
+            paths["paper_positions"].write_text(
+                json.dumps([conflicting_position]), encoding="utf-8"
+            )
+            invalid = paper_executor.paper_integrated_health()
+            self.assertFalse(
+                invalid["falcon_paper_epoch_persistence_state_ready"],
+                conflict,
+            )
+            self.assertEqual(
+                invalid["falcon_paper_epoch_persistence_state_status"],
+                "PAPER_STATE_FILES_INVALID",
+                conflict,
+            )
 
         position["simulated_fill"]["price"] = 101.0
         paths["paper_positions"].write_text(
@@ -1135,6 +1177,16 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                 json.dumps([pending_position]), encoding="utf-8"
             )
             pending = paper_executor.paper_integrated_health()
+            conflicting_pending_position = {
+                **closed_position,
+                "_lifecycle_pending_events": [
+                    {**event, "execution_mode": "LIVE"}
+                ],
+            }
+            paths["paper_positions"].write_text(
+                json.dumps([conflicting_pending_position]), encoding="utf-8"
+            )
+            conflicting_pending = paper_executor.paper_integrated_health()
             paths["paper_positions"].write_text(
                 json.dumps([closed_position]), encoding="utf-8"
             )
@@ -1143,6 +1195,11 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                 json.dumps(event) + "\n", encoding="utf-8"
             )
             recorded_close = paper_executor.paper_integrated_health()
+            paths["lifecycle_log"].write_text(
+                json.dumps({**event, "execution_mode": "LIVE"}) + "\n",
+                encoding="utf-8",
+            )
+            conflicting_logged_event = paper_executor.paper_integrated_health()
             paths["lifecycle_log"].write_text(
                 json.dumps({**event, "exit_price": 1000.0}) + "\n",
                 encoding="utf-8",
@@ -1182,12 +1239,26 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             "FALCON_PAPER_EPOCH_LIFECYCLE_OUTBOX_PENDING",
         )
         self.assertEqual(pending["falcon_paper_epoch_lifecycle_outbox_pending"], 1)
+        self.assertFalse(conflicting_pending["falcon_paper_epoch_admission_ready"])
+        self.assertFalse(
+            conflicting_pending["falcon_paper_epoch_lifecycle_log_ready"]
+        )
+        self.assertIn(
+            "FALCON_PAPER_EPOCH_LIFECYCLE_STORAGE_INVALID",
+            conflicting_pending["falcon_paper_epoch_lifecycle_log_status"],
+        )
         self.assertFalse(missing_close_event["falcon_paper_epoch_lifecycle_log_ready"])
         self.assertIn(
             "FALCON_PAPER_EPOCH_LIFECYCLE_STORAGE_INVALID",
             missing_close_event["falcon_paper_epoch_lifecycle_log_status"],
         )
         self.assertTrue(recorded_close["falcon_paper_epoch_lifecycle_log_ready"])
+        self.assertFalse(
+            conflicting_logged_event["falcon_paper_epoch_admission_ready"]
+        )
+        self.assertFalse(
+            conflicting_logged_event["falcon_paper_epoch_lifecycle_log_ready"]
+        )
         self.assertFalse(altered_close_event["falcon_paper_epoch_lifecycle_log_ready"])
         self.assertIn(
             "FALCON_PAPER_EPOCH_LIFECYCLE_STORAGE_INVALID",
@@ -1423,6 +1494,14 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         self.assertEqual(result["items"], [epoch_event])
         self.assertTrue(result["legacy_shared_log_excluded"])
         self.assertEqual(result["falcon_paper_epoch_id"], context.epoch_id)
+
+        paths["paper_log"].write_text(
+            json.dumps({**epoch_event, "execution_mode": "LIVE"}) + "\n",
+            encoding="utf-8",
+        )
+        conflicting_mode = paper_executor.read_paper_integrated_log()
+        self.assertFalse(conflicting_mode["ok"])
+        self.assertEqual(conflicting_mode["status"], "FALCON_PAPER_EPOCH_LOG_INVALID")
 
         paths["paper_log"].write_text(
             json.dumps({
@@ -1683,20 +1762,15 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
     def test_falcon_epoch_scanner_entry_manager_and_outcome_are_isolated(self):
         """Run one real scanner cycle through isolated PAPER entry/management files."""
         import os
-        import hashlib
+        from datetime import datetime, timezone
+        from redis_bandwidth import build_bounded_event_history_payload
 
         epoch_id = "epoch-e2e-local"
         source_commit = "a" * 40
-        epoch_dir = self.root / "paper_epochs" / epoch_id
-        epoch_dir.mkdir(parents=True)
+        epoch_dir = self.root / epoch_registry.EPOCHS_DIRECTORY / epoch_id
         paths = {
-            "paper_positions": epoch_dir / "paper_integrated_positions.json",
-            "paper_seen": epoch_dir / "paper_integrated_seen.json",
-            "paper_log": epoch_dir / "paper_integrated_executor_log.jsonl",
-            "reconciliation_latch": epoch_dir / "falcon_paper_epoch_reconciliation.json",
-            "lifecycle_log": epoch_dir / "paper_lifecycle_log.jsonl",
-            "outcome_log": epoch_dir / "outcome_evaluator_log.jsonl",
-            "outcome_stats": epoch_dir / "outcome_stats.json",
+            key: epoch_dir / filename
+            for key, filename in epoch_registry.EPOCH_STATE_FILES.items()
         }
         legacy_latch = self.root / epoch_registry.LEGACY_LATCH_FILENAME
         legacy_latch_text = json.dumps(
@@ -1708,95 +1782,37 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             separators=(",", ":"),
         )
         legacy_latch.write_text(legacy_latch_text, encoding="utf-8")
-        manifest = {
-            "version": epoch_registry.MANIFEST_VERSION,
-            "epoch_id": epoch_id,
-            "status": "PREPARED",
-            "legacy_history_status": "QUARANTINED_UNRECONCILED",
-            "legacy_latch_sha256": hashlib.sha256(
-                legacy_latch_text.encode("utf-8")
-            ).hexdigest(),
-            "source_commit": source_commit,
-            "signal_candle_cutoff_ms": 1_796_774_400_000,
+        # Use the real staging and activation APIs, not a hand-built ACTIVE
+        # manifest. Pin the activation clock before the synthetic signal.
+        epoch_env = {
+            paper_executor.FALCON_PAPER_EPOCH_ID_ENV: epoch_id,
+            paper_executor.FALCON_PAPER_EPOCH_SOURCE_COMMIT_ENV: source_commit,
+            "FALCON_PAPER_NOTIONAL_USDT": "10",
+            "FALCON_MODE": "PAPER",
+            "CENTRAL_PAPER_EXECUTION_ENABLED": "true",
+            "BROKER_DRY_RUN": "true",
+            "ENABLE_REAL_TRADING": "false",
+            "CENTRAL_REAL_EXECUTION_ENABLED": "false",
+            "CENTRAL_REAL_PILOT_ENABLED": "false",
         }
-        manifest_path = epoch_dir / epoch_registry.MANIFEST_FILENAME
-        prepared_manifest_text = json.dumps(manifest)
-        (epoch_dir / epoch_registry.ACTIVATION_RECEIPT_FILENAME).write_text(
-            json.dumps({
-                "version": epoch_registry.ACTIVATION_RECEIPT_VERSION,
-                "epoch_id": epoch_id,
-                "source_commit": source_commit,
-                "legacy_latch_sha256": manifest["legacy_latch_sha256"],
-                "pre_activation_manifest_sha256": hashlib.sha256(
-                    prepared_manifest_text.encode("utf-8")
-                ).hexdigest(),
-                "activated_at_utc": "2026-12-09T00:00:00+00:00",
-                "signal_candle_cutoff_ms": 1_796_774_400_000,
-                "epoch_id_confirmation": epoch_id,
-                "source_commit_confirmation": source_commit,
-            }),
-            encoding="utf-8",
-        )
-        manifest["status"] = "ACTIVE"
-        manifest["activation"] = {
-            "version": epoch_registry.ACTIVATION_RECEIPT_VERSION,
-            "activated_at_utc": "2026-12-09T00:00:00+00:00",
-            "pre_activation_manifest_sha256": hashlib.sha256(
-                prepared_manifest_text.encode("utf-8")
-            ).hexdigest(),
-            "signal_candle_cutoff_ms": 1_796_774_400_000,
-            "epoch_id_confirmation": epoch_id,
-            "source_commit_confirmation": source_commit,
-        }
-        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-        (epoch_dir / epoch_registry.ACTIVATION_ATTEMPT_FILENAME).write_text(
-            json.dumps({
-                "version": epoch_registry.ACTIVATION_RECEIPT_VERSION,
-                "epoch_id": epoch_id,
-                "source_commit": source_commit,
-                "pre_activation_manifest_sha256": hashlib.sha256(
-                    prepared_manifest_text.encode("utf-8")
-                ).hexdigest(),
-                "status": "ACTIVE",
-            }),
-            encoding="utf-8",
-        )
-        (epoch_dir / epoch_registry.REGISTRY_FILENAME).write_text(
-            json.dumps({"open_trades": {}, "closed_trades": []}),
-            encoding="utf-8",
-        )
-        paths["paper_positions"].write_text("[]", encoding="utf-8")
-        paths["paper_seen"].write_text("{}", encoding="utf-8")
-        paths["reconciliation_latch"].write_text(
-            json.dumps({
-                "version": "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1",
-                "paper_epoch_id": epoch_id,
-                "reconciliation_required": False,
-                "legacy_history_status": "QUARANTINED_UNRECONCILED",
-                "legacy_latch_sha256": manifest["legacy_latch_sha256"],
-                "source_commit": source_commit,
-            }),
-            encoding="utf-8",
-        )
-        # Match activation's pre-created, empty append-only epoch logs.
-        for name in ("paper_log", "lifecycle_log", "outcome_log"):
-            paths[name].write_text("", encoding="utf-8")
-        paths["outcome_stats"].write_text(
-            json.dumps(
-                {
-                    "falcon_paper_epoch_id": epoch_id,
-                    "global": outcome_evaluator._empty_bucket(),
-                    "by_bot": {},
-                    "by_setup": {},
-                    "by_symbol": {},
-                    "by_side": {},
-                    "evaluated_trade_ids": [],
-                    "evaluated_closed_execution_keys": [],
-                    "evaluated_closed_executions": [],
-                }
-            ),
-            encoding="utf-8",
-        )
+        env = mock.patch.dict(os.environ, epoch_env)
+        env.start()
+        self.addCleanup(env.stop)
+        frozen_clock = mock.Mock()
+        frozen_clock.now.return_value = datetime(2026, 12, 9, tzinfo=timezone.utc)
+        with (
+            mock.patch.object(epoch_activation, "datetime", frozen_clock),
+            mock.patch.object(epoch_staging, "datetime", frozen_clock),
+        ):
+            epoch_staging.prepare_falcon_paper_epoch(
+                data_root=self.root, epoch_id=epoch_id, source_commit=source_commit,
+                signal_candle_cutoff_ms=1_796_773_500_000,
+            )
+            activated = epoch_activation.activate_falcon_paper_epoch(
+                data_root=self.root, epoch_id=epoch_id, source_commit=source_commit,
+                confirm_epoch_id=epoch_id, confirm_source_commit=source_commit,
+            )
+        self.assertTrue(activated["ok"], activated)
 
         def temp_path_guard(path, **_kwargs):
             try:
@@ -1836,21 +1852,6 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         shared_seen_before = shared_seen.read_bytes()
 
         patchers = [
-            mock.patch.dict(
-                os.environ,
-                {
-                    paper_executor.FALCON_PAPER_EPOCH_ID_ENV: epoch_id,
-                    paper_executor.FALCON_PAPER_EPOCH_SOURCE_COMMIT_ENV: source_commit,
-                    "FALCON_PAPER_NOTIONAL_USDT": "10",
-                    "FALCON_MODE": "PAPER",
-                    "CENTRAL_PAPER_EXECUTION_ENABLED": "true",
-                    "BROKER_DRY_RUN": "true",
-                    "ENABLE_REAL_TRADING": "false",
-                    "CENTRAL_REAL_EXECUTION_ENABLED": "false",
-                    "CENTRAL_REAL_PILOT_ENABLED": "false",
-                },
-                clear=False,
-            ),
             mock.patch.object(paper_executor, "DATA_DIR", self.root),
             mock.patch.object(paper_executor, "PAPER_EXECUTION_ENABLED", True),
             mock.patch.object(paper_executor, "REAL_EXECUTION_ENABLED", False),
@@ -1956,6 +1957,22 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             "_falcon_process_paper_epoch_entry",
             "_falcon_manage_paper_epoch_cycle",
             "scanner_loop",
+            "_is_falcon_paper_legacy_state_key",
+            "_is_falcon_paper_global_summary_dedup_key",
+            "redis_get_json",
+            "redis_set_json",
+            "_set_falcon_events_persist_health",
+            "_falcon_events_exception_code",
+            "_fail_falcon_events_persist",
+            "_decode_falcon_events_value",
+            "_build_falcon_events_payload",
+            "_append_falcon_event_bounded",
+            "_falcon_event_mode",
+            "_falcon_event_declared_modes",
+            "_falcon_paper_epoch_history_rows",
+            "redis_list_append",
+            "record_event",
+            "read_falcon_paper_epoch_events",
         ):
             definitions = [
                 node for node in falcon_tree.body
@@ -1990,6 +2007,23 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                 return default
             return parsed if math.isfinite(parsed) else default
 
+        epoch_redis_values = {}
+        epoch_signal_key = f"falcon:paper_epochs:{epoch_id}:signals"
+
+        epoch_event_key = context.redis_key("falcon:events")
+
+        def redis_read(_client, key, *, caller, no_cache=False):
+            self.assertIn(key, {epoch_signal_key, epoch_event_key})
+            self.assertTrue(no_cache)
+            return epoch_redis_values.get(key)
+
+        def redis_write(_client, key, payload, *, caller, skip_unchanged=True, cache_ttl_seconds=None):
+            self.assertIn(key, {epoch_signal_key, epoch_event_key})
+            self.assertFalse(skip_unchanged)
+            self.assertEqual(cache_ttl_seconds, 0)
+            epoch_redis_values[key] = payload
+            return True
+
         namespace = {
             "position_mutation_lock": threading.RLock(),
             "FALCON_PAPER_EPOCH_CONFIGURED": True,
@@ -2019,8 +2053,26 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             "has_open_position_for_symbol": lambda *_args, **_kwargs: False,
             "had_trade_today": lambda *_args, **_kwargs: False,
             "SIGNALS_KEY": f"falcon:paper_epochs:{epoch_id}:signals",
-            "redis_list_append": lambda _key, _item: True,
-            "record_event": lambda *_args, **_kwargs: {},
+            "TRADES_KEY": context.redis_key("falcon:trades"),
+            "EVENTS_KEY": "falcon:events",
+            "FALCON_PAPER_EPOCH_EVENTS_KEY": epoch_event_key,
+            "FALCON_PAPER_GLOBAL_EVENTS_KEY": "falcon:events",
+            "_FALCON_PAPER_EPOCH_LEGACY_STATE_KEYS": frozenset(epoch_registry.EPOCH_REDIS_KEYS),
+            "DAILY_SUMMARY_KEY": "falcon:daily_summary_sent",
+            "MONTHLY_SUMMARY_KEY": "falcon:monthly_summary_sent",
+            "FALCON_EVENTS_MAX_COUNT": 5000,
+            "FALCON_EVENTS_MAX_SERIALIZED_BYTES": 4 * 1024 * 1024,
+            "redis": object(),
+            "redis_lock": threading.Lock(),
+            "events_redis_lock": threading.Lock(),
+            "manual_close_outcome_projection_lock": threading.RLock(),
+            "json": json,
+            "bandwidth_redis_get": redis_read,
+            "bandwidth_redis_set": redis_write,
+            "bandwidth_build_bounded_event_history_payload": build_bounded_event_history_payload,
+            "falcon_paper_epoch_modes_are_paper": epoch_registry.falcon_paper_epoch_modes_are_paper,
+            "cq_framework": None,
+            "falcon_log_super_history": lambda *_args, **_kwargs: None,
             "funnel_inc": lambda *_args, **_kwargs: None,
             "safe_send_telegram": lambda *_args, **_kwargs: None,
             "signal_message": lambda _signal: "paper-only fixture",
@@ -2071,10 +2123,22 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         self.assertEqual(decision["status"], "PAPER_OPENED")
         self.assertFalse(decision["exchange_executor_called"])
         self.assertAlmostEqual(decision["paper_notional_usdt"], 10.0)
+        self.assertEqual(list(epoch_redis_values), [epoch_signal_key, epoch_event_key])
+        projected_signals = json.loads(epoch_redis_values[epoch_signal_key])
+        self.assertEqual(len(projected_signals), 1)
+        self.assertEqual(projected_signals[0]["paper_epoch_id"], epoch_id)
+        self.assertEqual(projected_signals[0]["execution_mode"], "PAPER")
+        read_status, projected_events = namespace["read_falcon_paper_epoch_events"]()
+        self.assertEqual(read_status, "CONFIGURED")
+        self.assertEqual(len(projected_events), 1)
+        self.assertEqual(projected_events[0]["event_type"], "SIGNAL")
+        self.assertEqual(projected_events[0]["paper_epoch_id"], epoch_id)
         opened = paper_executor.get_falcon_paper_epoch_positions()
         self.assertTrue(opened["ok"], opened)
         self.assertEqual(opened["count"], 1)
         trade_id = opened["positions"][0]["trade_id"]
+        self.assertEqual(projected_signals[0]["paper_executor_trade_id"], trade_id)
+        self.assertEqual(projected_events[0]["paper_executor_trade_id"], trade_id)
 
         # Simulate a process restart after durable entry: discard in-memory
         # manager readiness, reload the ACTIVE authority from its manifest,
@@ -2604,6 +2668,19 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         ):
             result = paper_lifecycle.read_paper_lifecycle_log(limit=10)
             epoch_log.write_text(
+                json.dumps({
+                    "bot": "FALCON",
+                    "mode": "PAPER",
+                    "execution_mode": "LIVE",
+                    "paper_epoch_id": "falcon-epoch-test",
+                    "trade_id": "CONFLICTING-MODE",
+                    "epoch": 4,
+                })
+                + "\n",
+                encoding="utf-8",
+            )
+            conflicting_mode_result = paper_lifecycle.read_paper_lifecycle_log(limit=10)
+            epoch_log.write_text(
                 json.dumps({"bot": "FALCON", "mode": "LIVE", "trade_id": "BAD", "epoch": 4})
                 + "\n",
                 encoding="utf-8",
@@ -2628,6 +2705,11 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             {"DONKEY-1", "FALCON-EPOCH-1"},
         )
         self.assertTrue(result["quarantined_legacy_falcon_events_excluded"])
+        self.assertFalse(conflicting_mode_result["ok"])
+        self.assertEqual(
+            conflicting_mode_result["status"],
+            "FALCON_PAPER_EPOCH_LIFECYCLE_LOG_INVALID",
+        )
         self.assertFalse(invalid_result["ok"])
         self.assertEqual(
             invalid_result["status"], "FALCON_PAPER_EPOCH_LIFECYCLE_LOG_INVALID"
@@ -3626,10 +3708,26 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         self.assertEqual(self.seen_file.read_bytes(), legacy_seen_before)
 
     def test_falcon_epoch_executor_simulated_stop_outcome_round_trip_isolated(self):
+        self._epoch_stop_round_trip(legacy_files_present=True)
+
+    def test_falcon_epoch_executor_simulated_stop_outcome_round_trip_isolated_missing_legacy(self):
+        self._epoch_stop_round_trip(legacy_files_present=False)
+
+    def _epoch_stop_round_trip(self, *, legacy_files_present):
         """Exercise staged/active PAPER epoch through entry, stop, and outcome."""
         legacy_original = b"[]\n"
-        self.positions_file.write_bytes(legacy_original)
-        self.seen_file.write_text("{}\n", encoding="utf-8")
+        if legacy_files_present:
+            self.positions_file.write_bytes(legacy_original)
+            self.seen_file.write_bytes(b"{}\n")
+
+        def assert_legacy_untouched():
+            if legacy_files_present:
+                self.assertEqual(self.positions_file.read_bytes(), legacy_original)
+                self.assertEqual(self.seen_file.read_bytes(), b"{}\n")
+            else:
+                self.assertFalse(self.positions_file.exists())
+                self.assertFalse(self.seen_file.exists())
+
         epoch_id = "falcon-epoch-roundtrip"
         source_commit = "a" * 40
         env_patch = mock.patch.dict(
@@ -3807,9 +3905,24 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             mock.patch.object(paper_lifecycle, "PAPER_LIFECYCLE_HISTORY_ENABLED", True),
             mock.patch.object(outcome_evaluator, "OUTCOME_EVALUATOR_ENABLED", True),
         ):
+            if not legacy_files_present:
+                # The public manual updater spans all bots. It must not assume
+                # the missing shared store is empty. Only the isolated Falcon
+                # manager can apply the epoch stop in this configuration.
+                manual = paper_lifecycle.update_paper_position_price(
+                    trade_id=trade_id, price=94.0
+                )
+                self.assertFalse(manual["ok"])
+                self.assertEqual(manual["error"], "PAPER_STATE_FILES_MISSING")
+                self.assertEqual(
+                    json.loads(paths["paper_positions"].read_bytes())[0]["status"], "OPEN"
+                )
+                assert_legacy_untouched()
             closed = paper_lifecycle.update_paper_position_price(
                 trade_id=trade_id,
                 price=94.0,
+                _falcon_manager_cycle=not legacy_files_present,
+                _be_trigger_r=1.5 if not legacy_files_present else None,
             )
 
         self.assertTrue(closed["ok"], closed)
@@ -3833,14 +3946,14 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             epoch_after_close[0]["exit_price"], epoch_after_close[0]["sl_initial"]
         )
         self.assertIs(epoch_after_close[0]["exchange_executor_called"], False)
-        self.assertEqual(self.positions_file.read_bytes(), legacy_original)
+        assert_legacy_untouched()
         final_position = json.loads(
             paths["paper_positions"].read_text(encoding="utf-8")
         )[0]
         self.assertTrue(final_position["outcome_evaluated"])
         self.assertEqual(final_position["paper_epoch_id"], context.epoch_id)
-        self.assertEqual(self.positions_file.read_bytes(), legacy_original)
-        self.assertFalse((self.root / "legacy_stats.json").exists())
+        assert_legacy_untouched()
+        self.assertFalse((self.root / "legacy_outcome_stats.json").exists())
         self.assertFalse((self.root / "legacy_outcome.jsonl").exists())
         self.assertEqual(legacy_latch_path.read_bytes(), legacy_latch_original)
         lifecycle_events = [
@@ -3877,6 +3990,39 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         self.assertEqual(health["falcon_paper_epoch_lifecycle_outbox_pending"], 0)
         self.assertTrue(health["falcon_legacy_history_quarantined"], health)
         self.assertFalse(health["real_execution_enabled"], health)
+        if not legacy_files_present:
+            self.assertFalse(health["admission_ready"])
+            self.assertEqual(health["state_files_status"], "PAPER_STATE_FILES_MISSING")
+
+        # Reconstruct the Registry module and epoch authority from disk. A
+        # closed position must still prevent a replay, independently of caches.
+        before_replay = {
+            path: path.read_bytes()
+            for path in context.epoch_dir.iterdir()
+            if path.is_file() and path != paths["paper_log"]
+        }
+        with (
+            mock.patch.dict(epoch_registry._MODULE_CACHE, clear=True),
+            mock.patch.dict(sys.modules, {"main": test_runtime_main}),
+        ):
+            reloaded = epoch_registry.load_configured_active_falcon_paper_epoch_context(
+                data_root=self.root
+            )
+            self.assertIsNot(reloaded.registry, context.registry)
+            duplicate = paper_executor.execute_paper_from_engine(plan)
+            self.assertFalse(duplicate["ok"])
+            self.assertEqual(duplicate["payload"]["status"], "PAPER_DUPLICATE_BLOCKED")
+            self.assertEqual(duplicate["payload"]["trade_id"], trade_id)
+            self.assertIs(duplicate["payload"]["exchange_executor_called"], False)
+            after = paper_executor.paper_integrated_health()
+        self.assertTrue(after["falcon_paper_epoch_runtime_integration_ready"], after)
+        self.assertEqual(after["falcon_paper_epoch_open_positions"], 0)
+        self.assertEqual(after["falcon_paper_epoch_pending_outcome"], 0)
+        self.assertEqual(
+            {path: path.read_bytes() for path in before_replay}, before_replay
+        )
+        self.assertEqual(legacy_latch_path.read_bytes(), legacy_latch_original)
+        assert_legacy_untouched()
         for name in ("paper_log", "lifecycle_log", "outcome_log"):
             events = [
                 json.loads(line)
@@ -4043,6 +4189,97 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             "PAPER_BREAKEVEN_SET",
             [event["paper_event"] for event in be["events"]],
         )
+
+    def test_epoch_manager_closes_same_cycle_when_new_trailing_stop_is_crossed(self):
+        self.positions_file.write_text("[]", encoding="utf-8")
+        self.seen_file.write_text("{}", encoding="utf-8")
+
+        for side, price, trailing_stop, tp50 in (
+            ("LONG", 108.0, 110.0, 120.0),
+            ("SHORT", 92.0, 90.0, 80.0),
+        ):
+            with self.subTest(side=side):
+                context, paths = self._configure_epoch_fixture(
+                    f"falcon-epoch-trailing-cross-{side.lower()}"
+                )
+                position = {
+                    "trade_id": f"trailing-cross-{side.lower()}",
+                    "bot": "FALCON",
+                    "mode": "PAPER",
+                    "paper_epoch_id": context.epoch_id,
+                    "status": "OPEN",
+                    "symbol": "BTCUSDT",
+                    "side": side,
+                    "entry": 100.0,
+                    "sl_initial": 90.0 if side == "LONG" else 110.0,
+                    "sl_current": 100.0,
+                    "tp50": tp50,
+                    "breakeven": True,
+                }
+                paths["paper_positions"].write_text(
+                    json.dumps([position]), encoding="utf-8"
+                )
+                paths["reconciliation_latch"].write_text(
+                    json.dumps(self._epoch_latch_payload(context)),
+                    encoding="utf-8",
+                )
+
+                with (
+                    mock.patch.dict(
+                        paper_lifecycle.os.environ,
+                        {
+                            "CENTRAL_FALCON_PAPER_EPOCH_ID": context.epoch_id,
+                            "CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT": "a" * 40,
+                        },
+                        clear=False,
+                    ),
+                    mock.patch.object(
+                        paper_lifecycle,
+                        "_load_falcon_paper_epoch_context",
+                        return_value=(context, None),
+                    ),
+                    mock.patch.object(
+                        paper_lifecycle, "PAPER_POSITIONS_FILE", self.positions_file
+                    ),
+                    mock.patch.object(paper_lifecycle, "DATA_DIR", self.root),
+                    mock.patch.object(paper_lifecycle, "PAPER_LIFECYCLE_ENABLED", True),
+                    mock.patch.object(
+                        paper_lifecycle, "PAPER_LIFECYCLE_HISTORY_ENABLED", False
+                    ),
+                    mock.patch.object(
+                        paper_lifecycle, "paper_data_mount_verified", return_value=True
+                    ),
+                    mock.patch.object(
+                        paper_executor,
+                        "_falcon_paper_epoch_runtime_state",
+                        return_value={"ready": True, "epoch_id": context.epoch_id},
+                    ),
+                    mock.patch.object(
+                        outcome_evaluator,
+                        "evaluate_closed_paper_trades",
+                        return_value={"ok": True, "evaluated_count": 1},
+                    ),
+                ):
+                    result = paper_lifecycle.update_paper_position_price(
+                        trade_id=position["trade_id"],
+                        price=price,
+                        _falcon_manager_cycle=True,
+                        _be_trigger_r=1.5,
+                        _trailing_stop=trailing_stop,
+                    )
+
+                self.assertTrue(result["ok"], result)
+                persisted = json.loads(
+                    paths["paper_positions"].read_text(encoding="utf-8")
+                )[0]
+                self.assertEqual(persisted["status"], "CLOSED")
+                self.assertEqual(persisted["sl_current"], trailing_stop)
+                self.assertEqual(persisted["exit_price"], price)
+                self.assertEqual(persisted["close_reason"], "STOP_HIT")
+                self.assertEqual(
+                    [event["paper_event"] for event in result["events"]],
+                    ["PAPER_TRADE_CLOSED"],
+                )
 
     def test_epoch_lifecycle_surfaces_outcome_pending_without_undoing_close(self):
         close_result = {

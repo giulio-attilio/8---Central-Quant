@@ -125,4 +125,3 @@ def test_adaptive_history_isolation_tracks_falcon_epoch_not_optional_mode(
     else:
         assert calls == [(legacy_state, None)]
         assert result["legacy_adaptive_history_isolated"] is False
-

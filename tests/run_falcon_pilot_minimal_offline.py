@@ -1,7 +1,7 @@
 """Run the existing Falcon safety regressions without external access.
 
 Usage: python3 -I tests/run_falcon_pilot_minimal_offline.py
-       [--upstash-sdk-contract|--account-client-order-authority|--live-position-risk-gate|--position-snapshot-reuse|--paper-registry-source-preview|--paper-registry-source-capture|--falcon-telegram-command-auth|--telegram-command-auth|--central-telegram-command-auth|--history-memory-state-io|--history-render-rewrite-guard|--lifecycle-shadow-bridge-storage-guard|--central-runtime-lock-guard|--paper-main-storage-guard|--data-status-lock-guard|--arb-tail-storage-guard|--policy-storage-guard|--journal-learning-storage-guard|--memory-profiler-storage-guard|--paper-integrated-disk-guard-no-flask|--paper-seen-ledger-missing|--paper-executor-idempotency|--predator-daily-summary-storage-guard|--market-data-throttle|--personal-lifecycle-completeness|--personal-lifecycle-no-ccxt|--falcon-signal-identity|--falcon-paper-epoch|--falcon-paper-epoch-staging|--falcon-paper-epoch-integration|--falcon-epoch-lifecycle-outbox|--falcon-management-safety|--falcon-events-redis|--personal-http-auth|--risk-registry-epoch-check|--decision-timeline-tail-reader|--c3-source-anchor]
+       [--upstash-sdk-contract|--account-client-order-authority|--live-position-risk-gate|--position-snapshot-reuse|--paper-registry-source-preview|--paper-registry-source-capture|--falcon-telegram-command-auth|--telegram-command-auth|--central-telegram-command-auth|--history-memory-state-io|--history-render-rewrite-guard|--lifecycle-shadow-bridge-storage-guard|--central-runtime-lock-guard|--paper-main-storage-guard|--data-status-lock-guard|--arb-tail-storage-guard|--policy-storage-guard|--journal-learning-storage-guard|--memory-profiler-storage-guard|--paper-integrated-disk-guard-no-flask|--paper-seen-ledger-missing|--paper-executor-idempotency|--predator-daily-summary-storage-guard|--market-data-throttle|--personal-lifecycle-completeness|--personal-lifecycle-no-ccxt|--falcon-signal-identity|--falcon-paper-epoch|--falcon-paper-epoch-staging|--falcon-paper-epoch-integration|--falcon-epoch-lifecycle-outbox|--falcon-management-safety|--falcon-events-redis|--personal-http-auth|--risk-registry-epoch-check|--decision-timeline-tail-reader|--c3-source-anchor|--main-inprocess-risk-dispatch]
 Some tests import main.py, so runtime auto-start is disabled before collection.
 Pytest is loaded only after network, subprocess and .env-file access are denied.
 """
@@ -403,6 +403,8 @@ if __name__ == "__main__":
         cases = ("test_falcon_management_safety_v1.py",)
     elif sys.argv[1:] == ["--falcon-events-redis"]:
         cases = ("test_falcon_events_redis_bounded_storage_v1.py",)
+    elif sys.argv[1:] == ["--main-inprocess-risk-dispatch"]:
+        cases = ("test_main_inprocess_risk_dispatch_v1.py",)
     elif sys.argv[1:] == ["--personal-http-auth"]:
         cases = (
             "test_personal_http_auth_gate_v1.py",
@@ -444,6 +446,7 @@ if __name__ == "__main__":
         )
     elif sys.argv[1:] == ["--personal-lifecycle-completeness"]:
         cases = (
+            "test_disaster_stop_buffer_fail_closed_v1.py",
             "test_broker_entry_fill_stop_sizing_v1.py",
             "test_broker_managed_entry_cancel_v1.py",
             "test_broker_managed_close_timeout_semantics_v1.py",
@@ -461,7 +464,7 @@ if __name__ == "__main__":
         )
     elif sys.argv[1:] == ["--personal-lifecycle-no-ccxt"]:
         # Preserve an explicit offline lifecycle subset when ccxt is not
-        # installed. The three omitted broker modules are not represented as
+        # installed. The omitted broker modules are not represented as
         # tested by this selection and remain covered only by the full mode.
         cases = (
             "test_broker_managed_close_timeout_semantics_v1.py",
@@ -481,6 +484,7 @@ if __name__ == "__main__":
         cases = ("test_falcon_lifecycle_observation_projection.py",)
     elif sys.argv[1:] == ["--upstash-sdk-contract"]:
         cases = (
+            "test_falcon_paper_epoch_activation_offline.py",
             "test_account_client_order_id_v1.py",
             "test_personal_bot_positions_read_fail_closed_v1.py",
         )
@@ -655,6 +659,7 @@ if __name__ == "__main__":
         filters = [
             "-k",
             "test_default_redis_client_bounds_real_upstash_get_without_network or "
+            "test_upstash_epoch_scan_with_mock_transport or "
             "test_upstash_httpx_redis_get_timeout_with_mock_transport",
         ]
     elif sys.argv[1:] == ["--account-client-order-authority"]:

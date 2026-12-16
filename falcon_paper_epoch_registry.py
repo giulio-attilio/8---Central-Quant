@@ -27,7 +27,9 @@ from paper_state_storage import resolve_paper_data_dir
 
 
 MANIFEST_VERSION = "FALCON_PAPER_EPOCH_AUTHORITY_V2"
-ACTIVATION_RECEIPT_VERSION = "FALCON_PAPER_EPOCH_ACTIVATION_V1"
+ACTIVATION_RECEIPT_VERSION = "FALCON_PAPER_EPOCH_ACTIVATION_V2"
+REDIS_NAMESPACE_AUDIT_VERSION = "FALCON_PAPER_EPOCH_REDIS_NAMESPACE_AUDIT_V1"
+REDIS_NAMESPACE_SCAN_MAX_CALLS = 64
 PERSISTENCE_LATCH_VERSION = "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1"
 MANIFEST_FILENAME = "manifest.json"
 ACTIVATION_RECEIPT_FILENAME = "activation_receipt.json"
@@ -140,6 +142,17 @@ def _validate_manifest(
             != activation.get("signal_candle_cutoff_ms")
         ):
             raise ValueError("FALCON_PAPER_EPOCH_ACTIVATION_RECEIPT_INVALID")
+        redis_audit = _validate_redis_namespace_audit(
+            activation.get("redis_namespace_audit"), epoch_id
+        )
+        try:
+            redis_audit_at = datetime.fromisoformat(
+                str(redis_audit["completed_at_utc"]).replace("Z", "+00:00")
+            )
+        except (KeyError, TypeError, ValueError):
+            redis_audit_at = None
+        if redis_audit_at is None or redis_audit_at > parsed_activated_at:
+            raise ValueError("FALCON_PAPER_EPOCH_REDIS_NAMESPACE_AUDIT_INVALID")
     signal_candle_cutoff_ms = payload.get("signal_candle_cutoff_ms")
     if (
         isinstance(signal_candle_cutoff_ms, bool)
@@ -148,6 +161,60 @@ def _validate_manifest(
     ):
         raise ValueError("FALCON_PAPER_EPOCH_SIGNAL_CUTOFF_INVALID")
     return payload
+
+
+def _validate_redis_namespace_audit(audit: object, epoch_id: str) -> dict:
+    """Validate the versioned, empty-namespace proof bound into activation."""
+    if not isinstance(audit, dict) or set(audit) != {
+        "version",
+        "epoch_id",
+        "key_prefix",
+        "status",
+        "key_count",
+        "scan_calls",
+        "completed_at_utc",
+    }:
+        raise ValueError("FALCON_PAPER_EPOCH_REDIS_NAMESPACE_AUDIT_INVALID")
+    try:
+        checked_at = datetime.fromisoformat(
+            str(audit.get("completed_at_utc", "")).replace("Z", "+00:00")
+        )
+    except (TypeError, ValueError):
+        checked_at = None
+    key_count = audit.get("key_count")
+    scan_calls = audit.get("scan_calls")
+    if (
+        audit.get("version") != REDIS_NAMESPACE_AUDIT_VERSION
+        or audit.get("epoch_id") != epoch_id
+        or audit.get("key_prefix") != f"falcon:paper_epochs:{epoch_id}:"
+        or audit.get("status") != "EMPTY"
+        or isinstance(key_count, bool)
+        or not isinstance(key_count, int)
+        or key_count != 0
+        or isinstance(scan_calls, bool)
+        or not isinstance(scan_calls, int)
+        or not 1 <= scan_calls <= REDIS_NAMESPACE_SCAN_MAX_CALLS
+        or checked_at is None
+        or checked_at.tzinfo is None
+    ):
+        raise ValueError("FALCON_PAPER_EPOCH_REDIS_NAMESPACE_AUDIT_INVALID")
+    return audit
+
+
+def falcon_paper_epoch_modes_are_paper(record: object) -> bool:
+    """Require all explicitly declared mode fields to agree on PAPER."""
+    if not isinstance(record, dict):
+        return False
+    metadata = record.get("metadata")
+    containers = (record, metadata if isinstance(metadata, dict) else {})
+    declared_modes = [
+        str(value).strip().upper()
+        for container in containers
+        for field in ("mode", "execution_mode", "registry_mode")
+        for value in (container.get(field),)
+        if value is not None and str(value).strip()
+    ]
+    return bool(declared_modes) and all(mode == "PAPER" for mode in declared_modes)
 
 
 def _validate_legacy_latch(root: Path, manifest: dict) -> None:
@@ -316,15 +383,22 @@ def _load_falcon_paper_epoch_registry(
             or receipt.get("activated_at_utc") != activation.get("activated_at_utc")
             or receipt.get("signal_candle_cutoff_ms")
             != activation.get("signal_candle_cutoff_ms")
+            or receipt.get("redis_namespace_audit")
+            != activation.get("redis_namespace_audit")
             or receipt.get("epoch_id_confirmation") != epoch_id
             or receipt.get("source_commit_confirmation") != expected_source_commit
         ):
             raise ValueError("FALCON_PAPER_EPOCH_ACTIVATION_RECEIPT_INVALID")
+        _validate_redis_namespace_audit(
+            receipt.get("redis_namespace_audit"), epoch_id
+        )
         # A committed manifest and receipt alone do not prove activation reached
         # its final guarded post-check. Reject interrupted attempts and preserve
         # the runtime fail-closed until an operator reviews the durable artifacts.
         global_guard = root / EPOCHS_DIRECTORY / GLOBAL_ACTIVATION_GUARD_FILENAME
         guard_present = global_guard.exists() or global_guard.is_symlink()
+        if allow_activation_guarded_state and not guard_present:
+            raise ValueError("FALCON_PAPER_EPOCH_ACTIVATION_GUARD_MISSING")
         if guard_present:
             if not allow_activation_guarded_state:
                 raise ValueError("FALCON_PAPER_EPOCH_ACTIVATION_REVIEW_REQUIRED")
@@ -392,13 +466,20 @@ def _load_falcon_paper_epoch_registry(
         "legacy_history_status"
     ]
     if require_empty_registry:
-        snapshot = module.load_registry_read_only()
+        # The ordinary loader normalizes missing fields and legacy collections.
+        # Neither is evidence that the staged ledger was explicitly empty.
+        try:
+            snapshot = json.loads(
+                read_paper_text(registry_path, encoding="utf-8", max_bytes=MANIFEST_MAX_BYTES)
+            )
+        except Exception as exc:
+            raise ValueError("FALCON_PAPER_EPOCH_REGISTRY_INVALID") from exc
         if (
             not isinstance(snapshot, dict)
-            or not isinstance(snapshot.get("open_trades"), dict)
-            or snapshot["open_trades"]
-            or not isinstance(snapshot.get("closed_trades"), list)
-            or snapshot["closed_trades"]
+            or snapshot.get("open_trades") != {}
+            or snapshot.get("closed_trades") != []
+            or snapshot.get("ok", True) is not True
+            or snapshot.get("version", module.VERSION) != module.VERSION
         ):
             raise ValueError("FALCON_PAPER_EPOCH_REGISTRY_NOT_EMPTY")
     return module
@@ -539,6 +620,7 @@ def load_configured_active_falcon_paper_epoch_context(
 
 
 __all__ = [
+    "falcon_paper_epoch_modes_are_paper",
     "MANIFEST_FILENAME",
     "MANIFEST_VERSION",
     "PERSISTENCE_LATCH_VERSION",

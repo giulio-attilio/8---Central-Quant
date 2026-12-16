@@ -287,6 +287,8 @@ def _load_real_flask_auth_app(*, draining=False, runtime_ready=True):
         "paper_integrated_health_route",
         "paper_integrated_open_route",
         "falcon_paper_epoch_state_route",
+        "falcon_paper_epoch_events_route",
+        "_falcon_paper_epoch_modes_are_paper",
         "paper_integrated_log_route",
     }
     nodes = [
@@ -313,6 +315,20 @@ def _load_real_flask_auth_app(*, draining=False, runtime_ready=True):
             "falcon_paper_epoch_id": "auth-fixture-epoch",
             "positions": [],
         },
+        "LOADED_BOTS": {
+            "FALCON": SimpleNamespace(
+                FALCON_PAPER_EPOCH_CONFIGURED=True,
+                FALCON_PAPER_EPOCH_CONTEXT=SimpleNamespace(
+                    epoch_id="auth-fixture-epoch"
+                ),
+                read_falcon_paper_epoch_events=lambda: ("CONFIGURED", [{
+                    "execution_mode": "PAPER",
+                    "paper_epoch_id": "auth-fixture-epoch",
+                    "event_type": "TRADE_OPENED",
+                }]),
+            )
+        },
+        "data_hora_sp_str": lambda: "10/12/2026 18:00:00",
         "read_paper_integrated_log": lambda *, limit: {
             "ok": True,
             "items": [],
@@ -754,6 +770,8 @@ def test_paper_health_and_epoch_routes_require_basic_auth(monkeypatch):
         "/paper_integrated/health",
         "/paper/integrated/open",
         "/paper/integrated/falcon-epoch/state",
+        "/paper/integrated/falcon-epoch/events",
+        "/paper_integrated/falcon_epoch/events",
         "/paper_integrated/log?limit=1",
     )
     for path in protected_routes:
@@ -2135,6 +2153,7 @@ def test_risk_registry_check_only_syncs_registry_on_post():
     sync_calls = []
     namespace = {
         "request": SimpleNamespace(method="GET"),
+        "_falcon_paper_epoch_selected": lambda: False,
         "autosync_trade_registry": lambda **kwargs: sync_calls.append(kwargs),
         "central_exposure_snapshot": lambda: {
             "ok": True,
@@ -2175,6 +2194,7 @@ def test_risk_registry_check_only_syncs_registry_on_post():
                 "ok": True,
                 "source": "trade_registry_plus_falcon_paper_epoch",
                 "falcon_paper_epoch_included": True,
+                "falcon_paper_epoch_open_count": 1,
                 "total_positions_open": 3,
                 "long_positions_open": 2,
                 "short_positions_open": 1,
@@ -2184,6 +2204,7 @@ def test_risk_registry_check_only_syncs_registry_on_post():
                 "loaded": True,
                 "ok": True,
                 "open_count": 4,
+                "falcon_paper_legacy_quarantined_open_count": 2,
                 "by_bot": {"FALCON": 2, "DONKEY": 2},
                 "updated_at": None,
                 "trade_registry_file": "synthetic-only",
@@ -2196,6 +2217,7 @@ def test_risk_registry_check_only_syncs_registry_on_post():
                 "ok": False,
                 "source": "falcon_paper_epoch_or_registry",
                 "falcon_paper_epoch_included": True,
+                "falcon_paper_epoch_open_count": None,
                 "total_positions_open": None,
                 "long_positions_open": None,
                 "short_positions_open": None,
@@ -2204,6 +2226,7 @@ def test_risk_registry_check_only_syncs_registry_on_post():
                 "loaded": True,
                 "ok": True,
                 "open_count": 0,
+                "falcon_paper_legacy_quarantined_open_count": 0,
                 "by_bot": {},
                 "updated_at": None,
                 "trade_registry_file": "synthetic-only",
@@ -2216,6 +2239,7 @@ def test_risk_registry_check_only_syncs_registry_on_post():
                 "ok": True,
                 "source": "trade_registry_plus_falcon_paper_epoch",
                 "falcon_paper_epoch_included": True,
+                "falcon_paper_epoch_open_count": 0,
                 "total_positions_open": 2,
                 "long_positions_open": 1,
                 "short_positions_open": 1,
@@ -2225,6 +2249,7 @@ def test_risk_registry_check_only_syncs_registry_on_post():
                 "loaded": True,
                 "ok": True,
                 "open_count": 4,
+                "falcon_paper_legacy_quarantined_open_count": 2,
                 "by_bot": {"FALCON": 2, "TURTLE": 2},
                 "updated_at": None,
                 "trade_registry_file": "synthetic-only",
@@ -2248,6 +2273,7 @@ def test_risk_registry_check_distinguishes_quarantined_legacy_falcon_from_epoch(
     node.decorator_list = []
     namespace = {
         "request": SimpleNamespace(method="GET"),
+        "_falcon_paper_epoch_selected": lambda: True,
         "central_exposure_snapshot": lambda: copy.deepcopy(exposure),
         "central_trade_registry_snapshot": lambda **kwargs: copy.deepcopy(registry),
     }

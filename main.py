@@ -2813,6 +2813,96 @@ def _central_missing_enabled_bot_modules():
     ]
 
 
+def _central_bot_uses_local_risk_endpoint(bot_key, module):
+    """Allow in-process risk dispatch only for official non-LIVE bots targeting this service."""
+    key = str(bot_key or "").upper().strip()
+    expected_modules = {
+        "COBRA": "central_bots.cobra",
+        "DONKEY": "central_bots.donkey",
+        "FALCON": "central_bots.falcon",
+        "MEME": "central_bots.meme",
+        "PREDATOR": "central_bots.predator",
+        "TRENDPRO": "central_bots.trendpro",
+        "TURTLE": "central_bots.turtle",
+    }
+    expected_module = expected_modules.get(key)
+    if expected_module is None or getattr(module, "__name__", None) != expected_module:
+        return False
+
+    if key == "TURTLE":
+        if not bool(getattr(module, "TURTLE_RISK_GUARD_CONNECTOR_ENABLED", False)):
+            return False
+        mode = "PAPER" if callable(
+            getattr(module, "build_turtle_risk_guard_payload", None)
+        ) else ""
+    else:
+        mode_name = {
+            "FALCON": "FALCON_MODE",
+            "PREDATOR": "PREDATOR_MODE",
+            "MEME": "MEME_EXECUTION_MODE",
+        }.get(key, "EXECUTION_MODE")
+        mode = str(getattr(module, mode_name, "") or "").upper().strip()
+    if mode not in {"PAPER", "VERIFY"}:
+        return False
+
+    try:
+        expected_port = int(str(os.environ.get("PORT", "10000")).strip())
+        if not 1 <= expected_port <= 65535:
+            return False
+        if key == "FALCON":
+            endpoint = str(getattr(module, "CENTRAL_CAN_OPEN_TRADE_URL", "") or "")
+        elif key in {"PREDATOR", "MEME"}:
+            base_url = str(getattr(module, "CENTRAL_BASE_URL", "") or "").rstrip("/")
+            endpoint = f"{base_url}/can_open_trade"
+        elif key == "TURTLE":
+            endpoint = str(getattr(module, "TURTLE_RISK_GUARD_URL", "") or "")
+        else:
+            url_provider = getattr(module, "central_can_open_trade_url", None)
+            if not callable(url_provider):
+                return False
+            endpoint = str(url_provider() or "")
+        parsed = urlsplit(endpoint)
+        endpoint_valid = bool(
+            parsed.scheme in {"http", "https"}
+            and parsed.hostname
+            and parsed.path == "/can_open_trade"
+            and parsed.username is None
+            and parsed.password is None
+            and not parsed.query
+            and not parsed.fragment
+        )
+        if not endpoint_valid:
+            return False
+        if (
+            parsed.scheme == "http"
+            and parsed.hostname in {"127.0.0.1", "::1"}
+            and parsed.port == expected_port
+        ):
+            return True
+
+        # Some bundled bots use the service's public Render URL for their
+        # self-call. Bind only when that origin exactly matches Render's
+        # runtime-provided URL for this same service.
+        public_base_url = str(os.environ.get("RENDER_EXTERNAL_URL", "") or "")
+        if not public_base_url:
+            return False
+        public_base = urlsplit(public_base_url)
+        return bool(
+            public_base.scheme in {"http", "https"}
+            and public_base.hostname
+            and public_base.path in {"", "/"}
+            and public_base.username is None
+            and public_base.password is None
+            and not public_base.query
+            and not public_base.fragment
+            and parsed.scheme == public_base.scheme
+            and parsed.hostname == public_base.hostname
+            and parsed.port == public_base.port
+        )
+    except (TypeError, ValueError):
+        return False
+
+
 def start_enabled_bots():
     print("BOT STARTUP PHASE: enter_config_loop", flush=True)
     for key, cfg in BOT_CONFIGS.items():
@@ -2857,6 +2947,14 @@ def start_enabled_bots():
             "CENTRAL_BOT_IMPORT_STARTUP_INCOMPLETE:"
             + ",".join(missing_enabled_modules)
         )
+    for key, module in LOADED_BOTS.items():
+        if _central_bot_uses_local_risk_endpoint(key, module):
+            module.CENTRAL_CAN_OPEN_TRADE_DISPATCH = can_open_trade_decision
+            print(
+                f"BOT RISK DISPATCH: {key} uses in-process Central provider "
+                "for PAPER/VERIFY; HTTP route remains available to external callers",
+                flush=True,
+            )
     print("BOT STARTUP PHASE: enter_worker_launch", flush=True)
     for key, cfg in BOT_CONFIGS.items():
         if not env_bool(cfg["enabled_env"], default=False):
@@ -3078,7 +3176,9 @@ def central_exposure_snapshot():
     memory_profile_step("before_exposure_snapshot")
 
     try:
-        positions = get_open_positions_central()
+        positions, epoch_open_count = get_open_positions_central(
+            include_epoch_open_count=True
+        )
     except Exception as exc:
         memory_profile_step("after_exposure_snapshot")
         return {
@@ -3089,6 +3189,9 @@ def central_exposure_snapshot():
             "total_positions_open": None,
             "long_positions_open": None,
             "short_positions_open": None,
+            "falcon_paper_epoch_open_count": (
+                None if _falcon_paper_epoch_selected() else 0
+            ),
             "open_runners": None,
             "best_open_runner": None,
             "by_bot": None,
@@ -3162,6 +3265,7 @@ def central_exposure_snapshot():
             else "trade_registry"
         ),
         "falcon_paper_epoch_included": _falcon_paper_epoch_selected(),
+        "falcon_paper_epoch_open_count": epoch_open_count,
         "total_positions_open": total,
         "long_positions_open": longs,
         "short_positions_open": shorts,
@@ -3399,13 +3503,14 @@ def central_watchdog_loop():
 
 def central_trade_registry_snapshot(include_trades=True):
     """Snapshot seguro do Trade Registry central usando leitura direta do arquivo."""
+    epoch_selected = _falcon_paper_epoch_selected()
     if central_trade_registry is None:
         return {
             "ok": False,
             "loaded": False,
             "module": "trade_registry",
             "import_error": TRADE_REGISTRY_IMPORT_ERROR,
-            "open_count": 0,
+            "open_count": None if epoch_selected else 0,
             "closed_count": 0,
             "by_bot": {},
             "by_symbol": {},
@@ -3413,10 +3518,29 @@ def central_trade_registry_snapshot(include_trades=True):
         }
 
     try:
-        registry = central_trade_registry.load_registry()
+        if epoch_selected:
+            # An epoch view may inspect the shared Registry but must not invoke
+            # load_registry(), which can initialize or migrate that file.
+            reader = getattr(central_trade_registry, "load_registry_read_only", None)
+            if not callable(reader):
+                raise RuntimeError("CENTRAL_TRADE_REGISTRY_READ_ONLY_UNAVAILABLE")
+            registry = reader()
+        else:
+            registry = central_trade_registry.load_registry()
+
+        if epoch_selected and (
+            not isinstance(registry, dict) or registry.get("ok") is not True
+        ):
+            raise RuntimeError("CENTRAL_TRADE_REGISTRY_READ_ONLY_INVALID")
 
         open_raw = registry.get("open_trades", {})
         closed_raw = registry.get("closed_trades", [])
+
+        if epoch_selected and (
+            not isinstance(open_raw, (dict, list))
+            or not isinstance(closed_raw, (dict, list))
+        ):
+            raise RuntimeError("CENTRAL_TRADE_REGISTRY_COLLECTION_INVALID")
 
         if isinstance(open_raw, dict):
             open_trades = list(open_raw.values())
@@ -3431,6 +3555,12 @@ def central_trade_registry_snapshot(include_trades=True):
             closed_trades = closed_raw
         else:
             closed_trades = []
+
+        if epoch_selected and (
+            any(not isinstance(trade, dict) for trade in open_trades)
+            or any(not isinstance(trade, dict) for trade in closed_trades)
+        ):
+            raise RuntimeError("CENTRAL_TRADE_REGISTRY_RECORD_INVALID")
 
         open_trades = [t for t in open_trades if isinstance(t, dict)]
         closed_trades = [t for t in closed_trades if isinstance(t, dict)]
@@ -3475,6 +3605,11 @@ def central_trade_registry_snapshot(include_trades=True):
             "by_bot": by_bot,
             "by_symbol": by_symbol,
             "by_side": by_side,
+            "falcon_paper_legacy_quarantined_open_count": (
+                sum(1 for trade in open_trades if _is_unbound_falcon_paper_trade(trade))
+                if epoch_selected
+                else 0
+            ),
             "trade_registry_file": str(getattr(central_trade_registry, "TRADE_REGISTRY_FILE", "")),
             "data_dir": str(getattr(central_trade_registry, "DATA_DIR", "")),
         }
@@ -3492,7 +3627,7 @@ def central_trade_registry_snapshot(include_trades=True):
             "module": "trade_registry",
             "import_error": None,
             "error": str(exc),
-            "open_count": 0,
+            "open_count": None if _falcon_paper_epoch_selected() else 0,
             "closed_count": 0,
             "by_bot": {},
             "by_symbol": {},
@@ -3509,6 +3644,35 @@ def _falcon_paper_epoch_selected():
             "CENTRAL_FALCON_PAPER_EPOCH_ID",
             "CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT",
         )
+    )
+
+
+def _falcon_paper_epoch_modes_are_paper(record):
+    """Require every declared top-level or metadata mode to agree on PAPER."""
+    if not isinstance(record, dict):
+        return False
+    metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+    declared_modes = [
+        str(value).strip().upper()
+        for container in (record, metadata)
+        for field in ("mode", "execution_mode", "registry_mode")
+        for value in (container.get(field),)
+        if value is not None and str(value).strip()
+    ]
+    return bool(declared_modes) and all(mode == "PAPER" for mode in declared_modes)
+
+
+def _is_unbound_falcon_paper_trade(trade):
+    """Only an explicitly PAPER, unbound Falcon row is legacy quarantine."""
+    if not isinstance(trade, dict) or normalize_registry_bot(
+        trade.get("bot") or "UNKNOWN"
+    ) != "FALCON":
+        return False
+    metadata = trade.get("metadata") if isinstance(trade.get("metadata"), dict) else {}
+    epoch_id = trade.get("paper_epoch_id") or metadata.get("paper_epoch_id")
+    return (
+        _falcon_paper_epoch_modes_are_paper(trade)
+        and not str(epoch_id or "").strip()
     )
 
 
@@ -3553,10 +3717,7 @@ def _falcon_paper_epoch_open_positions():
         if (
             not isinstance(row, dict)
             or normalize_registry_bot(row.get("bot") or "") != "FALCON"
-            or str(row.get("mode") or row.get("execution_mode") or "")
-            .strip()
-            .upper()
-            != "PAPER"
+            or not _falcon_paper_epoch_modes_are_paper(row)
             or row.get("paper_epoch_id") != epoch_id
             or str(row.get("status") or "").strip().upper() != "OPEN"
         ):
@@ -3612,7 +3773,7 @@ def _falcon_paper_epoch_entry_gate_status(*, bot, mode, intended_live, reduce_on
     return None
 
 
-def get_open_positions_central():
+def get_open_positions_central(*, include_epoch_open_count=False):
     """
     Fonte oficial de posições abertas da Central Quant.
     Prioridade: Trade Registry.
@@ -3633,13 +3794,15 @@ def get_open_positions_central():
             if isinstance(row, dict)
             and not (
                 epoch_selected
-                and normalize_registry_bot(row.get("bot") or "UNKNOWN")
-                == "FALCON"
+                and _is_unbound_falcon_paper_trade(row)
             )
         ]
 
     def with_epoch(rows):
         return without_legacy_falcon(rows) + epoch_positions
+
+    def scoped_result(rows):
+        return (rows, len(epoch_positions)) if include_epoch_open_count else rows
 
     if epoch_selected:
         # Epoch reads must not enter Registry APIs that may initialize or
@@ -3667,7 +3830,7 @@ def get_open_positions_central():
 
         trades = with_epoch(trades)
         if trades:
-            return trades
+            return scoped_result(trades)
 
         # A valid empty shared snapshot may still need module-level fallback
         # for non-Falcon bots. Skip central_trade_registry_snapshot here: it
@@ -3681,7 +3844,7 @@ def get_open_positions_central():
                     position = dict(position)
                     position.setdefault("bot", key)
                     positions.append(position)
-        return positions
+        return scoped_result(positions)
 
     # 1) Fonte oficial: Registry legado para os demais bots, epoch isolada
     # para Falcon quando selecionada.
@@ -3700,7 +3863,7 @@ def get_open_positions_central():
             trades = with_epoch(trades)
 
             if trades:
-                return trades
+                return scoped_result(trades)
     except Exception:
         pass
 
@@ -3717,7 +3880,7 @@ def get_open_positions_central():
         trades = with_epoch(trades)
 
         if trades:
-            return trades
+            return scoped_result(trades)
     except Exception:
         pass
 
@@ -3732,7 +3895,7 @@ def get_open_positions_central():
                 p.setdefault("bot", key)
                 positions.append(p)
 
-    return positions        
+    return scoped_result(positions)
 
 
 @app.route("/")
@@ -14833,6 +14996,89 @@ def falcon_paper_epoch_state_route():
         }, 503, headers
 
 
+@app.route("/paper_integrated/falcon_epoch/events")
+@app.route("/paper/integrated/falcon-epoch/events")
+def falcon_paper_epoch_events_route():
+    """Read a bounded page of active-epoch Falcon PAPER events only."""
+    headers = {
+        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        "Pragma": "no-cache",
+        "Expires": "0",
+    }
+    try:
+        limit = int(request.args.get("limit", "100"))
+    except (TypeError, ValueError):
+        return {"ok": False, "status": "INVALID_LIMIT"}, 400, headers
+    if limit < 1 or limit > 500:
+        return {"ok": False, "status": "INVALID_LIMIT"}, 400, headers
+
+    loaded_bots = globals().get("LOADED_BOTS")
+    falcon = loaded_bots.get("FALCON") if isinstance(loaded_bots, dict) else None
+    context = getattr(falcon, "FALCON_PAPER_EPOCH_CONTEXT", None)
+    epoch_id = getattr(context, "epoch_id", None)
+    reader = getattr(falcon, "read_falcon_paper_epoch_events", None)
+    if (
+        getattr(falcon, "FALCON_PAPER_EPOCH_CONFIGURED", False) is not True
+        or not isinstance(epoch_id, str)
+        or not epoch_id.strip()
+        or not callable(reader)
+    ):
+        return {
+            "ok": False,
+            "status": "FALCON_PAPER_EPOCH_EVENT_READER_UNAVAILABLE",
+            "read_scope": "ACTIVE_FALCON_PAPER_EPOCH_EVENT_STREAM_ONLY",
+            "falcon_paper_epoch_id": None,
+            "events": None,
+        }, 503, headers
+
+    try:
+        read_status, epoch_rows = reader()
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": f"FALCON_PAPER_EPOCH_EVENT_READ_FAILED:{type(exc).__name__}",
+            "read_scope": "ACTIVE_FALCON_PAPER_EPOCH_EVENT_STREAM_ONLY",
+            "falcon_paper_epoch_id": epoch_id,
+            "events": None,
+        }, 503, headers
+    if read_status != "CONFIGURED" or not isinstance(epoch_rows, list):
+        return {
+            "ok": False,
+            "status": (
+                read_status if read_status in (
+                    "FALCON_PAPER_EPOCH_EVENT_READ_FAILED",
+                    "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID",
+                    "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID",
+                )
+                else "FALCON_PAPER_EPOCH_EVENT_STATE_UNVERIFIED"
+            ),
+            "read_scope": "ACTIVE_FALCON_PAPER_EPOCH_EVENT_STREAM_ONLY",
+            "falcon_paper_epoch_id": epoch_id,
+            "events": None,
+        }, 503, headers
+
+    for event in epoch_rows:
+        if not _falcon_paper_epoch_modes_are_paper(event) or event.get("paper_epoch_id") != epoch_id:
+            return {
+                "ok": False,
+                "status": "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID",
+                "read_scope": "ACTIVE_FALCON_PAPER_EPOCH_EVENT_STREAM_ONLY",
+                "falcon_paper_epoch_id": epoch_id,
+                "events": None,
+            }, 503, headers
+
+    return {
+        "ok": True,
+        "status": "FALCON_PAPER_EPOCH_EVENTS_READ_ONLY",
+        "generated_at": data_hora_sp_str(),
+        "falcon_paper_epoch_id": epoch_id,
+        "count": min(len(epoch_rows), limit),
+        "events": epoch_rows[-limit:],
+        "read_scope": "ACTIVE_FALCON_PAPER_EPOCH_EVENT_STREAM_ONLY",
+        "runtime_admission_evaluated": False,
+    }, 200, headers
+
+
 @app.route("/paper_integrated/log")
 @app.route("/paper/integrated/log")
 def paper_integrated_log_route():
@@ -15672,7 +15918,18 @@ def sync_trade_registry_from_open_positions(
     existing_signature = set()
     existing_map = {}
     try:
-        registry = central_trade_registry.load_registry()
+        registry_reader = (
+            getattr(central_trade_registry, "load_registry_read_only", None)
+            if falcon_paper_epoch_excluded
+            else getattr(central_trade_registry, "load_registry", None)
+        )
+        if not callable(registry_reader):
+            raise RuntimeError(
+                "REGISTRY_READ_ONLY_UNAVAILABLE"
+                if falcon_paper_epoch_excluded
+                else "REGISTRY_READER_UNAVAILABLE"
+            )
+        registry = registry_reader()
         if not isinstance(registry, dict):
             raise TypeError("registry root is not an object")
         existing_open = registry.get("open_trades", {})
@@ -16177,6 +16434,13 @@ def trade_registry_sync_route():
 
 @app.route("/traderegistry/reset", methods=["POST"])
 def trade_registry_reset_route():
+    if _falcon_paper_epoch_selected():
+        return {
+            "ok": False,
+            "status": "FALCON_EPOCH_SHARED_REGISTRY_RESET_FORBIDDEN",
+            "reset_performed": False,
+            "registry_scope": "SHARED_LEGACY_REGISTRY",
+        }, 409
     if central_trade_registry is None:
         return {"ok": False, "error": TRADE_REGISTRY_IMPORT_ERROR or "trade_registry import failed"}, 500
 
@@ -19414,15 +19678,32 @@ def _ensure_executive_policy_manager_synced_for_risk(force=False):
             result["reason"] = f"Executive Policy Manager não carregado: {EXECUTIVE_POLICY_MANAGER_ERROR}"
             return result
 
-        before = executive_policy_manager.build_policy_health()
-        before_count = int(before.get("active_policy_count") or 0)
+        active_policy_reader = getattr(
+            executive_policy_manager, "get_active_policies", None
+        )
+        before_policies = None
+        if callable(active_policy_reader):
+            before_policies = active_policy_reader()
+            if not isinstance(before_policies, list) or any(
+                not isinstance(policy, dict) for policy in before_policies
+            ):
+                raise ValueError("EXECUTIVE_POLICY_ACTIVE_SNAPSHOT_INVALID")
+            before_count = len(before_policies)
+            before_codes = [policy.get("code") for policy in before_policies]
+        else:
+            # Compatibility for older manager adapters that expose health only.
+            before = executive_policy_manager.build_policy_health()
+            before_count = int(before.get("active_policy_count") or 0)
+            before_codes = before.get("active_codes") or []
         result["before_active_policy_count"] = before_count
 
         if analytics_gate.get("analytics_ranking_status") == "STATIC_OPERATIONAL_SKIPPED":
             result["ok"] = True
             result["reason"] = "STATIC_OPERATIONAL_HISTORICAL_ANALYTICS_SKIPPED"
             result["after_active_policy_count"] = before_count
-            result["active_codes"] = before.get("active_codes") or []
+            result["active_codes"] = before_codes
+            if before_policies is not None:
+                result["_active_policies_internal"] = before_policies
             return result
 
         if before_count > 0 and not force:
@@ -19435,7 +19716,9 @@ def _ensure_executive_policy_manager_synced_for_risk(force=False):
             result["ok"] = True
             result["reason"] = "policies_already_active"
             result["after_active_policy_count"] = before_count
-            result["active_codes"] = before.get("active_codes") or []
+            result["active_codes"] = before_codes
+            if before_policies is not None:
+                result["_active_policies_internal"] = before_policies
             return result
 
         if "_executive_decision_snapshot_for_reports" not in globals():
@@ -19455,10 +19738,23 @@ def _ensure_executive_policy_manager_synced_for_risk(force=False):
         if isinstance(sync_payload, dict):
             result["ingested"] = int(sync_payload.get("ingested", 0) or 0)
 
-        after = executive_policy_manager.build_policy_health()
-        after_count = int(after.get("active_policy_count") or 0)
+        after_policies = None
+        if callable(active_policy_reader):
+            after_policies = active_policy_reader()
+            if not isinstance(after_policies, list) or any(
+                not isinstance(policy, dict) for policy in after_policies
+            ):
+                raise ValueError("EXECUTIVE_POLICY_ACTIVE_SNAPSHOT_INVALID")
+            after_count = len(after_policies)
+            after_codes = [policy.get("code") for policy in after_policies]
+        else:
+            after = executive_policy_manager.build_policy_health()
+            after_count = int(after.get("active_policy_count") or 0)
+            after_codes = after.get("active_codes") or []
         result["after_active_policy_count"] = after_count
-        result["active_codes"] = after.get("active_codes") or []
+        result["active_codes"] = after_codes
+        if after_policies is not None:
+            result["_active_policies_internal"] = after_policies
         result["ok"] = after_count > 0
         result["reason"] = "synced_from_executive_decision" if result["ok"] else "sync_finished_but_no_active_policies"
         return result
@@ -19562,10 +19858,23 @@ def _apply_executive_policy_to_risk_reasons(trade_payload, reasons, warnings):
     try:
         if EXECUTIVE_POLICY_MANAGER_LOADED and executive_policy_manager is not None:
             sync_result = _ensure_executive_policy_manager_synced_for_risk(force=False)
+            risk_policy_snapshot = (
+                sync_result.pop("_active_policies_internal", None)
+                if isinstance(sync_result, dict)
+                else None
+            )
             if falcon_live_entry and (not isinstance(sync_result, dict) or sync_result.get("ok") is not True):
                 reasons.append("FALCON_LIVE_EXECUTIVE_POLICY_SYNC_UNAVAILABLE")
                 return {"ok": False, "allowed": False, "available": False, "source": "executive_policy_manager", "sync": sync_result}
-            evaluation = executive_policy_manager.evaluate_trade_against_policies(trade_payload)
+            if isinstance(risk_policy_snapshot, list):
+                evaluation = executive_policy_manager.evaluate_trade_against_policies(
+                    trade_payload,
+                    active_policies=risk_policy_snapshot,
+                )
+            else:
+                evaluation = executive_policy_manager.evaluate_trade_against_policies(
+                    trade_payload
+                )
             if falcon_live_entry and (
                 not isinstance(evaluation, dict)
                 or evaluation.get("ok") is not True
@@ -19594,7 +19903,10 @@ def _apply_executive_policy_to_risk_reasons(trade_payload, reasons, warnings):
             # Executive Policy Priority V1 — resolve conflito entre policies ativas
             # e anexa a policy dominante ao payload usado pelo Risk Manager.
             try:
-                priority_eval = resolve_executive_policy_priority(trade_payload=trade_payload, commit=True)
+                priority_kwargs = {"trade_payload": trade_payload, "commit": True}
+                if isinstance(risk_policy_snapshot, list):
+                    priority_kwargs["policies"] = risk_policy_snapshot
+                priority_eval = resolve_executive_policy_priority(**priority_kwargs)
                 if falcon_live_entry and (
                     not isinstance(priority_eval, dict)
                     or priority_eval.get("ok") is not True
@@ -24822,7 +25134,9 @@ def risk_registry_route():
 @app.route("/riskregistry/check", methods=["GET", "POST"])
 def risk_registry_check_route():
     sync_error = None
-    if request.method == "POST":
+    if request.method == "POST" and _falcon_paper_epoch_selected():
+        sync_error = "FALCON_EPOCH_SHARED_REGISTRY_AUTOSYNC_BLOCKED"
+    elif request.method == "POST":
         try:
             autosync_trade_registry(reason="risk_registry_check")
         except Exception as exc:
@@ -24845,19 +25159,22 @@ def risk_registry_check_route():
     risk_long = nonnegative_count(exposure.get("long_positions_open"))
     risk_short = nonnegative_count(exposure.get("short_positions_open"))
     registry_total = nonnegative_count(registry.get("open_count"))
-    registry_by_bot = registry.get("by_bot") if isinstance(registry.get("by_bot"), dict) else {}
-    legacy_falcon_count = nonnegative_count(registry_by_bot.get("FALCON", 0))
-    exposure_by_bot = exposure.get("by_bot") if isinstance(exposure.get("by_bot"), dict) else {}
-    falcon_exposure = exposure_by_bot.get("FALCON")
+    legacy_falcon_count = (
+        nonnegative_count(
+            registry.get("falcon_paper_legacy_quarantined_open_count")
+        )
+        if _falcon_paper_epoch_selected()
+        else 0
+    )
     epoch_included = exposure.get("falcon_paper_epoch_included") is True
     if not epoch_included:
         epoch_falcon_count = 0
     elif exposure.get("ok") is not True:
         epoch_falcon_count = None
-    elif isinstance(falcon_exposure, dict):
-        epoch_falcon_count = nonnegative_count(falcon_exposure.get("total"))
     else:
-        epoch_falcon_count = 0
+        epoch_falcon_count = nonnegative_count(
+            exposure.get("falcon_paper_epoch_open_count")
+        )
 
     comparable_registry_total = None
     if registry_total is not None and legacy_falcon_count is not None and epoch_falcon_count is not None:

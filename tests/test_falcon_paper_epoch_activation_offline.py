@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import socket
@@ -16,6 +17,15 @@ import falcon_paper_epoch_staging as staging
 
 EPOCH_ID = "falcon-activation-test"
 SOURCE_COMMIT = "a" * 40
+
+
+class EmptyRedisScan:
+    def __init__(self):
+        self.calls = []
+
+    def scan(self, cursor, *, match, count):
+        self.calls.append((cursor, match, count))
+        return 0, []
 
 
 def _deny_network(*_args, **_kwargs):
@@ -37,6 +47,9 @@ def _set_safe_env(monkeypatch):
     monkeypatch.setenv("CENTRAL_FALCON_PAPER_EPOCH_ID", EPOCH_ID)
     monkeypatch.setenv("CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT", SOURCE_COMMIT)
     monkeypatch.delenv("RENDER", raising=False)
+    redis = EmptyRedisScan()
+    monkeypatch.setattr(activation, "_redis_client_from_env", lambda: redis)
+    return redis
 
 
 def _prepared_epoch(tmp_path):
@@ -60,10 +73,43 @@ def _prepared_epoch(tmp_path):
     return root, legacy_latch, (root / registry.EPOCHS_DIRECTORY / EPOCH_ID)
 
 
+@pytest.mark.parametrize("late_key", [False, True])
+def test_upstash_epoch_scan_with_mock_transport(monkeypatch, late_key):
+    httpx = pytest.importorskip("httpx")
+    pytest.importorskip("upstash_redis")
+    monkeypatch.setenv("UPSTASH_REDIS_REST_URL", "https://redis.invalid")
+    monkeypatch.setenv("UPSTASH_REDIS_REST_TOKEN", "synthetic-test-token")
+    client = activation._redis_client_from_env()
+    prefix = f"falcon:paper_epochs:{EPOCH_ID}:"
+    commands = []
+
+    def _respond(request):
+        commands.append(json.loads(request.content))
+        assert request.headers.get("Upstash-Encoding") == "base64"
+        keys = [base64.b64encode((prefix + "signals").encode()).decode()] if late_key else []
+        page = ["MTc=", []] if len(commands) == 1 else ["MA==", keys]
+        return httpx.Response(200, json={"result": page})
+
+    client._http._client.close()
+    with httpx.Client(transport=httpx.MockTransport(_respond)) as transport:
+        client._http._client = transport
+        monkeypatch.setattr(activation, "_redis_client_from_env", lambda: client)
+        if late_key:
+            with pytest.raises(activation.EpochActivationError, match="NAMESPACE_NOT_EMPTY"):
+                activation._audit_empty_epoch_redis_namespace(EPOCH_ID)
+        else:
+            audit = activation._audit_empty_epoch_redis_namespace(EPOCH_ID)
+            assert audit["status"] == "EMPTY" and audit["scan_calls"] == 2
+    assert commands == [
+        ["SCAN", cursor, "MATCH", prefix + "*", "COUNT", 1000]
+        for cursor in ("0", "17")
+    ]
+
+
 def test_preflight_is_read_only_and_activation_requires_typed_confirmation(
     monkeypatch, tmp_path
 ):
-    _set_safe_env(monkeypatch)
+    redis = _set_safe_env(monkeypatch)
     root, legacy_latch, epoch_dir = _prepared_epoch(tmp_path)
     before = {path.name: path.read_bytes() for path in epoch_dir.iterdir()}
     legacy_before = legacy_latch.read_bytes()
@@ -76,6 +122,13 @@ def test_preflight_is_read_only_and_activation_requires_typed_confirmation(
     assert result["status"] == "FALCON_PAPER_EPOCH_ACTIVATION_PREFLIGHT_OK"
     assert result["state_files_valid_and_empty"] is True
     assert result["registry_valid_and_empty"] is True
+    assert result["redis_namespace_audit"]["version"] == (
+        registry.REDIS_NAMESPACE_AUDIT_VERSION
+    )
+    assert result["redis_namespace_audit"]["status"] == "EMPTY"
+    assert redis.calls == [
+        (0, f"falcon:paper_epochs:{EPOCH_ID}:*", 1000)
+    ]
     assert result["activation_performed"] is False
     assert result["writes_performed"] is False
     assert {path.name: path.read_bytes() for path in epoch_dir.iterdir()} == before
@@ -88,6 +141,114 @@ def test_preflight_is_read_only_and_activation_requires_typed_confirmation(
             confirm_epoch_id="wrong-epoch",
             confirm_source_commit=SOURCE_COMMIT,
         )
+
+
+def test_redis_namespace_scan_fails_closed_when_any_epoch_key_exists(
+    monkeypatch, tmp_path
+):
+    _set_safe_env(monkeypatch)
+    root, _legacy_latch, _epoch_dir = _prepared_epoch(tmp_path)
+
+    class NonEmptyRedisScan:
+        def scan(self, cursor, *, match, count):
+            assert cursor == 0
+            assert match == f"falcon:paper_epochs:{EPOCH_ID}:*"
+            assert count == 1000
+            return 0, [f"falcon:paper_epochs:{EPOCH_ID}:signals"]
+
+    monkeypatch.setattr(
+        activation, "_redis_client_from_env", lambda: NonEmptyRedisScan()
+    )
+    with pytest.raises(
+        activation.EpochActivationError,
+        match="FALCON_PAPER_EPOCH_REDIS_NAMESPACE_NOT_EMPTY",
+    ):
+        activation.inspect_falcon_paper_epoch_activation(
+            data_root=root, epoch_id=EPOCH_ID, source_commit=SOURCE_COMMIT
+        )
+
+
+def test_redis_namespace_scan_fails_closed_when_scan_is_incomplete(
+    monkeypatch, tmp_path
+):
+    _set_safe_env(monkeypatch)
+    root, _legacy_latch, _epoch_dir = _prepared_epoch(tmp_path)
+
+    class RepeatingCursorRedisScan:
+        def __init__(self):
+            self.calls = []
+
+        def scan(self, cursor, *, match, count):
+            self.calls.append(cursor)
+            return 1, []
+
+    redis = RepeatingCursorRedisScan()
+    monkeypatch.setattr(
+        activation, "_redis_client_from_env", lambda: redis
+    )
+    with pytest.raises(
+        activation.EpochActivationError,
+        match="FALCON_PAPER_EPOCH_REDIS_SCAN_INCOMPLETE",
+    ):
+        activation.inspect_falcon_paper_epoch_activation(
+            data_root=root, epoch_id=EPOCH_ID, source_commit=SOURCE_COMMIT
+        )
+    assert redis.calls == [0, 1]
+
+
+def test_redis_namespace_scan_continues_across_empty_nonterminal_pages(
+    monkeypatch, tmp_path
+):
+    _set_safe_env(monkeypatch)
+    root, _legacy_latch, _epoch_dir = _prepared_epoch(tmp_path)
+
+    class EmptyPagedRedisScan:
+        def __init__(self):
+            self.calls = []
+
+        def scan(self, cursor, *, match, count):
+            self.calls.append((cursor, match, count))
+            return {0: (2, []), 2: (5, []), 5: (0, [])}[cursor]
+
+    redis = EmptyPagedRedisScan()
+    monkeypatch.setattr(activation, "_redis_client_from_env", lambda: redis)
+
+    result = activation.inspect_falcon_paper_epoch_activation(
+        data_root=root, epoch_id=EPOCH_ID, source_commit=SOURCE_COMMIT
+    )
+
+    assert result["ok"] is True
+    assert result["redis_namespace_audit"]["status"] == "EMPTY"
+    assert result["redis_namespace_audit"]["scan_calls"] == 3
+    assert [call[0] for call in redis.calls] == [0, 2, 5]
+
+
+def test_redis_namespace_scan_stops_at_bounded_call_budget(
+    monkeypatch, tmp_path
+):
+    _set_safe_env(monkeypatch)
+    root, _legacy_latch, _epoch_dir = _prepared_epoch(tmp_path)
+
+    class NeverCompletingRedisScan:
+        def __init__(self):
+            self.calls = []
+
+        def scan(self, cursor, *, match, count):
+            self.calls.append(cursor)
+            return cursor + 1, []
+
+    redis = NeverCompletingRedisScan()
+    monkeypatch.setattr(activation, "_redis_client_from_env", lambda: redis)
+
+    with pytest.raises(
+        activation.EpochActivationError,
+        match="FALCON_PAPER_EPOCH_REDIS_SCAN_INCOMPLETE",
+    ):
+        activation.inspect_falcon_paper_epoch_activation(
+            data_root=root, epoch_id=EPOCH_ID, source_commit=SOURCE_COMMIT
+        )
+
+    assert len(redis.calls) == registry.REDIS_NAMESPACE_SCAN_MAX_CALLS
 
 
 def test_render_activation_rejects_source_commit_not_running_deploy_before_writes(
@@ -315,10 +476,92 @@ def test_activation_rechecks_legacy_latch_after_receipt_before_manifest_promotio
     ] == "PREPARED"
 
 
+def _activate(root):
+    return activation.activate_falcon_paper_epoch(
+        data_root=root,
+        epoch_id=EPOCH_ID,
+        source_commit=SOURCE_COMMIT,
+        confirm_epoch_id=EPOCH_ID,
+        confirm_source_commit=SOURCE_COMMIT,
+    )
+
+
+@pytest.mark.parametrize("changed", ["manifest", "attempt", "guard", "receipt", "positions", "registry"])
+def test_activation_preserves_changes_made_during_receipt_write(monkeypatch, tmp_path, changed):
+    _set_safe_env(monkeypatch)
+    root, legacy, epoch = _prepared_epoch(tmp_path)
+    legacy_before = legacy.read_bytes()
+    receipt = epoch / registry.ACTIVATION_RECEIPT_FILENAME
+    guard = epoch.parent / registry.GLOBAL_ACTIVATION_GUARD_FILENAME
+    manifest = epoch / registry.MANIFEST_FILENAME
+    target = {
+        "manifest": manifest,
+        "receipt": receipt,
+        "guard": guard,
+        "attempt": epoch / registry.ACTIVATION_ATTEMPT_FILENAME,
+        "positions": epoch / registry.EPOCH_STATE_FILES["paper_positions"],
+        "registry": epoch / registry.REGISTRY_FILENAME,
+    }[changed]
+    create = activation._create_exclusive_json
+    altered = None
+
+    def _change_after_receipt(path, data_root, payload):
+        nonlocal altered
+        create(path, data_root, payload)
+        if path == receipt:
+            value = json.loads(target.read_bytes())
+            if changed == "positions":
+                value.append({"unexpected": True})
+            elif changed == "registry":
+                del value["open_trades"]
+            else:
+                value["unexpected"] = True
+            altered = json.dumps(value).encode()
+            target.write_bytes(altered)
+
+    monkeypatch.setattr(activation, "_create_exclusive_json", _change_after_receipt)
+    with pytest.raises((activation.EpochActivationError, ValueError), match="FALCON_PAPER_EPOCH_"):
+        _activate(root)
+    assert target.read_bytes() == altered
+    assert guard.is_file() and receipt.is_file()
+    assert json.loads(manifest.read_bytes())["status"] == "PREPARED"
+    assert legacy.read_bytes() == legacy_before
+
+
+@pytest.mark.parametrize("changed", ["redis", "paper_log", "paper_positions", "registry"])
+def test_activation_blocks_late_writes_before_releasing_guard(monkeypatch, tmp_path, changed):
+    redis = _set_safe_env(monkeypatch)
+    root, legacy, epoch = _prepared_epoch(tmp_path)
+    legacy_before = legacy.read_bytes()
+    write = activation.write_json_atomically
+
+    def _interleave(path, payload):
+        result = write(path, payload)
+        if path == epoch / registry.ACTIVATION_ATTEMPT_FILENAME:
+            if changed == "redis":
+                monkeypatch.setattr(redis, "scan", lambda *a, **kw: (0, [f"falcon:paper_epochs:{EPOCH_ID}:signals"]))
+            elif changed == "registry":
+                (epoch / registry.REGISTRY_FILENAME).write_bytes(b"{}")
+            else:
+                (epoch / registry.EPOCH_STATE_FILES[changed]).write_bytes(b'[{"unexpected":true}]')
+        return result
+
+    monkeypatch.setattr(activation, "write_json_atomically", _interleave)
+    result = _activate(root)
+    assert result["ok"] is False and result["review_required"] is True
+    assert result["status"] == "FALCON_PAPER_EPOCH_ACTIVE_POSTCHECK_FAILED"
+    assert (epoch.parent / registry.GLOBAL_ACTIVATION_GUARD_FILENAME).is_file()
+    assert legacy.read_bytes() == legacy_before
+    with pytest.raises(ValueError, match="ACTIVATION_REVIEW_REQUIRED"):
+        registry.load_active_falcon_paper_epoch_context(
+            EPOCH_ID, expected_source_commit=SOURCE_COMMIT, data_root=root
+        )
+
+
 def test_explicit_activation_writes_receipt_and_only_promotes_manifest(
     monkeypatch, tmp_path
 ):
-    _set_safe_env(monkeypatch)
+    redis = _set_safe_env(monkeypatch)
     root, legacy_latch, epoch_dir = _prepared_epoch(tmp_path)
     legacy_before = legacy_latch.read_bytes()
     state_before = {
@@ -348,6 +591,9 @@ def test_explicit_activation_writes_receipt_and_only_promotes_manifest(
     assert result["activation_performed"] is True
     assert result["legacy_history_status"] == "QUARANTINED_UNRECONCILED"
     assert result["legacy_latch_modified"] is False
+    assert result["redis_namespace_audit"] == manifest["activation"][
+        "redis_namespace_audit"
+    ]
     assert manifest["status"] == "ACTIVE"
     assert manifest["activation"]["version"] == registry.ACTIVATION_RECEIPT_VERSION
     assert manifest["signal_candle_cutoff_ms"] == receipt["signal_candle_cutoff_ms"]
@@ -358,6 +604,11 @@ def test_explicit_activation_writes_receipt_and_only_promotes_manifest(
     assert receipt["signal_candle_cutoff_ms"] != staged_cutoff_ms
     assert receipt["epoch_id_confirmation"] == EPOCH_ID
     assert receipt["source_commit_confirmation"] == SOURCE_COMMIT
+    assert receipt["redis_namespace_audit"]["status"] == "EMPTY"
+    assert manifest["activation"]["redis_namespace_audit"] == receipt[
+        "redis_namespace_audit"
+    ]
+    assert len(redis.calls) == 3
     assert receipt["pre_activation_manifest_sha256"] == hashlib.sha256(
         manifest_before
     ).hexdigest()
@@ -375,6 +626,49 @@ def test_explicit_activation_writes_receipt_and_only_promotes_manifest(
         EPOCH_ID, expected_source_commit=SOURCE_COMMIT, data_root=root
     )
     assert context.epoch_id == EPOCH_ID
+
+
+def test_namespace_recheck_under_guard_blocks_activation_if_key_appears(
+    monkeypatch, tmp_path
+):
+    _set_safe_env(monkeypatch)
+    root, legacy_latch, epoch_dir = _prepared_epoch(tmp_path)
+
+    class RedisKeyAppearsAfterPreflight:
+        def __init__(self):
+            self.calls = 0
+
+        def scan(self, cursor, *, match, count):
+            self.calls += 1
+            if self.calls == 1:
+                return 0, []
+            return 0, [f"falcon:paper_epochs:{EPOCH_ID}:signals"]
+
+    redis = RedisKeyAppearsAfterPreflight()
+    monkeypatch.setattr(activation, "_redis_client_from_env", lambda: redis)
+    manifest_path = epoch_dir / registry.MANIFEST_FILENAME
+    manifest_before = manifest_path.read_bytes()
+    legacy_before = legacy_latch.read_bytes()
+    with pytest.raises(
+        activation.EpochActivationError,
+        match="FALCON_PAPER_EPOCH_REDIS_NAMESPACE_NOT_EMPTY",
+    ):
+        activation.activate_falcon_paper_epoch(
+            data_root=root,
+            epoch_id=EPOCH_ID,
+            source_commit=SOURCE_COMMIT,
+            confirm_epoch_id=EPOCH_ID,
+            confirm_source_commit=SOURCE_COMMIT,
+        )
+
+    assert redis.calls == 2
+    assert manifest_path.read_bytes() == manifest_before
+    assert legacy_latch.read_bytes() == legacy_before
+    assert not (epoch_dir / registry.ACTIVATION_RECEIPT_FILENAME).exists()
+    assert (epoch_dir / activation._ACTIVATION_ATTEMPT_FILENAME).is_file()
+    assert (
+        root / registry.EPOCHS_DIRECTORY / activation._GLOBAL_ACTIVATION_GUARD_FILENAME
+    ).is_file()
 
 
 def test_failed_guarded_postcheck_keeps_epoch_unavailable_for_runtime(

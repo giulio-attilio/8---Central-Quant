@@ -37,6 +37,7 @@ from paper_state_storage import (
 from falcon_paper_epoch_registry import (
     EPOCH_ID_ENV as FALCON_PAPER_EPOCH_ID_ENV,
     EPOCH_SOURCE_COMMIT_ENV as FALCON_PAPER_EPOCH_SOURCE_COMMIT_ENV,
+    falcon_paper_epoch_modes_are_paper,
     load_configured_active_falcon_paper_epoch_context,
 )
 
@@ -386,6 +387,11 @@ def _read_state_json(
     return json.loads(read_paper_text(path, encoding="utf-8"))
 
 
+def _paper_epoch_position_modes_are_consistent(position: dict) -> bool:
+    """Require every explicit mode field in an epoch row to agree on PAPER."""
+    return falcon_paper_epoch_modes_are_paper(position)
+
+
 def _paper_state_shape_is_valid(
     positions: Any, seen: Any, *, epoch_id: str | None = None
 ) -> bool:
@@ -399,7 +405,7 @@ def _paper_state_shape_is_valid(
             return False
         if epoch_id is not None and (
             str(position.get("bot") or "").strip().upper() != "FALCON"
-            or str(position.get("mode") or "").strip().upper() != "PAPER"
+            or not _paper_epoch_position_modes_are_consistent(position)
             or position.get("paper_epoch_id") != epoch_id
         ):
             return False
@@ -466,7 +472,7 @@ def _paper_state_shape_is_valid(
             epoch_id is None
             or (
                 str(value.get("bot") or "").strip().upper() == "FALCON"
-                and str(value.get("mode") or "").strip().upper() == "PAPER"
+                and falcon_paper_epoch_modes_are_paper(value)
                 and value.get("paper_epoch_id") == epoch_id
             )
         )
@@ -524,7 +530,7 @@ def _falcon_paper_epoch_lifecycle_storage_state(context, positions):
                 or not isinstance(event.get("event_id"), str)
                 or not event["event_id"].strip()
                 or str(event.get("bot") or "").strip().upper() != "FALCON"
-                or str(event.get("mode") or "").strip().upper() != "PAPER"
+                or not falcon_paper_epoch_modes_are_paper(event)
                 or event.get("paper_epoch_id") != context.epoch_id
                 or not str(event.get("trade_id") or "").strip()
                 or event["event_id"] in lifecycle_events
@@ -545,7 +551,7 @@ def _falcon_paper_epoch_lifecycle_storage_state(context, positions):
                     or not isinstance(event_id, str)
                     or not event_id.strip()
                     or str(event.get("bot") or "").strip().upper() != "FALCON"
-                    or str(event.get("mode") or "").strip().upper() != "PAPER"
+                    or not falcon_paper_epoch_modes_are_paper(event)
                     or event.get("paper_epoch_id") != context.epoch_id
                     or str(event.get("trade_id") or "")
                     != str(position.get("trade_id") or "")
@@ -608,7 +614,7 @@ def _falcon_paper_epoch_lifecycle_storage_state(context, positions):
                 or not isinstance(after, dict)
                 or str(after.get("trade_id") or "") != trade_id
                 or str(after.get("bot") or "").strip().upper() != "FALCON"
-                or str(after.get("mode") or "").strip().upper() != "PAPER"
+                or not falcon_paper_epoch_modes_are_paper(after)
                 or after.get("paper_epoch_id") != context.epoch_id
                 or not _paper_json_values_match_exactly(
                     event.get("status"), after.get("status")
@@ -772,7 +778,7 @@ def _falcon_paper_epoch_entry_log_state(context, positions):
             if (
                 not isinstance(event, dict)
                 or str(event.get("bot") or "").strip().upper() != "FALCON"
-                or str(event.get("mode") or "").strip().upper() != "PAPER"
+                or not falcon_paper_epoch_modes_are_paper(event)
                 or event.get("paper_epoch_id") != context.epoch_id
             ):
                 raise ValueError("FALCON_PAPER_EPOCH_ENTRY_LOG_OWNERSHIP_INVALID")
@@ -792,6 +798,7 @@ def _falcon_paper_epoch_entry_log_state(context, positions):
                 or result.get("exchange_executor_called") is not False
                 or result.get("paper_executor_called") is not True
                 or not isinstance(logged_position, dict)
+                or not falcon_paper_epoch_modes_are_paper(logged_position)
                 or not isinstance(trade_id, str)
                 or not trade_id.strip()
                 or not isinstance(idem, str)
@@ -2338,7 +2345,7 @@ def _read_paper_integrated_log_locked(limit: int = 20) -> Dict[str, Any]:
         if epoch_configured and (
             not isinstance(item, dict)
             or str(item.get("bot") or "").strip().upper() != "FALCON"
-            or str(item.get("mode") or "").strip().upper() != "PAPER"
+            or not falcon_paper_epoch_modes_are_paper(item)
             or item.get("paper_epoch_id") != epoch_id
         ):
             return {

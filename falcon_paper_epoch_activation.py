@@ -30,8 +30,10 @@ from falcon_paper_epoch_registry import (
     MANIFEST_FILENAME,
     MANIFEST_VERSION,
     PERSISTENCE_LATCH_VERSION,
-    REGISTRY_FILENAME,
+    REDIS_NAMESPACE_AUDIT_VERSION,
+    REDIS_NAMESPACE_SCAN_MAX_CALLS,
     _assert_regular_path,
+    _validate_redis_namespace_audit,
     load_active_falcon_paper_epoch_context,
     load_prepared_falcon_paper_epoch_registry,
     render_source_commit_matches,
@@ -56,6 +58,84 @@ _GLOBAL_ACTIVATION_GUARD_FILENAME = GLOBAL_ACTIVATION_GUARD_FILENAME
 
 class EpochActivationError(RuntimeError):
     """Sanitized activation failure without state contents or credentials."""
+
+
+def _redis_client_from_env():
+    url = os.environ.get("UPSTASH_REDIS_REST_URL", "").strip()
+    token = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "").strip()
+    if not url or not token:
+        raise EpochActivationError("FALCON_PAPER_EPOCH_REDIS_AUDIT_UNAVAILABLE")
+    try:
+        from upstash_redis import Redis
+
+        return Redis(
+            url=url,
+            token=token,
+            rest_retries=0,
+            allow_telemetry=False,
+        )
+    except Exception as exc:
+        raise EpochActivationError(
+            "FALCON_PAPER_EPOCH_REDIS_AUDIT_UNAVAILABLE"
+        ) from exc
+
+
+def _audit_empty_epoch_redis_namespace(epoch_id: str) -> dict[str, Any]:
+    """Read-only bounded SCAN; never emits key names or values in diagnostics."""
+    prefix = f"falcon:paper_epochs:{epoch_id}:"
+    try:
+        client = _redis_client_from_env()
+        scan = getattr(client, "scan", None)
+        if not callable(scan):
+            raise EpochActivationError("FALCON_PAPER_EPOCH_REDIS_SCAN_UNSUPPORTED")
+        cursor = 0
+        seen_cursors = set()
+        scan_calls = 0
+        while scan_calls < REDIS_NAMESPACE_SCAN_MAX_CALLS:
+            if cursor in seen_cursors:
+                raise EpochActivationError("FALCON_PAPER_EPOCH_REDIS_SCAN_INCOMPLETE")
+            seen_cursors.add(cursor)
+            response = scan(cursor, match=f"{prefix}*", count=1000)
+            if not isinstance(response, (tuple, list)) or len(response) != 2:
+                raise EpochActivationError("FALCON_PAPER_EPOCH_REDIS_SCAN_INVALID")
+            next_cursor, keys = response
+            if (
+                isinstance(next_cursor, bool)
+                or not isinstance(next_cursor, int)
+                or next_cursor < 0
+                or not isinstance(keys, (tuple, list))
+            ):
+                raise EpochActivationError("FALCON_PAPER_EPOCH_REDIS_SCAN_INVALID")
+            scan_calls += 1
+            for key in keys:
+                if not isinstance(key, str) or not key.startswith(prefix):
+                    raise EpochActivationError(
+                        "FALCON_PAPER_EPOCH_REDIS_SCAN_INVALID"
+                    )
+                raise EpochActivationError(
+                    "FALCON_PAPER_EPOCH_REDIS_NAMESPACE_NOT_EMPTY"
+                )
+            if next_cursor == 0:
+                break
+            if next_cursor in seen_cursors:
+                raise EpochActivationError("FALCON_PAPER_EPOCH_REDIS_SCAN_INCOMPLETE")
+            cursor = next_cursor
+        else:
+            raise EpochActivationError("FALCON_PAPER_EPOCH_REDIS_SCAN_INCOMPLETE")
+        audit = {
+            "version": REDIS_NAMESPACE_AUDIT_VERSION,
+            "epoch_id": epoch_id,
+            "key_prefix": prefix,
+            "status": "EMPTY",
+            "key_count": 0,
+            "scan_calls": scan_calls,
+            "completed_at_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        return _validate_redis_namespace_audit(audit, epoch_id)
+    except EpochActivationError:
+        raise
+    except Exception as exc:
+        raise EpochActivationError("FALCON_PAPER_EPOCH_REDIS_AUDIT_FAILED") from exc
 
 
 def _strict_json(path: Path, *, max_bytes: int = 2 * 1024 * 1024) -> Any:
@@ -245,6 +325,7 @@ def _validate_epoch_state(
     source_commit: str,
     *,
     allow_activation_lock: bool = False,
+    expected_receipt: dict | None = None,
 ) -> tuple[Path, str, dict]:
     epoch_dir = root / EPOCHS_DIRECTORY / epoch_id
     if epoch_dir.is_symlink() or not epoch_dir.is_dir():
@@ -290,20 +371,33 @@ def _validate_epoch_state(
     ):
         raise EpochActivationError("FALCON_PAPER_EPOCH_LEGACY_LATCH_MISMATCH")
 
-    prepared_registry = load_prepared_falcon_paper_epoch_registry(
+    load_prepared_falcon_paper_epoch_registry(
         epoch_id,
         expected_source_commit=source_commit,
         data_root=root,
         require_empty_registry=True,
     )
-    registry_state = prepared_registry.load_registry_read_only()
-    if (
-        not isinstance(registry_state, dict)
-        or registry_state.get("open_trades") != {}
-        or registry_state.get("closed_trades") != []
-    ):
-        raise EpochActivationError("FALCON_PAPER_EPOCH_REGISTRY_NOT_EMPTY")
+    _validate_empty_ledgers(resolved_epoch, epoch_id, source_commit, manifest)
+    receipt_path = resolved_epoch / ACTIVATION_RECEIPT_FILENAME
+    attempt_path = resolved_epoch / _ACTIVATION_ATTEMPT_FILENAME
+    if expected_receipt is not None:
+        _verify_activation_record(receipt_path, expected_receipt)
+    elif receipt_path.exists() or receipt_path.is_symlink():
+        raise EpochActivationError("FALCON_PAPER_EPOCH_ACTIVATION_ALREADY_STARTED")
+    if attempt_path.is_symlink() or (attempt_path.exists() and not allow_activation_lock):
+        raise EpochActivationError("FALCON_PAPER_EPOCH_ACTIVATION_ALREADY_STARTED")
+    return resolved_epoch, manifest_text, manifest
 
+
+def _verify_activation_record(path: Path, expected: dict) -> None:
+    actual = _strict_json(path, max_bytes=16 * 1024)
+    if json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise EpochActivationError("FALCON_PAPER_EPOCH_ACTIVATION_RECORD_CHANGED")
+
+
+def _validate_empty_ledgers(
+    resolved_epoch: Path, epoch_id: str, source_commit: str, manifest: dict
+) -> None:
     for key in ("paper_positions", "paper_seen", "outcome_stats", "reconciliation_latch"):
         path = resolved_epoch / EPOCH_STATE_FILES[key]
         state = _strict_json(path)
@@ -343,17 +437,6 @@ def _validate_epoch_state(
         except OSError as exc:
             raise EpochActivationError("FALCON_PAPER_EPOCH_STATE_FILE_UNAVAILABLE") from exc
 
-    receipt_path = resolved_epoch / ACTIVATION_RECEIPT_FILENAME
-    attempt_path = resolved_epoch / _ACTIVATION_ATTEMPT_FILENAME
-    if (
-        receipt_path.exists()
-        or receipt_path.is_symlink()
-        or attempt_path.is_symlink()
-        or (attempt_path.exists() and not allow_activation_lock)
-    ):
-        raise EpochActivationError("FALCON_PAPER_EPOCH_ACTIVATION_ALREADY_STARTED")
-    return resolved_epoch, manifest_text, manifest
-
 
 def inspect_falcon_paper_epoch_activation(
     *, data_root: Path | str, epoch_id: str, source_commit: str
@@ -378,6 +461,7 @@ def inspect_falcon_paper_epoch_activation(
     latch_digest = hashlib.sha256(latch_text.encode("utf-8")).hexdigest()
     if latch_digest != manifest.get("legacy_latch_sha256"):
         raise EpochActivationError("FALCON_PAPER_EPOCH_LEGACY_LATCH_MISMATCH")
+    redis_namespace_audit = _audit_empty_epoch_redis_namespace(epoch_id)
     return {
         "ok": True,
         "status": "FALCON_PAPER_EPOCH_ACTIVATION_PREFLIGHT_OK",
@@ -391,6 +475,7 @@ def inspect_falcon_paper_epoch_activation(
         "state_files_valid_and_empty": True,
         "registry_valid_and_empty": True,
         "only_target_epoch_active": True,
+        "redis_namespace_audit": redis_namespace_audit,
         "activation_performed": False,
         "writes_performed": False,
     }
@@ -413,17 +498,14 @@ def activate_falcon_paper_epoch(
     root = _resolve_root(data_root)
     epochs_root = root / EPOCHS_DIRECTORY
     global_guard = epochs_root / _GLOBAL_ACTIVATION_GUARD_FILENAME
+    guard_record = {
+        "version": ACTIVATION_RECEIPT_VERSION,
+        "epoch_id": epoch_id,
+        "source_commit": source_commit,
+        "status": "ACTIVATION_IN_PROGRESS_REVIEW_IF_PRESENT",
+    }
     try:
-        _create_exclusive_json(
-            global_guard,
-            root,
-            {
-                "version": ACTIVATION_RECEIPT_VERSION,
-                "epoch_id": epoch_id,
-                "source_commit": source_commit,
-                "status": "ACTIVATION_IN_PROGRESS_REVIEW_IF_PRESENT",
-            },
-        )
+        _create_exclusive_json(global_guard, root, guard_record)
     except EpochActivationError as exc:
         if "ALREADY_STARTED" in str(exc):
             raise EpochActivationError(
@@ -479,6 +561,10 @@ def activate_falcon_paper_epoch(
         # ambiguous activation attempt.
         raise
 
+    # Verify once more under the durable activation guard. The PREPARED epoch
+    # namespace must remain empty immediately before committing the receipt.
+    redis_namespace_audit = _audit_empty_epoch_redis_namespace(epoch_id)
+
     activated_at_dt = datetime.now(timezone.utc)
     activated_at = activated_at_dt.isoformat()
     # The staging cutoff can become stale while a candidate waits for review or
@@ -496,6 +582,7 @@ def activate_falcon_paper_epoch(
         "pre_activation_manifest_sha256": manifest_digest,
         "activated_at_utc": activated_at,
         "signal_candle_cutoff_ms": activation_cutoff_ms,
+        "redis_namespace_audit": redis_namespace_audit,
         "epoch_id_confirmation": confirm_epoch_id,
         "source_commit_confirmation": confirm_source_commit,
     }
@@ -509,21 +596,18 @@ def activate_falcon_paper_epoch(
             "FALCON_PAPER_EPOCH_ACTIVATION_RECEIPT_WRITE_FAILED"
         ) from exc
 
-    # Recheck the preserved legacy latch immediately before promoting the
-    # manifest. If it changed during receipt creation, leave all durable review
-    # evidence in place and do not activate this epoch.
-    try:
-        final_legacy_latch_text = read_paper_text(
-            root / LEGACY_LATCH_FILENAME, encoding="utf-8", max_bytes=16 * 1024
-        )
-    except Exception as exc:
+    # SCAN and receipt persistence may have taken time. Do not overwrite a
+    # different PREPARED snapshot or release another activation's guard.
+    _verify_single_active_epoch(root, epoch_id, allow_global_guard=True)
+    _, current_text, _ = _validate_epoch_state(
+        root, epoch_id, source_commit, allow_activation_lock=True, expected_receipt=receipt
+    )
+    _verify_activation_record(global_guard, guard_record)
+    _verify_activation_record(attempt_path, attempt_record)
+    if current_text != manifest_text:
         raise EpochActivationError(
-            "FALCON_PAPER_EPOCH_LEGACY_LATCH_UNAVAILABLE"
-        ) from exc
-    if hashlib.sha256(final_legacy_latch_text.encode("utf-8")).hexdigest() != receipt[
-        "legacy_latch_sha256"
-    ]:
-        raise EpochActivationError("FALCON_PAPER_EPOCH_LEGACY_LATCH_MISMATCH")
+            "FALCON_PAPER_EPOCH_MANIFEST_CHANGED_SINCE_PREFLIGHT"
+        )
 
     manifest["status"] = "ACTIVE"
     manifest["signal_candle_cutoff_ms"] = activation_cutoff_ms
@@ -532,6 +616,7 @@ def activate_falcon_paper_epoch(
         "activated_at_utc": activated_at,
         "pre_activation_manifest_sha256": manifest_digest,
         "signal_candle_cutoff_ms": activation_cutoff_ms,
+        "redis_namespace_audit": redis_namespace_audit,
         "epoch_id_confirmation": confirm_epoch_id,
         "source_commit_confirmation": confirm_source_commit,
     }
@@ -543,6 +628,8 @@ def activate_falcon_paper_epoch(
             "FALCON_PAPER_EPOCH_MANIFEST_ACTIVATION_WRITE_FAILED"
         ) from exc
 
+    _verify_activation_record(attempt_path, attempt_record)
+    _verify_activation_record(global_guard, guard_record)
     attempt_record["status"] = "ACTIVE"
     if write_json_atomically(attempt_path, attempt_record) is not True:
         # Active manifest is valid; the immutable receipt remains authoritative,
@@ -553,11 +640,16 @@ def activate_falcon_paper_epoch(
             "epoch_id": epoch_id,
             "source_commit": source_commit,
             "legacy_history_status": "QUARANTINED_UNRECONCILED",
+            "redis_namespace_audit": redis_namespace_audit,
             "activation_performed": True,
             "writes_performed": True,
             "review_required": True,
         }
     try:
+        # A final bounded read under the guard detects late Redis writes.
+        # SCAN is not a distributed lock; other writers must remain quiescent.
+        _audit_empty_epoch_redis_namespace(epoch_id)
+        _verify_single_active_epoch(root, epoch_id, allow_global_guard=True)
         load_active_falcon_paper_epoch_context(
             epoch_id,
             expected_source_commit=source_commit,
@@ -565,6 +657,11 @@ def activate_falcon_paper_epoch(
             require_empty_registry=True,
             _allow_activation_guarded_state=True,
         )
+        _validate_empty_ledgers(epoch_dir, epoch_id, source_commit, manifest)
+        _verify_activation_record(epoch_dir / MANIFEST_FILENAME, manifest)
+        _verify_activation_record(receipt_path, receipt)
+        _verify_activation_record(attempt_path, attempt_record)
+        _verify_activation_record(global_guard, guard_record)
     except Exception as exc:
         # The runtime loader rejects the still-present global guard. Preserve the
         # attempt and guard for operator review if this guarded post-check fails.
@@ -573,6 +670,7 @@ def activate_falcon_paper_epoch(
             "status": "FALCON_PAPER_EPOCH_ACTIVE_POSTCHECK_FAILED",
             "epoch_id": epoch_id,
             "source_commit": source_commit,
+            "redis_namespace_audit": redis_namespace_audit,
             "activation_performed": True,
             "writes_performed": True,
             "error_type": type(exc).__name__,
@@ -587,6 +685,7 @@ def activate_falcon_paper_epoch(
             "epoch_id": epoch_id,
             "source_commit": source_commit,
             "legacy_history_status": "QUARANTINED_UNRECONCILED",
+            "redis_namespace_audit": redis_namespace_audit,
             "activation_performed": True,
             "writes_performed": True,
             "review_required": True,
@@ -597,6 +696,7 @@ def activate_falcon_paper_epoch(
         "epoch_id": epoch_id,
         "source_commit": source_commit,
         "legacy_history_status": "QUARANTINED_UNRECONCILED",
+        "redis_namespace_audit": redis_namespace_audit,
         "signal_candle_cutoff_ms": activation_cutoff_ms,
         "legacy_latch_modified": False,
         "state_ledgers_modified": False,

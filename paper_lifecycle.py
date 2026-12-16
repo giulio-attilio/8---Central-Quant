@@ -36,6 +36,7 @@ from paper_state_storage import (
     write_json_atomically,
 )
 from falcon_paper_epoch_registry import (
+    falcon_paper_epoch_modes_are_paper,
     load_configured_active_falcon_paper_epoch_context,
 )
 
@@ -75,7 +76,7 @@ def _is_falcon_paper_epoch_position(position: Any, epoch_id: str) -> bool:
     return (
         isinstance(position, dict)
         and str(position.get("bot") or "").strip().upper() == "FALCON"
-        and str(position.get("mode") or "").strip().upper() == "PAPER"
+        and falcon_paper_epoch_modes_are_paper(position)
         and isinstance(epoch_id, str)
         and bool(epoch_id.strip())
         and position.get("paper_epoch_id") == epoch_id
@@ -168,7 +169,7 @@ def _falcon_epoch_pending_events(positions, epoch_id):
                 or not isinstance(event.get("event_id"), str)
                 or not event["event_id"].strip()
                 or str(event.get("bot") or "").strip().upper() != "FALCON"
-                or str(event.get("mode") or "").strip().upper() != "PAPER"
+                or not falcon_paper_epoch_modes_are_paper(event)
                 or event.get("paper_epoch_id") != epoch_id
                 or str(event.get("trade_id") or "")
                 != str(position.get("trade_id") or "")
@@ -201,7 +202,7 @@ def _falcon_epoch_lifecycle_log_event_ids(path, epoch_id):
             or not isinstance(event.get("event_id"), str)
             or not event["event_id"].strip()
             or str(event.get("bot") or "").strip().upper() != "FALCON"
-            or str(event.get("mode") or "").strip().upper() != "PAPER"
+            or not falcon_paper_epoch_modes_are_paper(event)
             or event.get("paper_epoch_id") != epoch_id
             or not str(event.get("trade_id") or "").strip()
             or event["event_id"] in events_by_id
@@ -795,7 +796,7 @@ def update_paper_position_price(
         isinstance(event, dict)
         and event.get("paper_event") == "PAPER_TRADE_CLOSED"
         and str(event.get("bot") or "").strip().upper() == "FALCON"
-        and str(event.get("mode") or "").strip().upper() == "PAPER"
+        and falcon_paper_epoch_modes_are_paper(event)
         and event.get("paper_epoch_id") not in (None, "")
         for event in (result.get("events") or [])
     )
@@ -1122,7 +1123,21 @@ def _update_paper_position_price_locked(
             if improved:
                 pos["sl_current"] = proposed_trailing_stop
                 pos["trailing_active"] = True
-                event_names.append("PAPER_TRAILING_STOP_SET")
+                if _hit_stop(pos, price):
+                    # A newly tightened simulated stop can already be beyond
+                    # the observed mark (for example after a price gap). Close
+                    # on this same manager sample so a rebound before the next
+                    # cycle cannot erase a stop that was crossed.
+                    pos["status"] = "CLOSED"
+                    pos["closed_at"] = _now_br()
+                    pos["closed_epoch"] = time.time()
+                    pos["exit_price"] = price
+                    pos["close_reason"] = close_reason or "STOP_HIT"
+                    pos["pnl_pct"] = _pnl_pct(pos, price)
+                    pos["r_result"] = _r_result(pos, price)
+                    event_names.append("PAPER_TRADE_CLOSED")
+                else:
+                    event_names.append("PAPER_TRAILING_STOP_SET")
 
         if not event_names:
             event_names.append("PAPER_PRICE_UPDATED")
@@ -1401,7 +1416,7 @@ def read_paper_lifecycle_log(limit: int = 20) -> Dict[str, Any]:
                     return None
                 is_falcon_paper = (
                     str(event.get("bot") or "").strip().upper() == "FALCON"
-                    and str(event.get("mode") or "").strip().upper() == "PAPER"
+                    and falcon_paper_epoch_modes_are_paper(event)
                 )
                 if require_falcon and not is_falcon_paper:
                     return None

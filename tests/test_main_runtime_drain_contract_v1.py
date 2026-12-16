@@ -327,6 +327,7 @@ def test_worker_start_failure_aborts_before_starting_later_bots_and_redacts_erro
         "MEMORY_GC_THRESHOLD_MB": 10_000,
         "force_gc_if_needed": lambda *_args, **_kwargs: None,
         "_central_missing_enabled_bot_modules": lambda: [],
+        "_central_bot_uses_local_risk_endpoint": lambda _key, _module: False,
     }
     exec(
         compile(ast.Module(body=[start_enabled_bots], type_ignores=[]), "main.py", "exec"),
@@ -373,6 +374,7 @@ def test_missing_later_worker_hook_aborts_and_does_not_start_following_bots():
         "MEMORY_GC_THRESHOLD_MB": 10_000,
         "force_gc_if_needed": lambda *_args, **_kwargs: None,
         "_central_missing_enabled_bot_modules": lambda: [],
+        "_central_bot_uses_local_risk_endpoint": lambda _key, _module: False,
     }
     exec(
         compile(
@@ -417,6 +419,7 @@ def test_incomplete_enabled_import_set_aborts_before_any_worker_starts():
         "MEMORY_GC_THRESHOLD_MB": 10_000,
         "force_gc_if_needed": lambda *_args, **_kwargs: None,
         "_central_missing_enabled_bot_modules": lambda: ["SECOND"],
+        "_central_bot_uses_local_risk_endpoint": lambda _key, _module: False,
     }
     exec(
         compile(

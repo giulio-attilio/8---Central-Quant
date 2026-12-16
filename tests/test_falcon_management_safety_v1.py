@@ -217,12 +217,16 @@ def test_falcon_epoch_scanner_denies_before_executor_until_integrated_health_is_
 
 
 def test_falcon_epoch_key_map_keeps_telegram_summary_deduplication_global():
+    from falcon_paper_epoch_registry import EPOCH_REDIS_KEYS
+
     context = SimpleNamespace(
-        redis_key=lambda key: f"falcon:paper_epochs:epoch-test:{key.split(':')[-1]}"
+        epoch_id="epoch-test",
+        redis_key=lambda key: f"falcon:paper_epochs:epoch-test:{EPOCH_REDIS_KEYS[key]}"
     )
     namespace = _load_functions(
         ("_falcon_paper_epoch_redis_key_map",),
         {
+            "EPOCH_REDIS_KEYS": EPOCH_REDIS_KEYS,
             "POSITIONS_KEY": "falcon:positions",
             "SIGNALS_KEY": "falcon:signals",
             "TRADES_KEY": "falcon:trades",

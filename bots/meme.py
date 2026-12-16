@@ -555,6 +555,7 @@ CENTRAL_BASE_URL = (
     or os.environ.get("RENDER_EXTERNAL_URL")
     or "https://central-robos-bingx.onrender.com"
 ).rstrip("/")
+MEME_EXECUTION_MODE = "PAPER"
 
 CENTRAL_RISK_TIMEOUT_SECONDS = float(os.environ.get("MEME_CENTRAL_RISK_TIMEOUT_SECONDS", "10"))
 
@@ -611,10 +612,43 @@ def consultar_central_risk_manager(s):
         "tp50": s.get("tp50"),
         "risk_pct": s.get("risk_pct"),
         "score": s.get("meme_score", s.get("signal_score")),
+        "mode": MEME_EXECUTION_MODE,
+        "intended_live": False,
         "source": "meme.py",
     }
 
     try:
+        dispatcher = globals().get("CENTRAL_CAN_OPEN_TRADE_DISPATCH")
+        if MEME_EXECUTION_MODE in {"PAPER", "VERIFY"} and callable(dispatcher):
+            try:
+                data = dispatcher(payload)
+            except Exception as exc:
+                return {
+                    "allowed": False,
+                    "decision": "DENY",
+                    "reason": f"Erro no despacho local do Risk Manager: {exc}",
+                    "raw": {},
+                    "http_status": None,
+                    "dispatch_transport": "IN_PROCESS",
+                    "checked_at": data_hora_sp_str() if "data_hora_sp_str" in globals() else None,
+                    "checked_ts": time.time(),
+                }
+            if not isinstance(data, dict) or type(data.get("allowed")) is not bool:
+                return {
+                    "allowed": False,
+                    "decision": "DENY",
+                    "reason": "Resposta inválida do despacho local do Risk Manager",
+                    "raw": {},
+                    "http_status": None,
+                    "dispatch_transport": "IN_PROCESS",
+                    "checked_at": data_hora_sp_str() if "data_hora_sp_str" in globals() else None,
+                    "checked_ts": time.time(),
+                }
+            risk = normalizar_decisao_risco(data)
+            risk["http_status"] = None
+            risk["dispatch_transport"] = "IN_PROCESS"
+            return risk
+
         resp = requests.post(
             f"{CENTRAL_BASE_URL}/can_open_trade",
             json=payload,

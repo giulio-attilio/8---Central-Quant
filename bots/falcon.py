@@ -48,7 +48,9 @@ from paper_state_storage import (
     write_json_atomically,
 )
 from falcon_paper_epoch_registry import (
+    EPOCH_REDIS_KEYS,
     PERSISTENCE_LATCH_VERSION as FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_VERSION,
+    falcon_paper_epoch_modes_are_paper,
     load_configured_active_falcon_paper_epoch_context,
 )
 from personal_http_auth import central_personal_http_auth
@@ -440,9 +442,11 @@ def _falcon_paper_epoch_redis_key_map(context):
         FALCON_CENTRAL_ONLY_TOMBSTONES_KEY,
     )
     mapped = {key: context.redis_key(key) for key in legacy_keys}
-    if any(
-        not isinstance(value, str) or not value.startswith("falcon:paper_epochs:")
-        for value in mapped.values()
+    epoch_id = getattr(context, "epoch_id", None)
+    if not isinstance(epoch_id, str) or not epoch_id.strip() or any(
+        key not in EPOCH_REDIS_KEYS
+        or value != f"falcon:paper_epochs:{epoch_id}:{EPOCH_REDIS_KEYS[key]}"
+        for key, value in mapped.items()
     ):
         raise ValueError("FALCON_PAPER_EPOCH_REDIS_NAMESPACE_INVALID")
     return mapped
@@ -779,7 +783,12 @@ def redis_get_json(key, default, *, strict=False):
         return default
     try:
         with redis_lock:
-            raw = bandwidth_redis_get(redis, key, caller=__name__)
+            if strict and FALCON_PAPER_EPOCH_CONFIGURED and key in {
+                SIGNALS_KEY, TRADES_KEY, FALCON_PAPER_EPOCH_EVENTS_KEY
+            }:
+                raw = bandwidth_redis_get(redis, key, caller=__name__, no_cache=True)
+            else:
+                raw = bandwidth_redis_get(redis, key, caller=__name__)
         if raw is None:
             return default
         if isinstance(raw, bytes):
@@ -827,10 +836,8 @@ def redis_set_json(key, value):
             "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID"
         )
         return False
-    if (
-        FALCON_PAPER_EPOCH_CONFIGURED
-        and key in {SIGNALS_KEY, TRADES_KEY}
-    ):
+    epoch_history = FALCON_PAPER_EPOCH_CONFIGURED and key in {SIGNALS_KEY, TRADES_KEY}
+    if epoch_history:
         if not isinstance(value, list):
             HEALTH["falcon_paper_epoch_routing_status"] = (
                 "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
@@ -841,7 +848,19 @@ def redis_set_json(key, value):
             return False
     try:
         with redis_lock:
-            bandwidth_redis_set(redis, key, json.dumps(value, ensure_ascii=False), caller=__name__)
+            payload = json.dumps(value, ensure_ascii=False)
+            if epoch_history:
+                acknowledged = bandwidth_redis_set(
+                    redis, key, payload, caller=__name__,
+                    skip_unchanged=False, cache_ttl_seconds=0,
+                )
+                if acknowledged is not True:
+                    HEALTH["falcon_paper_epoch_routing_status"] = (
+                        "FALCON_PAPER_EPOCH_HISTORY_WRITE_UNCONFIRMED"
+                    )
+                    return False
+            else:
+                bandwidth_redis_set(redis, key, payload, caller=__name__)
         return True
     except Exception as exc:
         HEALTH["last_warning"] = f"redis set {key}: {exc}"
@@ -928,10 +947,24 @@ def _append_falcon_event_bounded(item, *, key=None):
             "FALCON_PAPER_EPOCH_GLOBAL_PAPER_EVENT_WRITE_BLOCKED"
         )
         return False
+    epoch_stream = FALCON_PAPER_EPOCH_CONFIGURED and event_key != FALCON_PAPER_GLOBAL_EVENTS_KEY
+    if epoch_stream:
+        epoch_id = getattr(FALCON_PAPER_EPOCH_CONTEXT, "epoch_id", None)
+        if (
+            not isinstance(epoch_id, str) or not epoch_id.strip()
+            or event_key != f"falcon:paper_epochs:{epoch_id}:events"
+            or not falcon_paper_epoch_modes_are_paper(item)
+            or item.get("paper_epoch_id") != epoch_id
+        ):
+            HEALTH["falcon_paper_epoch_routing_status"] = "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
+            return False
     with events_redis_lock:
         try:
             with redis_lock:
-                raw = bandwidth_redis_get(redis, event_key, caller=__name__)
+                if epoch_stream:
+                    raw = bandwidth_redis_get(redis, event_key, caller=__name__, no_cache=True)
+                else:
+                    raw = bandwidth_redis_get(redis, event_key, caller=__name__)
         except Exception as exc:
             return _fail_falcon_events_persist(
                 "GET_FAILED",
@@ -948,6 +981,15 @@ def _append_falcon_event_bounded(item, *, key=None):
                 key=event_key,
             )
 
+        if epoch_stream and any(
+            not falcon_paper_epoch_modes_are_paper(event)
+            or event.get("paper_epoch_id") != epoch_id
+            for event in data
+        ):
+            HEALTH["falcon_paper_epoch_routing_status"] = "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
+            return _fail_falcon_events_persist(
+                "PARSE_FAILED", "EPOCH_EVENT_IDENTITY_INVALID", key=event_key
+            )
         data.append(item)
         try:
             bounded = _build_falcon_events_payload(
@@ -977,8 +1019,9 @@ def _append_falcon_event_bounded(item, *, key=None):
                     event_key,
                     bounded["serialized"],
                     caller=__name__,
+                    **({"skip_unchanged": False, "cache_ttl_seconds": 0} if epoch_stream else {}),
                 )
-            if write_result in (None, False):
+            if write_result in (None, False) or (epoch_stream and write_result is not True):
                 return _fail_falcon_events_persist(
                     "SET_FAILED",
                     "SET_NOT_ACKNOWLEDGED",
@@ -1014,8 +1057,26 @@ def _falcon_event_mode(item):
     if not isinstance(item, dict):
         return str(FALCON_MODE or "").strip().upper()
     return str(
-        item.get("execution_mode") or item.get("mode") or FALCON_MODE or ""
+        item.get("execution_mode")
+        or item.get("mode")
+        or item.get("registry_mode")
+        or FALCON_MODE
+        or ""
     ).strip().upper()
+
+
+def _falcon_event_declared_modes(item):
+    if not isinstance(item, dict):
+        return []
+    metadata = item.get("metadata")
+    containers = (item, metadata if isinstance(metadata, dict) else {})
+    return [
+        str(value).strip().upper()
+        for container in containers
+        for field in ("mode", "execution_mode", "registry_mode")
+        for value in (container.get(field),)
+        if value is not None and str(value).strip()
+    ]
 
 
 def _falcon_client_order_id_health_update(reservation):
@@ -1148,7 +1209,18 @@ def falcon_prepare_initial_disaster_stop_client_order_id(
 def redis_list_append(key, item, max_len=5000):
     if key in {EVENTS_KEY, FALCON_PAPER_GLOBAL_EVENTS_KEY}:
         if FALCON_PAPER_EPOCH_CONFIGURED:
+            declared_modes = _falcon_event_declared_modes(item)
+            if "PAPER" in declared_modes and not falcon_paper_epoch_modes_are_paper(item):
+                HEALTH["falcon_paper_epoch_routing_status"] = (
+                    "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
+                )
+                return False
             if _falcon_event_mode(item) == "PAPER":
+                if not falcon_paper_epoch_modes_are_paper(item):
+                    HEALTH["falcon_paper_epoch_routing_status"] = (
+                        "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
+                    )
+                    return False
                 epoch_id = getattr(FALCON_PAPER_EPOCH_CONTEXT, "epoch_id", None)
                 if not isinstance(epoch_id, str) or not epoch_id.strip():
                     HEALTH["falcon_paper_epoch_routing_status"] = (
@@ -1161,12 +1233,7 @@ def redis_list_append(key, item, max_len=5000):
                     )
                     return False
                 epoch_events_key = FALCON_PAPER_EPOCH_EVENTS_KEY
-                if (
-                    not isinstance(epoch_events_key, str)
-                    or not epoch_events_key.startswith(
-                        f"falcon:paper_epochs:{epoch_id}:"
-                    )
-                ):
+                if epoch_events_key != f"falcon:paper_epochs:{epoch_id}:events":
                     HEALTH["falcon_paper_epoch_routing_status"] = (
                         "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID"
                     )
@@ -1186,31 +1253,27 @@ def redis_list_append(key, item, max_len=5000):
         validated_item = _falcon_paper_epoch_history_rows(key, [item])
         if validated_item is None or len(validated_item) != 1:
             return False
-    strict_epoch_history = (
-        FALCON_PAPER_EPOCH_CONFIGURED and key in {SIGNALS_KEY, TRADES_KEY}
-    )
+        # Serialize the entire read/validate/append/write with the other
+        # in-process writer of :trades. Never repair a malformed remote value.
+        with manual_close_outcome_projection_lock:
+            try:
+                data = redis_get_json(key, [], strict=True)
+            except Exception:
+                HEALTH["falcon_paper_epoch_routing_status"] = (
+                    "FALCON_PAPER_EPOCH_HISTORY_READ_FAILED"
+                )
+                return False
+            validated_data = _falcon_paper_epoch_history_rows(key, data)
+            if validated_data is None:
+                return False
+            validated_data.append(item)
+            return redis_set_json(key, validated_data[-max_len:])
     try:
-        data = (
-            redis_get_json(key, [], strict=True)
-            if strict_epoch_history
-            else redis_get_json(key, [])
-        )
+        data = redis_get_json(key, [])
     except Exception:
-        if strict_epoch_history:
-            HEALTH["falcon_paper_epoch_routing_status"] = (
-                "FALCON_PAPER_EPOCH_HISTORY_READ_FAILED"
-            )
-            return False
         data = []
     if not isinstance(data, list):
         data = []
-    if (
-        FALCON_PAPER_EPOCH_CONFIGURED
-        and key in {SIGNALS_KEY, TRADES_KEY}
-    ):
-        validated_data = _falcon_paper_epoch_history_rows(key, data)
-        if validated_data is None or len(validated_data) != len(data):
-            return False
     data.append(item)
     if len(data) > max_len:
         data = data[-max_len:]
@@ -1993,10 +2056,7 @@ def falcon_project_manual_close_outcome(outcome):
             not isinstance(epoch_id, str)
             or not epoch_id.strip()
             or row.get("paper_epoch_id") != epoch_id
-            or str(row.get("execution_mode") or row.get("mode") or "")
-            .strip()
-            .upper()
-            != "PAPER"
+            or not falcon_paper_epoch_modes_are_paper(row)
         ):
             HEALTH["falcon_paper_epoch_routing_status"] = (
                 "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
@@ -2011,11 +2071,18 @@ def falcon_project_manual_close_outcome(outcome):
 
     try:
         with manual_close_outcome_projection_lock:
-            warning_before = HEALTH.get("last_warning")
-            raw_trades = redis_get_json(TRADES_KEY, None)
-            warning_after = HEALTH.get("last_warning")
-            if raw_trades is None and warning_after != warning_before and str(warning_after or "").startswith("redis get"):
-                raise RuntimeError("falcon trades read failed")
+            if epoch_id is not None:
+                raw_trades = _falcon_paper_epoch_history_rows(
+                    TRADES_KEY, redis_get_json(TRADES_KEY, [], strict=True)
+                )
+                if raw_trades is None:
+                    raise ValueError("FALCON_PAPER_EPOCH_HISTORY_INVALID")
+            else:
+                warning_before = HEALTH.get("last_warning")
+                raw_trades = redis_get_json(TRADES_KEY, None)
+                warning_after = HEALTH.get("last_warning")
+                if raw_trades is None and warning_after != warning_before and str(warning_after or "").startswith("redis get"):
+                    raise RuntimeError("falcon trades read failed")
             if raw_trades is not None and not isinstance(raw_trades, list):
                 raise ValueError("falcon trades storage invalid")
             trades = list(raw_trades or [])
@@ -2144,16 +2211,15 @@ def _falcon_paper_epoch_history_rows(key, rows):
         row
         for row in rows
         if isinstance(row, dict)
-        and str(row.get("execution_mode") or row.get("mode") or "")
-        .strip()
-        .upper()
-        == "PAPER"
+        and falcon_paper_epoch_modes_are_paper(row)
         and row.get("paper_epoch_id") == epoch_id
     ]
-    HEALTH["falcon_paper_epoch_routing_status"] = (
-        "CONFIGURED" if len(valid) == len(rows)
-        else "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
-    )
+    if len(valid) != len(rows):
+        HEALTH["falcon_paper_epoch_routing_status"] = (
+            "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
+        )
+        return None
+    HEALTH["falcon_paper_epoch_routing_status"] = "CONFIGURED"
     return valid
 
 
@@ -2166,49 +2232,35 @@ def get_events():
 
     # Preserve global non-PAPER incident events while quarantining legacy
     # PAPER history from the new epoch's view.
-    global_nonpaper = [
-        event
-        for event in global_events
-        if isinstance(event, dict)
-        and str(
-            event.get("execution_mode") or event.get("mode") or ""
-        ).strip().upper()
-        not in {"", "PAPER"}
-    ]
+    global_nonpaper = []
+    for event in global_events:
+        declared_modes = _falcon_event_declared_modes(event)
+        if declared_modes and "PAPER" not in declared_modes:
+            global_nonpaper.append(event)
+    status, epoch_events = read_falcon_paper_epoch_events()
+    HEALTH["falcon_paper_epoch_routing_status"] = status
+    return global_nonpaper + (epoch_events or [])
+
+
+def read_falcon_paper_epoch_events():
+    """Return this read's status and rows together, without reading global events."""
     epoch_id = getattr(FALCON_PAPER_EPOCH_CONTEXT, "epoch_id", None)
-    if not isinstance(epoch_id, str) or not epoch_id.strip():
-        HEALTH["falcon_paper_epoch_routing_status"] = (
-            "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID"
-        )
-        return global_nonpaper
+    if not FALCON_PAPER_EPOCH_CONFIGURED or not isinstance(epoch_id, str) or not epoch_id.strip():
+        return "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID", None
     epoch_events_key = FALCON_PAPER_EPOCH_EVENTS_KEY
-    if (
-        not isinstance(epoch_events_key, str)
-        or not epoch_events_key.startswith(f"falcon:paper_epochs:{epoch_id}:")
-    ):
-        HEALTH["falcon_paper_epoch_routing_status"] = (
-            "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID"
-        )
-        return global_nonpaper
-    epoch_events = redis_get_json(epoch_events_key, [])
-    if not isinstance(epoch_events, list):
-        HEALTH["falcon_paper_epoch_routing_status"] = (
-            "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
-        )
-        return global_nonpaper
-    valid_epoch_events = [
-        event
+    if epoch_events_key != f"falcon:paper_epochs:{epoch_id}:events":
+        return "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID", None
+    try:
+        epoch_events = redis_get_json(epoch_events_key, [], strict=True)
+    except Exception:
+        return "FALCON_PAPER_EPOCH_EVENT_READ_FAILED", None
+    if not isinstance(epoch_events, list) or any(
+        not falcon_paper_epoch_modes_are_paper(event)
+        or event.get("paper_epoch_id") != epoch_id
         for event in epoch_events
-        if isinstance(event, dict)
-        and _falcon_event_mode(event) == "PAPER"
-        and event.get("paper_epoch_id") == epoch_id
-    ]
-    HEALTH["falcon_paper_epoch_routing_status"] = (
-        "CONFIGURED"
-        if len(valid_epoch_events) == len(epoch_events)
-        else "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
-    )
-    return global_nonpaper + valid_epoch_events
+    ):
+        return "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID", None
+    return "CONFIGURED", epoch_events
 
 
 def get_last_candles_by_symbol():
@@ -3248,35 +3300,51 @@ def central_can_open_trade(sig, positions=None):
         else None
     )
     try:
-        r = requests.post(
-            CENTRAL_CAN_OPEN_TRADE_URL,
-            json=payload,
-            timeout=8,
-            auth=central_personal_http_auth(CENTRAL_CAN_OPEN_TRADE_URL),
-        )
-        if r.status_code != 200:
-            return {"allowed": False, "decision": "DENY", "reasons": [f"central HTTP {r.status_code}: {r.text[:160]}"]}
-        data = r.json()
-        if not isinstance(data, dict):
-            response_data = {
-                "allowed": False,
-                "decision": "DENY",
-                "status": "FALCON_LIVE_CENTRAL_RISK_INVALID",
-                "reasons": ["Central returned an invalid payload."],
-                "warnings": [],
-            }
-        elif FALCON_MODE == "LIVE" and not isinstance(data.get("allowed"), bool):
-            return {
-                "allowed": False,
-                "decision": "DENY",
-                "status": "FALCON_LIVE_CENTRAL_RISK_INVALID",
-                "reasons": ["Central LIVE decision is missing boolean allowed."],
-                "warnings": [],
-                "central_risk_required": True,
-                "central_risk_verified": False,
-            }
+        dispatcher = globals().get("CENTRAL_CAN_OPEN_TRADE_DISPATCH")
+        if FALCON_MODE in {"PAPER", "VERIFY"} and callable(dispatcher):
+            data = dispatcher(payload)
+            if not isinstance(data, dict) or not isinstance(data.get("allowed"), bool):
+                return {
+                    "allowed": False,
+                    "decision": "DENY",
+                    "status": "FALCON_CENTRAL_RISK_INVALID_IN_PROCESS_RESULT",
+                    "reasons": ["Central in-process risk result is invalid."],
+                    "warnings": [],
+                    "central_risk_required": True,
+                    "central_risk_verified": False,
+                }
+            response_data = dict(data)
+            response_data["dispatch_transport"] = "IN_PROCESS"
         else:
-            response_data = data
+            r = requests.post(
+                CENTRAL_CAN_OPEN_TRADE_URL,
+                json=payload,
+                timeout=8,
+                auth=central_personal_http_auth(CENTRAL_CAN_OPEN_TRADE_URL),
+            )
+            if r.status_code != 200:
+                return {"allowed": False, "decision": "DENY", "reasons": [f"central HTTP {r.status_code}: {r.text[:160]}"]}
+            data = r.json()
+            if not isinstance(data, dict):
+                response_data = {
+                    "allowed": False,
+                    "decision": "DENY",
+                    "status": "FALCON_LIVE_CENTRAL_RISK_INVALID",
+                    "reasons": ["Central returned an invalid payload."],
+                    "warnings": [],
+                }
+            elif FALCON_MODE == "LIVE" and not isinstance(data.get("allowed"), bool):
+                return {
+                    "allowed": False,
+                    "decision": "DENY",
+                    "status": "FALCON_LIVE_CENTRAL_RISK_INVALID",
+                    "reasons": ["Central LIVE decision is missing boolean allowed."],
+                    "warnings": [],
+                    "central_risk_required": True,
+                    "central_risk_verified": False,
+                }
+            else:
+                response_data = data
     except Exception as exc:
         return {"allowed": False, "decision": "DENY", "reasons": [f"central indisponível: {exc}"]}
     if callable(shadow_observer):

@@ -170,6 +170,45 @@ def test_normal_risk_gate_skips_history_when_policies_are_already_active():
     assert result["analytics_ranking_status"] == "HISTORICAL_ANALYTICS_NOT_NEEDED"
 
 
+def test_risk_gate_captures_active_policy_snapshot_once_without_health_reloads():
+    policies = [{"code": "BLOCK_ALL", "payload": {}}]
+
+    class SnapshotManager:
+        def __init__(self):
+            self.reads = 0
+
+        def get_active_policies(self):
+            self.reads += 1
+            return policies
+
+        def build_policy_health(self):
+            raise AssertionError("health would reload policy state multiple times")
+
+    manager = SnapshotManager()
+    namespace = {
+        "static_operational_runtime_enabled": lambda: False,
+        "EXECUTIVE_POLICY_MANAGER_LOADED": True,
+        "EXECUTIVE_POLICY_MANAGER_ERROR": None,
+        "executive_policy_manager": manager,
+        "_executive_decision_snapshot_for_reports": lambda **kwargs: (_ for _ in ()).throw(
+            AssertionError("history fallback is not needed with active policies")
+        ),
+    }
+    _load_functions(
+        {
+            "_static_risk_analytics_gate_payload",
+            "_ensure_executive_policy_manager_synced_for_risk",
+        },
+        namespace,
+    )
+
+    result = namespace["_ensure_executive_policy_manager_synced_for_risk"]()
+
+    assert manager.reads == 1
+    assert result["_active_policies_internal"] is policies
+    assert result["active_codes"] == ["BLOCK_ALL"]
+
+
 def test_can_open_trade_exposes_static_risk_gate_without_direct_historical_ranking():
     source = (ROOT / "main.py").read_text(encoding="utf-8")
     original_start = source.index("def can_open_trade_decision(payload: dict):")

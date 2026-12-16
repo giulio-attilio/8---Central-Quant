@@ -37,6 +37,15 @@ def _activate_fixture_manifest(epoch_dir: Path) -> None:
     manifest = json.loads(manifest_text)
     prior_digest = hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()
     cutoff_ms = _FIXTURE_ACTIVATION_CUTOFF_MS
+    redis_namespace_audit = {
+        "version": epoch_registry.REDIS_NAMESPACE_AUDIT_VERSION,
+        "epoch_id": manifest["epoch_id"],
+        "key_prefix": f"falcon:paper_epochs:{manifest['epoch_id']}:",
+        "status": "EMPTY",
+        "key_count": 0,
+        "scan_calls": 1,
+        "completed_at_utc": _FIXTURE_ACTIVATED_AT,
+    }
     manifest["status"] = "ACTIVE"
     manifest["signal_candle_cutoff_ms"] = cutoff_ms
     manifest["activation"] = {
@@ -44,6 +53,7 @@ def _activate_fixture_manifest(epoch_dir: Path) -> None:
         "activated_at_utc": _FIXTURE_ACTIVATED_AT,
         "pre_activation_manifest_sha256": prior_digest,
         "signal_candle_cutoff_ms": cutoff_ms,
+        "redis_namespace_audit": redis_namespace_audit,
         "epoch_id_confirmation": manifest["epoch_id"],
         "source_commit_confirmation": manifest["source_commit"],
     }
@@ -56,6 +66,7 @@ def _activate_fixture_manifest(epoch_dir: Path) -> None:
             "pre_activation_manifest_sha256": prior_digest,
             "activated_at_utc": _FIXTURE_ACTIVATED_AT,
             "signal_candle_cutoff_ms": cutoff_ms,
+            "redis_namespace_audit": redis_namespace_audit,
             "epoch_id_confirmation": manifest["epoch_id"],
             "source_commit_confirmation": manifest["source_commit"],
         }),
@@ -168,6 +179,10 @@ def test_registry_missing_fails_closed_without_legacy_fallback(tmp_path):
     [
         {"open_trades": {"legacy-id": {"bot": "FALCON"}}, "closed_trades": []},
         {"open_trades": {}, "closed_trades": [{"bot": "FALCON"}]},
+        {},
+        {"open_trades": {}},
+        {"closed_trades": []},
+        {"open_trades": {}, "closed_trades": {}},
     ],
 )
 def test_initial_staging_validation_rejects_any_existing_trade_history(
@@ -398,6 +413,85 @@ def test_active_context_requires_explicit_active_manifest_and_resolves_isolated_
     assert (tmp_path / epoch_registry.LEGACY_LATCH_FILENAME).read_bytes() == latch_before
 
 
+@pytest.mark.parametrize("artifact", ["manifest", "receipt"])
+def test_active_context_rejects_v1_activation_artifacts_without_mutation(
+    tmp_path, artifact
+):
+    epoch_id = f"epoch-v1-{artifact}"
+    epoch_dir = _write_prepared_epoch(tmp_path, epoch_id)
+    _activate_fixture_manifest(epoch_dir)
+    manifest_path = epoch_dir / epoch_registry.MANIFEST_FILENAME
+    receipt_path = epoch_dir / epoch_registry.ACTIVATION_RECEIPT_FILENAME
+    target_path = manifest_path if artifact == "manifest" else receipt_path
+    target = json.loads(target_path.read_text(encoding="utf-8"))
+    if artifact == "manifest":
+        target["activation"]["version"] = "FALCON_PAPER_EPOCH_ACTIVATION_V1"
+    else:
+        target["version"] = "FALCON_PAPER_EPOCH_ACTIVATION_V1"
+    target_path.write_text(json.dumps(target), encoding="utf-8")
+
+    artifacts_before = {
+        path.name: path.read_bytes()
+        for path in (
+            manifest_path,
+            receipt_path,
+            epoch_dir / epoch_registry.ACTIVATION_ATTEMPT_FILENAME,
+            epoch_dir / epoch_registry.REGISTRY_FILENAME,
+            tmp_path / epoch_registry.LEGACY_LATCH_FILENAME,
+        )
+    }
+
+    with pytest.raises(ValueError, match="ACTIVATION_RECEIPT_INVALID"):
+        epoch_registry.load_active_falcon_paper_epoch_context(
+            epoch_id,
+            expected_source_commit=EXPECTED_COMMIT,
+            data_root=tmp_path,
+        )
+
+    assert {
+        path.name: path.read_bytes()
+        for path in (
+            manifest_path,
+            receipt_path,
+            epoch_dir / epoch_registry.ACTIVATION_ATTEMPT_FILENAME,
+            epoch_dir / epoch_registry.REGISTRY_FILENAME,
+            tmp_path / epoch_registry.LEGACY_LATCH_FILENAME,
+        )
+    } == artifacts_before
+
+
+@pytest.mark.parametrize("key_count", [False, True, 0.0, "0", None, 1])
+def test_redis_namespace_audit_rejects_non_exact_zero_key_count(key_count):
+    audit = {
+        "version": epoch_registry.REDIS_NAMESPACE_AUDIT_VERSION,
+        "epoch_id": "epoch-audit-type",
+        "key_prefix": "falcon:paper_epochs:epoch-audit-type:",
+        "status": "EMPTY",
+        "key_count": key_count,
+        "scan_calls": 1,
+        "completed_at_utc": _FIXTURE_ACTIVATED_AT,
+    }
+
+    with pytest.raises(ValueError, match="REDIS_NAMESPACE_AUDIT_INVALID"):
+        epoch_registry._validate_redis_namespace_audit(audit, "epoch-audit-type")
+
+
+@pytest.mark.parametrize("scan_calls", [0, 65, 1000])
+def test_redis_namespace_audit_rejects_scan_count_outside_budget(scan_calls):
+    audit = {
+        "version": epoch_registry.REDIS_NAMESPACE_AUDIT_VERSION,
+        "epoch_id": "epoch-audit-budget",
+        "key_prefix": "falcon:paper_epochs:epoch-audit-budget:",
+        "status": "EMPTY",
+        "key_count": 0,
+        "scan_calls": scan_calls,
+        "completed_at_utc": _FIXTURE_ACTIVATED_AT,
+    }
+
+    with pytest.raises(ValueError, match="REDIS_NAMESPACE_AUDIT_INVALID"):
+        epoch_registry._validate_redis_namespace_audit(audit, "epoch-audit-budget")
+
+
 def test_active_context_rejects_interrupted_activation_attempt(tmp_path):
     epoch_id = "epoch-interrupted-attempt"
     epoch_dir = _write_prepared_epoch(tmp_path, epoch_id)
@@ -419,6 +513,11 @@ def test_active_context_rejects_uncleared_global_activation_guard(tmp_path):
     epoch_id = "epoch-global-activation-guard"
     epoch_dir = _write_prepared_epoch(tmp_path, epoch_id)
     _activate_fixture_manifest(epoch_dir)
+    with pytest.raises(ValueError, match="ACTIVATION_GUARD_MISSING"):
+        epoch_registry.load_active_falcon_paper_epoch_context(
+            epoch_id, expected_source_commit=EXPECTED_COMMIT,
+            data_root=tmp_path, _allow_activation_guarded_state=True,
+        )
     guard = tmp_path / epoch_registry.EPOCHS_DIRECTORY / (
         epoch_registry.GLOBAL_ACTIVATION_GUARD_FILENAME
     )
@@ -513,6 +612,7 @@ def test_falcon_runtime_epoch_key_map_routes_only_declared_paper_keys():
     )
     module = ast.Module(body=[function], type_ignores=[])
     namespace = {
+        "EPOCH_REDIS_KEYS": epoch_registry.EPOCH_REDIS_KEYS,
         "POSITIONS_KEY": "falcon:positions",
         "SIGNALS_KEY": "falcon:signals",
         "TRADES_KEY": "falcon:trades",
@@ -530,9 +630,18 @@ def test_falcon_runtime_epoch_key_map_routes_only_declared_paper_keys():
     }
     exec(compile(module, str(source_path), "exec"), namespace)
 
-    mapped = namespace["_falcon_paper_epoch_redis_key_map"](
-        SimpleNamespace(redis_key=lambda key: f"falcon:paper_epochs:epoch-test:{key}")
-    )
+    make_map = namespace["_falcon_paper_epoch_redis_key_map"]
+    prefix = "falcon:paper_epochs:epoch-test:"
+    mapped = make_map(SimpleNamespace(
+        epoch_id="epoch-test",
+        redis_key=lambda key: prefix + epoch_registry.EPOCH_REDIS_KEYS[key],
+    ))
+    for wrong_key in ("falcon:paper_epochs:foreign:events", prefix + "signals"):
+        with pytest.raises(ValueError, match="REDIS_NAMESPACE_INVALID"):
+            make_map(SimpleNamespace(
+                epoch_id="epoch-test",
+                redis_key=lambda key: wrong_key if key == "falcon:events" else mapped[key],
+            ))
 
     assert set(mapped) == {
         "falcon:positions",
