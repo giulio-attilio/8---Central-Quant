@@ -38,6 +38,7 @@ from falcon_paper_epoch_registry import (
     EPOCH_ID_ENV as FALCON_PAPER_EPOCH_ID_ENV,
     EPOCH_SOURCE_COMMIT_ENV as FALCON_PAPER_EPOCH_SOURCE_COMMIT_ENV,
     falcon_paper_epoch_modes_are_paper,
+    falcon_paper_epoch_stop_is_consistent,
     load_configured_active_falcon_paper_epoch_context,
 )
 
@@ -407,6 +408,7 @@ def _paper_state_shape_is_valid(
             str(position.get("bot") or "").strip().upper() != "FALCON"
             or not _paper_epoch_position_modes_are_consistent(position)
             or position.get("paper_epoch_id") != epoch_id
+            or not falcon_paper_epoch_stop_is_consistent(position)
         ):
             return False
         key = position.get("idempotency_key")

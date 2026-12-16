@@ -13,6 +13,7 @@ from __future__ import annotations
 import importlib.util
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -215,6 +216,37 @@ def falcon_paper_epoch_modes_are_paper(record: object) -> bool:
         if value is not None and str(value).strip()
     ]
     return bool(declared_modes) and all(mode == "PAPER" for mode in declared_modes)
+
+
+def falcon_paper_epoch_stop_is_consistent(position: object) -> bool:
+    """Check the persisted stop against the allowed PAPER lifecycle stages."""
+    if not isinstance(position, dict):
+        return False
+    side = position.get("side")
+    if side not in ("LONG", "SHORT"):
+        return False
+    entry, initial, current = (
+        position.get(key) for key in ("entry", "sl_initial", "sl_current")
+    )
+    for value in (entry, initial, current):
+        if type(value) not in (int, float) or value <= 0:
+            return False
+        try:
+            if not math.isfinite(value):
+                return False
+        except OverflowError:
+            return False
+    if (initial >= entry if side == "LONG" else initial <= entry):
+        return False
+    breakeven = position.get("breakeven", False)
+    trailing = position.get("trailing_active", False)
+    if type(breakeven) is not bool or type(trailing) is not bool:
+        return False
+    if not breakeven:
+        return not trailing and current == initial
+    if not trailing:
+        return current == entry
+    return current > entry if side == "LONG" else current < entry
 
 
 def _validate_legacy_latch(root: Path, manifest: dict) -> None:
@@ -621,6 +653,7 @@ def load_configured_active_falcon_paper_epoch_context(
 
 __all__ = [
     "falcon_paper_epoch_modes_are_paper",
+    "falcon_paper_epoch_stop_is_consistent",
     "MANIFEST_FILENAME",
     "MANIFEST_VERSION",
     "PERSISTENCE_LATCH_VERSION",

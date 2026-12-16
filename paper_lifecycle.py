@@ -37,6 +37,7 @@ from paper_state_storage import (
 )
 from falcon_paper_epoch_registry import (
     falcon_paper_epoch_modes_are_paper,
+    falcon_paper_epoch_stop_is_consistent,
     load_configured_active_falcon_paper_epoch_context,
 )
 
@@ -929,6 +930,17 @@ def _update_paper_position_price_locked(
                 "generated_at": _now_br(),
                 "version": VERSION,
             }
+        # Validate the exact rows being updated, including the manual path
+        # which does not run the epoch manager's admission check.
+        if not all(falcon_paper_epoch_stop_is_consistent(row) for row in epoch_positions):
+            return {
+                "ok": False,
+                "status": "PAPER_STATE_FILES_INVALID",
+                "generated_at": _now_br(),
+                "version": VERSION,
+                "updated_count": 0,
+                "events_count": 0,
+            }
 
     legacy_targets = [
         position
@@ -1123,6 +1135,10 @@ def _update_paper_position_price_locked(
             if improved:
                 pos["sl_current"] = proposed_trailing_stop
                 pos["trailing_active"] = True
+                # Reconciliation requires the first trailing transition even
+                # when the same sample immediately closes the position.
+                # Subsequent tightenings are suppressed by the outbox below.
+                event_names.append("PAPER_TRAILING_STOP_SET")
                 if _hit_stop(pos, price):
                     # A newly tightened simulated stop can already be beyond
                     # the observed mark (for example after a price gap). Close
@@ -1136,8 +1152,6 @@ def _update_paper_position_price_locked(
                     pos["pnl_pct"] = _pnl_pct(pos, price)
                     pos["r_result"] = _r_result(pos, price)
                     event_names.append("PAPER_TRADE_CLOSED")
-                else:
-                    event_names.append("PAPER_TRAILING_STOP_SET")
 
         if not event_names:
             event_names.append("PAPER_PRICE_UPDATED")

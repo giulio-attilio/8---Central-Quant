@@ -213,6 +213,17 @@ def test_epoch_mark_to_market_updates_snapshot_without_unbounded_log_events(
         "sl_current": 90.0,
         "tp50": 120.0,
     }
+    # Epoch state uses the executor's canonical entry, never a legacy
+    # entry_price alias. An ambiguous row must not be updated in place.
+    positions_path.write_text(json.dumps([position]), encoding="utf-8")
+    original = positions_path.read_bytes()
+    denied = paper_lifecycle.update_paper_position_price(trade_id="PAPER-1", price=101.0)
+    assert denied["ok"] is False
+    assert denied["status"] == "PAPER_STATE_FILES_INVALID"
+    assert positions_path.read_bytes() == original
+    assert log_path.read_bytes() == b""
+
+    position["entry"] = position.pop("entry_price")
     positions_path.write_text(json.dumps([position]), encoding="utf-8")
 
     for price in (101.0, 102.0, 103.0, 104.0, 105.0):
