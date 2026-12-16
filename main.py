@@ -3519,9 +3519,9 @@ def central_trade_registry_snapshot(include_trades=True):
 
     try:
         if epoch_selected:
-            # An epoch view may inspect the shared Registry but must not invoke
-            # load_registry(), which can initialize or migrate that file.
-            reader = getattr(central_trade_registry, "load_registry_read_only", None)
+            # Normalization invents registry_mode from source text and discards
+            # malformed metadata. Quarantine must use only explicit evidence.
+            reader = getattr(central_trade_registry, "load_registry_raw_read_only", None)
             if not callable(reader):
                 raise RuntimeError("CENTRAL_TRADE_REGISTRY_READ_ONLY_UNAVAILABLE")
             registry = reader()
@@ -3668,12 +3668,17 @@ def _is_unbound_falcon_paper_trade(trade):
         trade.get("bot") or "UNKNOWN"
     ) != "FALCON":
         return False
-    metadata = trade.get("metadata") if isinstance(trade.get("metadata"), dict) else {}
-    epoch_id = trade.get("paper_epoch_id") or metadata.get("paper_epoch_id")
-    return (
-        _falcon_paper_epoch_modes_are_paper(trade)
-        and not str(epoch_id or "").strip()
+    metadata = trade.get("metadata", {})
+    if not isinstance(metadata, dict) or not _falcon_paper_epoch_modes_are_paper(trade):
+        return False
+    if any(row.get("paper_epoch_id") not in (None, "") for row in (trade, metadata)):
+        return False
+    # Never hide possible broker exposure on the strength of a PAPER label.
+    # Use Falcon's own pure detector, never load the bot from a read path.
+    detector = getattr(
+        LOADED_BOTS.get("FALCON"), "falcon_position_has_live_order_evidence", None
     )
+    return callable(detector) and detector(trade) is False and detector(metadata) is False
 
 
 def _central_trade_registry_scope_metadata():
@@ -3782,9 +3787,7 @@ def get_open_positions_central(*, include_epoch_open_count=False):
     # A epoch Falcon é uma autoridade independente. Nunca misture suas
     # posições com linhas Falcon históricas do Registry compartilhado.
     epoch_selected = _falcon_paper_epoch_selected()
-    epoch_positions = (
-        _falcon_paper_epoch_open_positions() if epoch_selected else []
-    )
+    epoch_positions = _falcon_paper_epoch_open_positions() if epoch_selected else []
 
     def without_legacy_falcon(rows):
         rows = rows.values() if isinstance(rows, dict) else rows
@@ -3798,18 +3801,14 @@ def get_open_positions_central(*, include_epoch_open_count=False):
             )
         ]
 
-    def with_epoch(rows):
-        return without_legacy_falcon(rows) + epoch_positions
-
     def scoped_result(rows):
         return (rows, len(epoch_positions)) if include_epoch_open_count else rows
 
     if epoch_selected:
-        # Epoch reads must not enter Registry APIs that may initialize or
-        # migrate the shared legacy file. If the shared snapshot is unavailable
-        # or malformed, do not fall through to an apparently flat exposure.
+        # Same raw evidence as central_trade_registry_snapshot: no inferred
+        # PAPER modes, mutating reads or flat exposure on read failure.
         reader = (
-            getattr(central_trade_registry, "load_registry_read_only", None)
+            getattr(central_trade_registry, "load_registry_raw_read_only", None)
             if central_trade_registry is not None
             else None
         )
@@ -3828,22 +3827,23 @@ def get_open_positions_central(*, include_epoch_open_count=False):
         if any(not isinstance(row, dict) for row in trades):
             raise RuntimeError("CENTRAL_TRADE_REGISTRY_OPEN_TRADE_INVALID")
 
-        trades = with_epoch(trades)
+        # Never let epoch positions suppress the other bots' independent fallback.
+        trades = without_legacy_falcon(trades)
         if trades:
-            return scoped_result(trades)
+            return scoped_result(trades + epoch_positions)
 
-        # A valid empty shared snapshot may still need module-level fallback
-        # for non-Falcon bots. Skip central_trade_registry_snapshot here: it
-        # uses the mutating load_registry() path.
+        # An open epoch position says nothing about the other bots when
+        # the shared snapshot is empty. Never load legacy Falcon positions.
         positions = list(epoch_positions)
         for key, module in LOADED_BOTS.items():
             if normalize_registry_bot(key) == "FALCON":
                 continue
-            for position in get_open_positions_from_module(module, key=key):
-                if isinstance(position, dict):
-                    position = dict(position)
-                    position.setdefault("bot", key)
-                    positions.append(position)
+            for position in get_open_positions_from_module(
+                module, key=key, raise_on_error=True
+            ):
+                if normalize_registry_bot(position.get("bot", key)) != normalize_registry_bot(key):
+                    raise RuntimeError("CENTRAL_MODULE_POSITION_OWNERSHIP_INVALID")
+                positions.append({"bot": key, **position})
         return scoped_result(positions)
 
     # 1) Fonte oficial: Registry legado para os demais bots, epoch isolada
@@ -3860,7 +3860,7 @@ def get_open_positions_central(*, include_epoch_open_count=False):
             else:
                 trades = []
 
-            trades = with_epoch(trades)
+            trades = without_legacy_falcon(trades)
 
             if trades:
                 return scoped_result(trades)
@@ -3877,7 +3877,7 @@ def get_open_positions_central(*, include_epoch_open_count=False):
         elif not isinstance(trades, list):
             trades = []
 
-        trades = with_epoch(trades)
+        trades = without_legacy_falcon(trades)
 
         if trades:
             return scoped_result(trades)

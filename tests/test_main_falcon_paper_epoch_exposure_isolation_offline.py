@@ -4,13 +4,21 @@ import ast
 import copy
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 from flask import Flask, request
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "main.py"
 TREE = ast.parse(SOURCE.read_text(encoding="utf-8"))
+FALCON_SOURCE = ROOT / "bots" / "falcon.py"
+EVIDENCE = next(
+    node for node in ast.parse(FALCON_SOURCE.read_text(encoding="utf-8")).body
+    if isinstance(node, ast.FunctionDef)
+    and node.name == "falcon_position_has_live_order_evidence"
+)
 
 
 class _Registry:
@@ -27,7 +35,7 @@ class _Registry:
             raise self.error
         return {"open_trades": copy.deepcopy(self.rows)}
 
-    def load_registry_read_only(self):
+    def load_registry_raw_read_only(self):
         self.read_only_calls += 1
         if self.read_only_error:
             raise self.read_only_error
@@ -56,6 +64,8 @@ def _position(*, bot, trade_id, epoch_id=None, mode=None):
 
 
 def _namespace(*, epoch=False, registry=None, snapshot=None, state=None):
+    evidence = {}
+    exec(compile(ast.Module(body=[EVIDENCE], type_ignores=[]), str(FALCON_SOURCE), "exec"), evidence)
     environ = {}
     if epoch:
         environ.update({
@@ -68,16 +78,18 @@ def _namespace(*, epoch=False, registry=None, snapshot=None, state=None):
         "central_trade_registry_snapshot": lambda **_kwargs: copy.deepcopy(
             snapshot or {"open_trades": []}
         ),
-        "LOADED_BOTS": {},
-        "get_open_positions_from_module": lambda *_args, **_kwargs: [],
+        "LOADED_BOTS": {"FALCON": SimpleNamespace(
+            falcon_position_has_live_order_evidence=evidence[EVIDENCE.name]
+        )},
         "get_falcon_paper_epoch_state": lambda: copy.deepcopy(state),
         "paper_integrated_health": lambda: {},
-        "normalize_registry_bot": lambda value: str(value or "").upper().strip(),
         "normalize_registry_symbol": lambda value: str(value or "").upper().strip(),
         "TRADE_REGISTRY_IMPORT_ERROR": None,
         "memory_profile_step": lambda *_args: None,
     }
     selected_names = {
+        "normalize_registry_bot",
+        "get_open_positions_from_module",
         "_falcon_paper_epoch_selected",
         "_falcon_paper_epoch_modes_are_paper",
         "_is_unbound_falcon_paper_trade",
@@ -279,6 +291,74 @@ def test_epoch_exposure_does_not_quarantine_conflicting_mode_fields():
     assert snapshot["falcon_paper_legacy_quarantined_open_count"] == 0
 
 
+@pytest.mark.parametrize("fields", [
+    {"execution_sent": True},
+    {"entry_sent": None},
+    {"entry_order_snapshot": {}},
+    {"metadata": {"order_id": "fixture"}},
+    {"metadata": {"live_order": {"info": {"orderId": "fixture"}}}},
+    {"metadata": {"terminal_stop_emergency_sent": False}},
+    {"metadata": "unreadable"},
+])
+def test_epoch_preserves_contradictory_paper_rows_in_shared_exposure(fields):
+    paper = _position(bot="FALCON", trade_id="paper", mode="PAPER")
+    paper["execution_sent"] = False
+    ambiguous = {**paper, "trade_id": "review", **fields}
+    registry = _Registry([paper, ambiguous])
+    ns = _namespace(epoch=True, registry=registry, state=_epoch_state([]))
+    assert ns["get_open_positions_central"]() == [ambiguous]
+    snapshot = ns["central_trade_registry_snapshot"](include_trades=False)
+    assert snapshot["falcon_paper_legacy_quarantined_open_count"] == 1
+    assert ns["_falcon_paper_epoch_open_positions"]() == []
+    assert registry.load_calls == 0
+
+
+def test_epoch_does_not_hide_registry_rows_if_falcon_detector_unavailable():
+    paper = _position(bot="FALCON", trade_id="paper", mode="PAPER")
+    ns = _namespace(epoch=True, registry=_Registry([paper]), state=_epoch_state([]))
+    ns["LOADED_BOTS"].clear()
+    assert ns["get_open_positions_central"]() == [paper]
+    assert ns["central_trade_registry_snapshot"]()["falcon_paper_legacy_quarantined_open_count"] == 0
+
+
+def test_epoch_position_does_not_disable_other_bots_empty_registry_fallback():
+    active = _position(bot="FALCON", trade_id="active", epoch_id="paper-20261210-a")
+    other = _position(bot="DONKEY H4", trade_id="other")
+    ns = _namespace(epoch=True, registry=_Registry(), state=_epoch_state([active]))
+    ns["LOADED_BOTS"]["DONKEY"] = SimpleNamespace(carregar_posicoes=lambda: [other])
+    rows, count = ns["get_open_positions_central"](include_epoch_open_count=True)
+    assert count == 1
+    assert rows == [active, other]
+
+
+@pytest.mark.parametrize("items", [
+    None,
+    ["invalid"],
+    [_position(bot="FALCON STRIKE", trade_id="wrong", mode="PAPER")],
+])
+def test_epoch_nonfalcon_fallback_rejects_unreadable_or_wrong_owner(items):
+    ns = _namespace(epoch=True, registry=_Registry(), state=_epoch_state([]))
+    ns["LOADED_BOTS"]["TURTLE"] = SimpleNamespace(get_positions=lambda: items)
+    with pytest.raises((RuntimeError, TypeError)):
+        ns["get_open_positions_central"]()
+    snapshot = ns["central_exposure_snapshot"]()
+    assert snapshot["ok"] is False
+    assert snapshot["total_positions_open"] is None
+    payload, status = ns["central_positions_route"]()
+    assert status == 503 and payload["positions"] is None and payload["count"] is None
+
+
+def test_epoch_module_read_exception_is_not_a_flat_portfolio():
+    def unavailable():
+        raise OSError("sensitive test detail")
+
+    ns = _namespace(epoch=True, registry=_Registry(), state=_epoch_state([]))
+    ns["LOADED_BOTS"]["TURTLE"] = SimpleNamespace(get_positions=unavailable)
+    payload, status = ns["central_positions_route"]()
+    assert status == 503 and payload["error_type"] == "OSError"
+    assert payload["count"] is None and "sensitive test detail" not in str(payload)
+
+
 def test_epoch_registry_snapshot_is_read_only_and_counts_only_proven_legacy_paper():
     registry = _Registry([
         _position(bot="FALCON", trade_id="legacy-paper", mode="PAPER"),
@@ -324,7 +404,7 @@ def test_epoch_registry_snapshot_fails_closed_on_unhealthy_or_malformed_read_onl
     )
     for payload in invalid_payloads:
         registry = _Registry()
-        registry.load_registry_read_only = lambda payload=payload: copy.deepcopy(payload)
+        registry.load_registry_raw_read_only = lambda payload=payload: copy.deepcopy(payload)
         namespace = _namespace(epoch=True, registry=registry)
 
         snapshot = namespace["central_trade_registry_snapshot"](

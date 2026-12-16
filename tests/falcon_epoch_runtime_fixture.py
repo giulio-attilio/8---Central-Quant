@@ -247,6 +247,54 @@ def race_cycle(bot, phase, ctx, signal, read):
         return first
 
 
+def check_central_exposure(main, client, auth, state, root, phase):
+    """The shared exposure view must not hide order evidence or import it into the epoch."""
+    path = "/central/positions"
+    assert client.get(path).status_code == 401
+    legacy = dict(bot="FALCON", trade_id="legacy", mode="PAPER", symbol="ETHUSDT",
+                  side="LONG", status="OPEN", execution_sent=False)
+    review = dict(legacy, trade_id="review", metadata={"order_id": "fixture"})
+    shared = {"ok": True, "open_trades": [legacy, review], "closed_trades": []}
+    registry = main.central_trade_registry
+    inferred = dict(legacy, trade_id="inferred", source="paper_log")
+    del inferred["mode"]
+    malformed = dict(legacy, trade_id="malformed", metadata="unreadable")
+    fixture = root / f"exposure-{phase}.json"
+    stored = {"open_trades": {r["trade_id"]: r for r in (legacy, inferred, malformed, review)},
+              "closed_trades": [], "ok": True}
+    with fixture.open("x", encoding="utf-8") as handle:
+        json.dump(stored, handle)
+    original = fixture.read_bytes(), fixture.stat().st_mtime_ns
+    with patch.object(registry, "TRADE_REGISTRY_FILE", str(fixture)), patch.object(
+        registry, "load_registry", side_effect=AssertionError("unexpected mutating read")
+    ) as mutating:
+        response = client.get(path, auth=auth)
+        assert response.status_code == 200
+        assert [r["trade_id"] for r in response.get_json()["positions"]] == [
+            "inferred", "malformed", "review", *(row["trade_id"] for row in state["open_positions"])
+        ]
+        assert main.central_trade_registry_snapshot(
+            include_trades=False
+        )["falcon_paper_legacy_quarantined_open_count"] == 1
+        mutating.assert_not_called()
+    assert original == (fixture.read_bytes(), fixture.stat().st_mtime_ns)
+    with patch.object(registry, "load_registry_raw_read_only", return_value=shared) as reader, patch.object(
+        registry, "load_registry", side_effect=AssertionError("unexpected mutating read")
+    ) as mutating:
+        response = client.get(path, auth=auth)
+        assert response.status_code == 200, response.status_code
+        data = response.get_json()
+        assert data["falcon_paper_epoch_included"] and data["count"] == len(state["open_positions"]) + 1
+        assert data["positions"] == [review, *state["open_positions"]]
+        assert main.central_trade_registry_snapshot(
+            include_trades=False
+        )["falcon_paper_legacy_quarantined_open_count"] == 1
+        reader.return_value = {"ok": False}
+        unavailable = client.get(path, auth=auth)
+        assert unavailable.status_code == 503 and unavailable.get_json()["count"] is None
+        mutating.assert_not_called()
+
+
 def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=False):
     import socket
     assert socket.create_connection.__name__ == "forbidden"
@@ -421,6 +469,9 @@ def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=Fals
             assert notify.call_count == int(phase == "open")
         state = read("falcon_epoch/state")
         events = read("falcon_epoch/events")
+        if scanner:
+            check_central_exposure(main, client, auth, state, root, phase)
+            assert read("falcon_epoch/state")["positions"] == state["positions"]
         assert state["count"] == 1 and len(state["open_positions"]) == int(phase == "open")
         position, = state["positions"]
         assert position["simulated_fill"]["filled_quantity"] == 0.1
