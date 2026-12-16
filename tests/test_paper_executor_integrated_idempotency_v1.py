@@ -124,6 +124,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             source_commit="a" * 40,
             legacy_latch_sha256="b" * 64,
             legacy_history_status="QUARANTINED_UNRECONCILED",
+            signal_candle_cutoff_ms=1_700_000_000_000,
             state_path=lambda name: paths[name],
         ), paths
 
@@ -415,25 +416,50 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         self.assertEqual(self.seen_file.read_bytes(), seen_before)
         self.assertFalse(self.log_file.exists())
 
+    @staticmethod
+    def _epoch_plan(context, *, ny_date="2026-12-08", short=False, stop=95.0):
+        ts = context.signal_candle_cutoff_ms + 900_000
+        signal = attach_falcon_signal_identity(
+            dict(bot="FALCON", symbol="BTCUSDT", side="SHORT" if short else "LONG",
+                 setup="FALCON15", timeframe="15m", ny_date=ny_date, signal_ts=ts,
+                 entry=100.0, stop=105.0 if short else stop, tp50=90.0 if short else 110.0,
+                 risk_pct=1.0, execution_mode="PAPER"),
+            birth_facts=dict(closed_candle_ts=ts, closed_candle_close=100.0,
+                             closed_candle_high=101.0, closed_candle_low=99.0,
+                             orb_range_high=105.0 if short else 99.0,
+                             orb_range_low=101.0 if short else stop, orb_range_minutes=15,
+                             orb_range_start_ny="09:30", orb_range_end_ny="09:45"),
+        )
+        return build_falcon_paper_epoch_plan(
+            signal, paper_epoch_id=context.epoch_id,
+            signal_candle_cutoff_ms=context.signal_candle_cutoff_ms,
+        )
+
+    def _install_ready_manager(self):
+        heartbeat = {
+            "falcon_paper_epoch_manager_ready": True,
+            "falcon_paper_epoch_runtime_integration_ready": True,
+            "falcon_paper_epoch_manager_cycle_completed_monotonic": paper_executor.time.monotonic(),
+            "falcon_paper_epoch_manager_cycle_max_age_seconds": 60.0,
+        }
+        runtime = SimpleNamespace(LOADED_BOTS={"FALCON": SimpleNamespace(HEALTH=heartbeat)})
+        module = mock.patch.dict(sys.modules, {"main": runtime})
+        module.start()
+        self.addCleanup(module.stop)
+        return heartbeat
+
     def test_falcon_epoch_executor_isolates_files_and_idempotency(self):
         self._initialize_state()
         legacy_positions_before = self.positions_file.read_bytes()
         legacy_seen_before = self.seen_file.read_bytes()
         context, paths = self._epoch_context("epoch-local-test")
+        self._install_ready_manager()
+        paths["reconciliation_latch"].write_text(
+            json.dumps(self._epoch_latch_payload(context)), encoding="utf-8"
+        )
         paths["paper_positions"].write_text("[]", encoding="utf-8")
         paths["paper_seen"].write_text("{}", encoding="utf-8")
-        plan = self._plan(
-            "FALCON-PAPER-EPOCH:epoch-local-test:epoch-route-signal"
-        )
-        plan["payload"].update(
-            {
-                "bot": "FALCON",
-                "ny_date": "2026-12-08",
-                "signal_id": "epoch-route-signal",
-                "paper_epoch_id": "epoch-local-test",
-                "execution_mode": "PAPER",
-            }
-        )
+        plan = self._epoch_plan(context)
 
         with mock.patch.dict(
             paper_executor.os.environ,
@@ -489,6 +515,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         )
 
     def test_falcon_epoch_entry_audit_write_failure_blocks_retry_and_health(self):
+        self._install_ready_manager()
         context, paths = self._configure_epoch_fixture("epoch-entry-log-failure")
         paths["paper_positions"].write_text("[]\n", encoding="utf-8")
         paths["paper_seen"].write_text("{}\n", encoding="utf-8")
@@ -505,18 +532,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        plan = self._plan(
-            f"FALCON-PAPER-EPOCH:{context.epoch_id}:audit-write-failure"
-        )
-        plan["payload"].update(
-            {
-                "bot": "FALCON",
-                "ny_date": "2026-12-12",
-                "signal_id": "audit-write-failure",
-                "paper_epoch_id": context.epoch_id,
-                "execution_mode": "PAPER",
-            }
-        )
+        plan = self._epoch_plan(context, ny_date="2026-12-12")
         append_jsonl = paper_executor._append_jsonl
 
         def fail_open_event(path, payload):
@@ -557,6 +573,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         )
 
     def test_falcon_epoch_admission_and_entry_do_not_require_legacy_state_files(self):
+        self._install_ready_manager()
         context, paths = self._configure_epoch_fixture("epoch-without-legacy-state")
         paths["paper_positions"].write_text("[]", encoding="utf-8")
         paths["paper_seen"].write_text("{}", encoding="utf-8")
@@ -573,18 +590,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        plan = self._plan(
-            "FALCON-PAPER-EPOCH:epoch-without-legacy-state:signal-1"
-        )
-        plan["payload"].update(
-            {
-                "bot": "FALCON",
-                "ny_date": "2026-12-12",
-                "signal_id": "signal-1",
-                "paper_epoch_id": context.epoch_id,
-                "execution_mode": "PAPER",
-            }
-        )
+        plan = self._epoch_plan(context, ny_date="2026-12-12")
 
         with mock.patch.object(
             paper_executor,
@@ -631,20 +637,13 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         legacy_positions_before = self.positions_file.read_bytes()
         legacy_seen_before = self.seen_file.read_bytes()
         context, paths = self._epoch_context("epoch-concurrent-local-test")
+        self._install_ready_manager()
+        paths["reconciliation_latch"].write_text(
+            json.dumps(self._epoch_latch_payload(context)), encoding="utf-8"
+        )
         paths["paper_positions"].write_text("[]", encoding="utf-8")
         paths["paper_seen"].write_text("{}", encoding="utf-8")
-        plan = self._plan(
-            "FALCON-PAPER-EPOCH:epoch-concurrent-local-test:concurrent-signal"
-        )
-        plan["payload"].update(
-            {
-                "bot": "FALCON",
-                "ny_date": "2026-12-08",
-                "signal_id": "concurrent-signal",
-                "paper_epoch_id": context.epoch_id,
-                "execution_mode": "PAPER",
-            }
-        )
+        plan = self._epoch_plan(context)
         barrier = threading.Barrier(8)
 
         def execute_concurrently(_index):
@@ -4022,22 +4021,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                 "outcome_log",
             )
         }
-        plan = self._plan("falcon-epoch-roundtrip-signal")
-        plan["idempotency_key"] = (
-            f"FALCON-PAPER-EPOCH:{context.epoch_id}:roundtrip-signal"
-        )
-        plan["payload"].update(
-            {
-                "bot": "FALCON",
-                "ny_date": "2026-12-08",
-                "signal_id": "roundtrip-signal",
-                "paper_epoch_id": context.epoch_id,
-                "execution_mode": "PAPER",
-            }
-        )
-
-        if short:
-            plan["payload"].update(side="SHORT", sl=105.0, tp50=90.0)
+        plan = self._epoch_plan(context, short=short)
         initial = 105.0 if short else 95.0
         test_runtime_main = SimpleNamespace(
             LOADED_BOTS={
@@ -4351,6 +4335,9 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
     def test_falcon_epoch_executor_blocks_new_entry_when_lifecycle_outbox_pending(self):
         self._initialize_state()
         context, paths = self._configure_epoch_fixture("falcon-epoch-outbox-pending")
+        paths["reconciliation_latch"].write_text(
+            json.dumps(self._epoch_latch_payload(context)), encoding="utf-8"
+        )
         paths["paper_positions"].write_text("[]\n", encoding="utf-8")
         paths["paper_seen"].write_text("{}\n", encoding="utf-8")
         before = {
@@ -4403,6 +4390,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         )
 
     def test_falcon_epoch_manager_delays_breakeven_until_configured_r_trigger(self):
+        self._install_ready_manager()
         self.positions_file.write_bytes(b"[]\n")
         self.seen_file.write_text("{}\n", encoding="utf-8")
         context, paths = self._configure_epoch_fixture("falcon-epoch-be-trigger")
@@ -4423,21 +4411,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        plan = self._plan("falcon-epoch-be-trigger-signal")
-        plan["idempotency_key"] = (
-            f"FALCON-PAPER-EPOCH:{context.epoch_id}:be-trigger-signal"
-        )
-        plan["payload"].update(
-            {
-                "bot": "FALCON",
-                "sl": 90.0,
-                "risk_pct": 10.0,
-                "ny_date": "2026-12-08",
-                "signal_id": "be-trigger-signal",
-                "paper_epoch_id": context.epoch_id,
-                "execution_mode": "PAPER",
-            }
-        )
+        plan = self._epoch_plan(context, stop=90.0)
 
         with mock.patch.object(
             paper_executor,

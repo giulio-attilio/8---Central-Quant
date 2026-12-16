@@ -12,6 +12,8 @@ import re
 from typing import Any
 
 from falcon_signal_identity import (
+    FALCON_SIGNAL_IDENTITY_VERSION,
+    FALCON_SIGNAL_ID_PREFIX,
     falcon_signal_identity_receipt,
     validate_falcon_signal_epoch_freshness,
 )
@@ -48,6 +50,37 @@ def falcon_paper_notional_usdt() -> float:
     if configured is None:
         return DEFAULT_PAPER_NOTIONAL_USDT
     return _approved_paper_notional(configured)
+
+
+def epoch_plan_error(plan, *, cutoff_ms):
+    """Recheck the PAPER builder's constraints for alternate engine callers.
+
+    Receipts bind a digest to the ID, not a signature or historical proof.
+    """
+    payload = plan["payload"]
+    receipt = payload.get("signal_identity_receipt")
+    digest = receipt.get("sha256") if isinstance(receipt, dict) else None
+    if (
+        not isinstance(digest, str)
+        or not re.fullmatch(r"[0-9A-F]{64}", digest)
+        or receipt.get("version") != FALCON_SIGNAL_IDENTITY_VERSION
+        or payload.get("signal_id") != FALCON_SIGNAL_ID_PREFIX + digest
+    ):
+        return "FALCON_PAPER_EPOCH_PLAN_RECEIPT_INVALID"
+    ts = payload.get("signal_ts")
+    if type(cutoff_ms) is not int or cutoff_ms <= 0 or type(ts) is not int or ts <= cutoff_ms:
+        return "FALCON_PAPER_EPOCH_PLAN_CUTOFF_INVALID"
+    error = "FALCON_PAPER_EPOCH_PLAN_SIZE_INVALID"
+    try:
+        notional = _approved_paper_notional(payload.get("paper_notional_usdt"))
+        allocated = _approved_paper_notional(plan.get("capital_allocated"))
+        qty = _finite_positive(plan.get("requested_qty"), error)
+        entry = _finite_positive(payload.get("entry"), error)
+        if notional > falcon_paper_notional_usdt() or allocated != notional or qty != notional / entry:
+            return error
+    except (ValueError, OverflowError):
+        return error
+    return None
 
 
 def build_falcon_paper_epoch_plan(
@@ -143,6 +176,7 @@ def build_falcon_paper_epoch_plan(
             "signal_id": signal_id.strip(),
             "paper_epoch_id": paper_epoch_id,
             "signal_identity_receipt": identity_receipt,
+            "signal_ts": freshness["signal_ts"],
             "execution_mode": "PAPER",
             "paper_notional_usdt": notional,
         },

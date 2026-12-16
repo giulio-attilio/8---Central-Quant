@@ -34,6 +34,7 @@ from paper_state_storage import (
     resolve_paper_data_dir,
     write_json_atomically,
 )
+from falcon_paper_epoch_sizing import epoch_plan_error
 from falcon_paper_epoch_registry import (
     EPOCH_ID_ENV as FALCON_PAPER_EPOCH_ID_ENV,
     PAPER_DISASTER_REASON,
@@ -779,6 +780,7 @@ def _falcon_paper_epoch_entry_log_state(context, positions):
             "tp50",
             "requested_qty",
             "capital_allocated",
+            "raw_plan",
             "source",
             "opened_at",
             "simulated_disaster_stop",
@@ -994,7 +996,7 @@ def _falcon_paper_epoch_runtime_state(
             1
             for item in positions
             if item.get("status") == "CLOSED"
-            and not item.get("outcome_evaluated")
+            and item.get("outcome_evaluated") is not True
         ),
     }
 
@@ -1011,7 +1013,10 @@ def epoch_snapshot_error(context, positions):
             return "FALCON_PAPER_EPOCH_SNAPSHOT_MISMATCH"
         if state.get("lifecycle_log_ready") is not True:
             return state.get("lifecycle_log_status") or "FALCON_PAPER_EPOCH_LIFECYCLE_STORAGE_INVALID"
-        if state.get("lifecycle_outbox_pending_count") != 0:
+        pending = state.get("lifecycle_outbox_pending_count")
+        if type(pending) is not int or pending < 0:
+            return "FALCON_PAPER_EPOCH_LIFECYCLE_STORAGE_INVALID"
+        if pending != 0:
             return "FALCON_PAPER_EPOCH_LIFECYCLE_OUTBOX_PENDING"
     return None
 
@@ -1342,6 +1347,8 @@ def execute_paper_from_engine(engine_payload: Dict[str, Any]) -> Dict[str, Any]:
         if (
             normalized.get("paper_epoch_id") != epoch_context.epoch_id
             or normalized.get("execution_mode") != "PAPER"
+            or not falcon_paper_epoch_modes_are_paper(plan["payload"])
+            or not falcon_paper_epoch_modes_are_paper({"mode": "PAPER", **plan})
             or normalized.get("idempotency_key") != expected_idempotency_key
         ):
             result = {
@@ -1563,62 +1570,36 @@ def execute_paper_from_engine(engine_payload: Dict[str, Any]) -> Dict[str, Any]:
             return {"ok": False, "payload": result}
 
         if epoch_context is not None:
-            lifecycle_state = _falcon_paper_epoch_lifecycle_storage_state(
-                epoch_context, positions
-            )
-            lifecycle_ready = lifecycle_state.get("ready") is True
-            pending_count = lifecycle_state.get("pending_count")
-            pending_count_valid = (
-                type(pending_count) is int and pending_count >= 0
-            )
-            if not lifecycle_ready or not pending_count_valid or pending_count != 0:
-                if not lifecycle_ready:
-                    lifecycle_status = lifecycle_state.get("status") or (
-                        "FALCON_PAPER_EPOCH_LIFECYCLE_STORAGE_INVALID"
-                    )
-                elif not pending_count_valid:
-                    lifecycle_status = (
-                        "FALCON_PAPER_EPOCH_LIFECYCLE_STORAGE_INVALID"
-                    )
-                else:
-                    lifecycle_status = (
-                        "FALCON_PAPER_EPOCH_LIFECYCLE_OUTBOX_PENDING"
-                    )
-                result = {
+            # Even a direct engine call must recheck the durable epoch latch
+            # and current manager heartbeat under the ledger lock. A prior
+            # scanner health check cannot authorize a post-restart write.
+            error = epoch_snapshot_error(epoch_context, positions)
+            if not error:
+                error = epoch_plan_error(
+                    plan, cutoff_ms=getattr(epoch_context, "signal_candle_cutoff_ms", None)
+                )
+            if not error and any(
+                row["status"] == "CLOSED" and row.get("outcome_evaluated") is not True
+                for row in positions
+            ):
+                error = "FALCON_PAPER_EPOCH_OUTCOME_PENDING"
+            if not error:
+                manager = _falcon_paper_epoch_manager_gate()
+                if manager.get("ready") is not True:
+                    error = manager.get("status") or "FALCON_PAPER_EPOCH_MANAGER_NOT_READY"
+            if error:
+                return {"ok": False, "payload": {
                     "ok": False,
-                    "status": lifecycle_status,
-                    "reason": "lifecycle/outbox PAPER da epoch não está reconciliado; nova entrada bloqueada",
+                    "status": error,
+                    "reason": "estado ou gerenciador da epoch PAPER não está pronto",
                     "version": VERSION,
                     "generated_at": _now_br(),
                     "idempotency_key": idem,
-                    "errors": [lifecycle_status],
+                    "errors": [error],
                     "warnings": validation["warnings"],
                     "exchange_executor_called": False,
                     "paper_executor_called": True,
-                }
-                return {"ok": False, "payload": result}
-
-            entry_log_state = _falcon_paper_epoch_entry_log_state(
-                epoch_context, positions
-            )
-            if entry_log_state.get("ready") is not True:
-                result = {
-                    "ok": False,
-                    "status": entry_log_state.get("status")
-                    or "FALCON_PAPER_EPOCH_ENTRY_LOG_INVALID",
-                    "reason": "log de abertura PAPER da epoch inválido; nova entrada bloqueada",
-                    "version": VERSION,
-                    "generated_at": _now_br(),
-                    "idempotency_key": idem,
-                    "errors": [
-                        entry_log_state.get("status")
-                        or "FALCON_PAPER_EPOCH_ENTRY_LOG_INVALID"
-                    ],
-                    "warnings": validation["warnings"],
-                    "exchange_executor_called": False,
-                    "paper_executor_called": True,
-                }
-                return {"ok": False, "payload": result}
+                }}
 
         existing_position = next(
             (
