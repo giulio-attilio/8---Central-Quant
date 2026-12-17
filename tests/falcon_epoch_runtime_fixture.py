@@ -389,6 +389,25 @@ def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=Fals
         exchange_manager, "get_exchange", return_value=object()
     ):
         bot, shutdown = start_falcon(main, client)
+    if phase == "unbound":
+        assert bot.FALCON_PAPER_EPOCH_CONFIGURED and bot.FALCON_PAPER_EPOCH_CONTEXT is None
+        assert bot.central_trade_registry is None
+        assert bot.falcon_paper_persistence_reconciliation_required()
+        assert not bot.falcon_persist_paper_persistence_latch("fixture")["ok"]
+        try:
+            bot.get_positions()
+        except RuntimeError as exc:
+            assert str(exc) == "FALCON_PAPER_EPOCH_LEGACY_STATE_READ_BLOCKED"
+        else:
+            raise AssertionError("legacy fallback after losing epoch selectors")
+        response = client.get(prefix + "health", auth=auth)
+        health = response.get_json()
+        assert response.status_code == 200 and not health["ok"]
+        assert not health["real_execution_enabled"] and not health["admission_ready"]
+        assert not health["falcon_paper_epoch_admission_ready"]
+        assert health["open_positions"] is health["falcon_paper_epoch_open_positions"] is None
+        assert client.get(prefix + "falcon_epoch/state", auth=auth).get_json()["ok"] is False
+        return shutdown
     assert bot.FALCON_PAPER_EPOCH_CONTEXT.epoch_id == ctx.epoch_id
 
     def read(route):

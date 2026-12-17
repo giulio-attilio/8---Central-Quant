@@ -819,6 +819,30 @@ def test_falcon_paper_runtime_does_not_bypass_redis_wrappers(relative_path):
     assert direct_calls == []
 
 
+@pytest.mark.parametrize("status", ("PREPARED", "ACTIVE"))
+def test_lost_selectors_do_not_infer_epoch_or_restore_legacy(monkeypatch, tmp_path, status):
+    monkeypatch.delenv(epoch_registry.EPOCH_ID_ENV, raising=False)
+    monkeypatch.delenv(epoch_registry.EPOCH_SOURCE_COMMIT_ENV, raising=False)
+    _write_prepared_epoch(tmp_path, "orphan", status=status)
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    assert epoch_registry.falcon_paper_epoch_isolation_required(data_root=tmp_path)
+    with pytest.raises(ValueError, match="FALCON_PAPER_EPOCH_SELECTORS_REQUIRED"):
+        epoch_registry.load_configured_active_falcon_paper_epoch_context(data_root=tmp_path)
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+
+
+def test_unreadable_epoch_directory_is_not_absence(monkeypatch, tmp_path):
+    original = Path.lstat
+
+    def deny_epoch_probe(path, *args, **kwargs):
+        if path == tmp_path / "paper_epochs":
+            raise PermissionError("fixture")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", deny_epoch_probe)
+    assert epoch_registry.falcon_paper_epoch_isolation_required(data_root=tmp_path, environ={})
+
+
 def test_configured_epoch_is_opt_in_and_unconfigured_runtime_is_unchanged(
     monkeypatch, tmp_path
 ):

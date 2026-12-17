@@ -326,6 +326,30 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         self.assertTrue(health["falcon_reconciliation_required"])
         self.assertEqual(health["state_files_status"], "PAPER_STATE_FILES_PRESENT")
 
+    def test_epoch_footprint_without_selectors_cannot_reopen_shared_falcon(self):
+        legacy = self._position("FALCON", "legacy-only")
+        self.positions_file.write_text(json.dumps([legacy]), encoding="utf-8")
+        self.seen_file.write_text("{}", encoding="utf-8")
+        (self.root / "paper_epochs").mkdir()
+        before = {p: p.read_bytes() for p in self.root.iterdir() if p.is_file()}
+        plan = self._plan("lost-selectors")
+        plan["payload"]["bot"] = "FALCON"
+        with mock.patch.object(paper_executor, "DATA_DIR", self.root), mock.patch.object(
+            paper_lifecycle, "DATA_DIR", self.root
+        ), mock.patch.object(outcome_evaluator, "DATA_DIR", self.root):
+            health = paper_executor.paper_integrated_health()
+            self.assertFalse(health["admission_ready"])
+            self.assertIsNone(health["open_positions"])
+            self.assertIsNone(paper_executor.get_paper_integrated_open_positions()["positions"])
+            for module in (paper_lifecycle, outcome_evaluator):
+                self.assertTrue(module._is_quarantined_legacy_falcon_position(legacy))
+                self.assertFalse(module._is_quarantined_legacy_falcon_position({"bot": "TURTLE"}))
+            result = paper_executor.execute_paper_from_engine(plan)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["payload"]["status"], "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID")
+        self.assertEqual(before, {p: p.read_bytes() for p in self.root.iterdir() if p.is_file()})
+        self.assertEqual(list((self.root / "paper_epochs").iterdir()), [])
+
     def test_partial_epoch_configuration_blocks_falcon_without_legacy_writes(self):
         self._initialize_state()
         positions_before = self.positions_file.read_bytes()

@@ -86,6 +86,30 @@ _MODULE_CACHE: dict[tuple[str, str], ModuleType] = {}
 _MODULE_CACHE_LOCK = threading.RLock()
 
 
+def falcon_paper_epoch_isolation_required(*, data_root=None, environ=None) -> bool:
+    """A selector or any epoch footprint forbids fallback, never grants admission.
+
+    Inspect the directory entry only. A partial preparation, dangling link or
+    inaccessible storage must not make the shared ledger current on restart.
+    """
+    env = os.environ if environ is None else environ
+    if env.get(EPOCH_ID_ENV) or env.get(EPOCH_SOURCE_COMMIT_ENV):
+        return True
+    try:
+        root = Path(data_root) if data_root is not None else resolve_paper_data_dir(__file__)
+        if root.is_symlink():
+            return True
+        if env.get("RENDER", "").strip().lower() == "true" and not paper_data_mount_verified(root):
+            return True
+        try:
+            (root / EPOCHS_DIRECTORY).lstat()
+        except FileNotFoundError:
+            return False
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return True
+    return True
+
+
 def render_source_commit_matches(source_commit: str) -> bool:
     """Require Render epoch operations to name the commit actually deployed."""
     if os.environ.get("RENDER", "").strip().lower() != "true":
@@ -756,7 +780,7 @@ def load_configured_active_falcon_paper_epoch_context(
 ) -> FalconPaperEpochContext | None:
     """Resolve an explicitly configured PAPER epoch without changing mode.
 
-    No epoch configuration preserves the existing runtime selection. Partial
+    Only a legacy-only data root permits an unconfigured runtime. Partial
     configuration, an invalid/absent ACTIVE manifest, or any LIVE-capable
     mode/flag fails closed. The returned context does not itself establish
     end-to-end routing; callers must integrate every reader and writer.
@@ -764,6 +788,8 @@ def load_configured_active_falcon_paper_epoch_context(
     epoch_id = os.environ.get(EPOCH_ID_ENV)
     source_commit = os.environ.get(EPOCH_SOURCE_COMMIT_ENV)
     if not epoch_id and not source_commit:
+        if falcon_paper_epoch_isolation_required(data_root=data_root):
+            raise ValueError("FALCON_PAPER_EPOCH_SELECTORS_REQUIRED")
         return None
     if not epoch_id or not source_commit:
         raise ValueError("FALCON_PAPER_EPOCH_CONFIGURATION_INCOMPLETE")
@@ -802,6 +828,7 @@ def load_configured_active_falcon_paper_epoch_context(
 
 
 __all__ = [
+    "falcon_paper_epoch_isolation_required",
     "falcon_paper_epoch_modes_are_paper",
     "falcon_paper_epoch_stop_is_consistent",
     "MANIFEST_FILENAME",

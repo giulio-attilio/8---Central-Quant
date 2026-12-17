@@ -3638,12 +3638,12 @@ def central_trade_registry_snapshot(include_trades=True):
 
 
 def _falcon_paper_epoch_selected():
-    return any(
-        str(os.environ.get(name) or "").strip()
-        for name in (
-            "CENTRAL_FALCON_PAPER_EPOCH_ID",
-            "CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT",
-        )
+    """Require isolation even if selectors disappeared during a restart."""
+    from falcon_paper_epoch_registry import falcon_paper_epoch_isolation_required
+
+    # A barrier is not authority to select a directory or admit a trade.
+    return falcon_paper_epoch_isolation_required(
+        data_root=globals().get("CENTRAL_DATA_DIR"), environ=os.environ
     )
 
 
@@ -3697,7 +3697,7 @@ def _falcon_paper_epoch_open_positions():
     source_commit = str(
         os.environ.get("CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT") or ""
     ).strip()
-    if not epoch_id and not source_commit:
+    if not epoch_id and not source_commit and not _falcon_paper_epoch_selected():
         return []
     if not epoch_id or not source_commit:
         raise RuntimeError("FALCON_PAPER_EPOCH_CONFIGURATION_INCOMPLETE")
@@ -15890,13 +15890,13 @@ def sync_trade_registry_from_open_positions(
     include_after_snapshot=True,
     include_position_snapshots=False,
 ):
-    falcon_paper_epoch_excluded = any(
-        str(os.environ.get(name) or "").strip()
-        for name in (
-            "CENTRAL_FALCON_PAPER_EPOCH_ID",
-            "CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT",
-        )
-    )
+    """Sync shared positions without adopting quarantined Falcon history.
+
+    Use the exposure reader's isolation rule even for dry runs. Partial
+    preparation or lost selectors must not reintroduce a legacy writer
+    while an operator is recovering the epoch configuration.
+    """
+    falcon_paper_epoch_excluded = _falcon_paper_epoch_selected()
 
     if central_trade_registry is None:
         return {

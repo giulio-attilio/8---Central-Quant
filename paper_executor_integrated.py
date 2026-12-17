@@ -38,6 +38,7 @@ from paper_state_storage import (
 from falcon_paper_epoch_sizing import epoch_plan_birth_error, epoch_plan_error
 from runtime_drain_v1 import RUNTIME_DRAIN
 from falcon_paper_epoch_registry import (
+    falcon_paper_epoch_isolation_required,
     EPOCH_ID_ENV as FALCON_PAPER_EPOCH_ID_ENV,
     EPOCH_REDIS_BINDINGS,
     EPOCH_REDIS_KEYS,
@@ -74,10 +75,7 @@ def _paper_file_access_verified(path: Path) -> bool:
 def _paper_state_paths_for_bot(bot: Any):
     """Select isolated executor ledgers for a configured Falcon PAPER epoch."""
     bot_key = str(bot or "").strip().upper()
-    epoch_configured = bool(
-        os.environ.get(FALCON_PAPER_EPOCH_ID_ENV)
-        or os.environ.get(FALCON_PAPER_EPOCH_SOURCE_COMMIT_ENV)
-    )
+    epoch_configured = _falcon_paper_epoch_selection_present()
     if bot_key != "FALCON" or not epoch_configured:
         return PAPER_POSITIONS_FILE, PAPER_SEEN_FILE, PAPER_LOG_FILE, None
 
@@ -124,10 +122,7 @@ def _append_paper_rejection_event(bot: Any, event: str, payload: Dict[str, Any])
 
 
 def _falcon_paper_epoch_selection_present() -> bool:
-    return bool(
-        os.environ.get(FALCON_PAPER_EPOCH_ID_ENV)
-        or os.environ.get(FALCON_PAPER_EPOCH_SOURCE_COMMIT_ENV)
-    )
+    return falcon_paper_epoch_isolation_required(data_root=DATA_DIR)
 
 
 def _is_legacy_falcon_position(position: Any) -> bool:
@@ -184,10 +179,7 @@ def _paper_max_open_positions() -> Optional[int]:
 
 def _falcon_paper_reconciliation_gate() -> Dict[str, Any]:
     """Fail closed for Falcon while its accepted-signal latch needs review."""
-    epoch_configured = bool(
-        os.environ.get(FALCON_PAPER_EPOCH_ID_ENV)
-        or os.environ.get(FALCON_PAPER_EPOCH_SOURCE_COMMIT_ENV)
-    )
+    epoch_configured = _falcon_paper_epoch_selection_present()
     if epoch_configured:
         try:
             epoch_context = load_configured_active_falcon_paper_epoch_context(
@@ -1487,11 +1479,16 @@ def execute_paper_from_engine(engine_payload: Dict[str, Any]) -> Dict[str, Any]:
                for k in ("paper_epoch_id", "signal_birth_json", "signal_identity_receipt"))
     )
     # Rejected or disabled entries must not even log into the shared store.
-    configured = _falcon_paper_epoch_selection_present()
+    isolation_required = _falcon_paper_epoch_selection_present()
     owner = normalized["bot"]
     falcon = str(owner or "").strip().upper() == "FALCON"
-    if (marked and (not configured or owner != "FALCON")) or (
-        configured and falcon and owner != "FALCON"
+    # An on-disk barrier cannot establish a marked plan's identity.
+    selectors_present = bool(
+        os.environ.get(FALCON_PAPER_EPOCH_ID_ENV)
+        and os.environ.get(FALCON_PAPER_EPOCH_SOURCE_COMMIT_ENV)
+    )
+    if (marked and (not selectors_present or owner != "FALCON")) or (
+        isolation_required and falcon and owner != "FALCON"
     ):
         return {"ok": False, "payload": {
             "ok": False,
@@ -1554,7 +1551,7 @@ def execute_paper_from_engine(engine_payload: Dict[str, Any]) -> Dict[str, Any]:
         }
         return {"ok": False, "payload": result}
 
-    if (marked or (configured and falcon)) and epoch_context is None:
+    if (marked or (isolation_required and falcon)) and epoch_context is None:
         return {"ok": False, "payload": {
             "ok": False,
             "status": "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID",

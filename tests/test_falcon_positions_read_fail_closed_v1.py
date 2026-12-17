@@ -5,6 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from falcon_paper_epoch_registry import falcon_paper_epoch_isolation_required
+
 
 SOURCE = Path(__file__).resolve().parents[1] / "bots" / "falcon.py"
 
@@ -48,6 +50,7 @@ def _load_position_read_helpers(
         "redis": object(),
         "POSITIONS_KEY": "falcon:positions",
         "FALCON_PAPER_EPOCH_CONFIGURED": epoch_configured,
+        "falcon_paper_epoch_isolation_required": falcon_paper_epoch_isolation_required,
         "FALCON_PAPER_EPOCH_CONTEXT": None,
         "_FALCON_PAPER_EPOCH_LEGACY_STATE_KEYS": frozenset(
             {"falcon:positions", "falcon:signals", "falcon:trades", "falcon:events"}

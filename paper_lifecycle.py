@@ -36,6 +36,7 @@ from paper_state_storage import (
     write_json_atomically,
 )
 from falcon_paper_epoch_registry import (
+    falcon_paper_epoch_isolation_required,
     PAPER_DISASTER_REASON,
     epoch_disaster_stop_hit,
     falcon_paper_epoch_modes_are_paper,
@@ -62,16 +63,13 @@ _PAPER_LIFECYCLE_LOCK = PAPER_STATE_LOCK
 
 
 def _falcon_paper_epoch_selection_present() -> bool:
-    return bool(
-        str(os.getenv("CENTRAL_FALCON_PAPER_EPOCH_ID") or "").strip()
-        or str(os.getenv("CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT") or "").strip()
-    )
+    return falcon_paper_epoch_isolation_required(data_root=DATA_DIR)
 
 
 def _is_quarantined_legacy_falcon_position(position: Dict[str, Any]) -> bool:
     return (
-        _falcon_paper_epoch_selection_present()
-        and str(position.get("bot") or "").strip().upper() == "FALCON"
+        str(position.get("bot") or "").strip().upper() == "FALCON"
+        and _falcon_paper_epoch_selection_present()
     )
 
 

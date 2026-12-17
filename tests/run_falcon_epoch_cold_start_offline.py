@@ -6,6 +6,7 @@ offline guards before importing project code. Redis scan and heartbeat are fake
 by default. Add --runtime for WSGI hooks, Flask, real manager cycles and fake Redis GET/SET.
 Use --fail-signals or --fail-events to lose a Redis acknowledgement after fill.
 Use --seen-conflict to corrupt only the synthetic marker between worker starts.
+Use --lost-selectors to restart without routing configuration while a trade is open.
 Use --scanner for synthetic OHLCV through the actual Falcon scanner and analyzer.
 Use --race for concurrent PAPER admission, management, authenticated HTTP and drain.
 """
@@ -48,6 +49,10 @@ def simulate(phase, root):
         CENTRAL_REAL_EXECUTION_ENABLED="false", ENABLE_REAL_TRADING="false",
         CENTRAL_REAL_PILOT_ENABLED="false", FALCON_PAPER_NOTIONAL_USDT="10",
     )
+    if phase == "unbound":
+        assert os.environ.get("CQ_OFFLINE_RUNTIME") == "--lost-selectors"
+        os.environ.pop("CENTRAL_FALCON_PAPER_EPOCH_ID")
+        os.environ.pop("CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT")
     import falcon_paper_epoch_registry as registry
     import falcon_paper_epoch_staging as staging
     import falcon_paper_epoch_activation as activation
@@ -79,6 +84,25 @@ def simulate(phase, root):
                 **args, confirm_epoch_id=EPOCH, confirm_source_commit=COMMIT,
             )["ok"]
     assert latch.read_bytes() == LATCH
+    if phase == "unbound":
+        def snapshot():
+            # WSGI records its own start and shutdown. Only these two top-level
+            # diagnostics may change; every epoch, Redis and legacy byte is pinned.
+            diagnostics = {root / "central_runtime_events.jsonl", root / "central_runtime_state.json"}
+            return {p: p.read_bytes() for p in root.rglob("*") if p.is_file() and p not in diagnostics}
+
+        previous = snapshot()
+        assert root / "synthetic-redis.json" in previous
+        fixture = runpy.run_path(str(HERE.with_name("falcon_epoch_runtime_fixture.py")))
+        shutdown = fixture["runtime_cycle"](phase, None, None, root, None)
+        shutdown()
+        current = snapshot()
+        assert previous == current, [
+            str(p.relative_to(root)) for p in previous.keys() | current.keys()
+            if previous.get(p) != current.get(p)
+        ]
+        print("unbound: admission=blocked positions=unknown storage=unchanged")
+        return
     ctx = registry.load_configured_active_falcon_paper_epoch_context(data_root=root)
     assert ctx.epoch_id == EPOCH
     cutoff = ctx.signal_candle_cutoff_ms
@@ -260,10 +284,11 @@ def main():
         raise SystemExit("Use python -I -B without optimization")
     if os.environ.get("RENDER", "").strip().lower() == "true":
         raise SystemExit("Never run this test on Render")
-    if len(sys.argv) == 3 and sys.argv[1] in ("open", "close", "replay"):
+    if len(sys.argv) == 3 and sys.argv[1] in ("open", "unbound", "close", "replay"):
         simulate(sys.argv[1], Path(sys.argv[2]))
         return
-    modes = ("--runtime", "--scanner", "--race", "--fail-signals", "--fail-events", "--seen-conflict")
+    modes = ("--runtime", "--scanner", "--race", "--fail-signals", "--fail-events",
+             "--seen-conflict", "--lost-selectors")
     if sys.argv[1:] and (len(sys.argv) != 2 or sys.argv[1] not in modes):
         raise SystemExit("Expected no flags or one of: " + ", ".join(modes))
     allowed = ("SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "PATH", "LANG", "LC_ALL")
@@ -272,7 +297,10 @@ def main():
         env["CQ_OFFLINE_RUNTIME"] = sys.argv[1]
     with tempfile.TemporaryDirectory(prefix="cq-synthetic-restart-") as data:
         env["CQ_OFFLINE_RESTART_ROOT"] = str(Path(data).resolve())
-        for phase in ("open", "close", "replay"):
+        phases = ("open", "close", "replay")
+        if sys.argv[1:] == ["--lost-selectors"]:
+            phases = ("open", "unbound", "close", "replay")
+        for phase in phases:
             subprocess.run(
                 [sys.executable, "-I", "-B", str(HERE), phase, str(Path(data).resolve())],
                 env=env, check=True, timeout=75,

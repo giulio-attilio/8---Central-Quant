@@ -48,6 +48,7 @@ from paper_state_storage import (
     write_json_atomically,
 )
 from falcon_paper_epoch_registry import (
+    falcon_paper_epoch_isolation_required,
     EPOCH_REDIS_KEYS,
     PAPER_DISASTER_REASON,
     PERSISTENCE_LATCH_VERSION as FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_VERSION,
@@ -271,12 +272,8 @@ ENABLE_FALCON = str(os.environ.get("ENABLE_FALCON", "true")).lower() in {"1", "t
 # VERIFY: monta/valida a ordem completa, mas NÃO envia.
 # LIVE: envia automaticamente se ENABLE_REAL_TRADING=true e a Central aprovar em /can_open_trade.
 FALCON_MODE = os.environ.get("FALCON_MODE", "PAPER").strip().upper()
-FALCON_PAPER_EPOCH_CONFIGURED = bool(
-    str(os.environ.get("CENTRAL_FALCON_PAPER_EPOCH_ID") or "").strip()
-    or str(
-        os.environ.get("CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT") or ""
-    ).strip()
-)
+# A footprint with no selectors is a blocked binding, not a legacy runtime.
+FALCON_PAPER_EPOCH_CONFIGURED = falcon_paper_epoch_isolation_required()
 ENABLE_REAL_TRADING = str(os.environ.get("ENABLE_REAL_TRADING", "false")).lower() in {"1", "true", "yes", "sim", "on"}
 FALCON_REAL_NOTIONAL_USDT = float(os.environ.get("FALCON_REAL_NOTIONAL_USDT", os.environ.get("REAL_TRADING_MAX_NOTIONAL_USDT", "5")))
 FALCON_REAL_MAX_POSITIONS = int(os.environ.get("FALCON_REAL_MAX_POSITIONS", "1"))
@@ -769,8 +766,8 @@ def redis_get_json(key, default, *, strict=False):
             ) from None
         return default
     if (
-        FALCON_PAPER_EPOCH_CONFIGURED
-        and FALCON_PAPER_EPOCH_CONTEXT is None
+        FALCON_PAPER_EPOCH_CONTEXT is None
+        and (FALCON_PAPER_EPOCH_CONFIGURED or falcon_paper_epoch_isolation_required())
         and _is_falcon_paper_legacy_state_key(key)
         and key != FALCON_PAPER_GLOBAL_EVENTS_KEY
     ):
@@ -829,8 +826,8 @@ def redis_set_json(key, value):
         )
         return False
     if (
-        FALCON_PAPER_EPOCH_CONFIGURED
-        and FALCON_PAPER_EPOCH_CONTEXT is None
+        FALCON_PAPER_EPOCH_CONTEXT is None
+        and (FALCON_PAPER_EPOCH_CONFIGURED or falcon_paper_epoch_isolation_required())
         and _is_falcon_paper_legacy_state_key(key)
     ):
         HEALTH["falcon_paper_epoch_routing_status"] = (
@@ -940,9 +937,9 @@ def _append_falcon_event_bounded(item, *, key=None):
     """Append one event under the process lock and preserve remote data on failure."""
     event_key = key or EVENTS_KEY
     if (
-        FALCON_PAPER_EPOCH_CONFIGURED
-        and event_key == FALCON_PAPER_GLOBAL_EVENTS_KEY
+        event_key == FALCON_PAPER_GLOBAL_EVENTS_KEY
         and _falcon_event_mode(item) == "PAPER"
+        and (FALCON_PAPER_EPOCH_CONFIGURED or falcon_paper_epoch_isolation_required())
     ):
         HEALTH["falcon_paper_epoch_routing_status"] = (
             "FALCON_PAPER_EPOCH_GLOBAL_PAPER_EVENT_WRITE_BLOCKED"
@@ -1571,8 +1568,11 @@ def falcon_paper_persistence_latch_path():
 
 
 def falcon_paper_persistence_reconciliation_required():
+    from falcon_paper_epoch_registry import falcon_paper_epoch_isolation_required
+
     if (
-        globals().get("FALCON_PAPER_EPOCH_CONFIGURED") is True
+        (globals().get("FALCON_PAPER_EPOCH_CONFIGURED") is True
+         or falcon_paper_epoch_isolation_required())
         and str(globals().get("FALCON_MODE") or "PAPER").upper() == "PAPER"
     ):
         epoch_context = globals().get("FALCON_PAPER_EPOCH_CONTEXT")
@@ -1679,7 +1679,12 @@ def falcon_paper_persistence_reconciliation_required():
 
 
 def falcon_persist_paper_persistence_latch(reason, *, signal=None):
-    epoch_configured = globals().get("FALCON_PAPER_EPOCH_CONFIGURED") is True
+    from falcon_paper_epoch_registry import falcon_paper_epoch_isolation_required
+
+    epoch_configured = (
+        globals().get("FALCON_PAPER_EPOCH_CONFIGURED") is True
+        or falcon_paper_epoch_isolation_required()
+    )
     epoch_context = (
         globals().get("FALCON_PAPER_EPOCH_CONTEXT")
         if epoch_configured
@@ -2453,7 +2458,9 @@ def record_event(event_type, pos, extra=None):
     ).strip().upper()
     event["execution_mode"] = position_mode
 
-    if FALCON_PAPER_EPOCH_CONFIGURED and position_mode == "PAPER":
+    if position_mode == "PAPER" and (
+        FALCON_PAPER_EPOCH_CONFIGURED or falcon_paper_epoch_isolation_required()
+    ):
         epoch_id = getattr(FALCON_PAPER_EPOCH_CONTEXT, "epoch_id", None)
         if not isinstance(epoch_id, str) or not epoch_id.strip():
             HEALTH["falcon_paper_epoch_routing_status"] = (

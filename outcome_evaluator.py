@@ -46,11 +46,13 @@ except Exception as _closed_identity_import_exc:
 
 try:
     from falcon_paper_epoch_registry import (
+        falcon_paper_epoch_isolation_required,
         falcon_paper_epoch_modes_are_paper,
         falcon_paper_epoch_stop_is_consistent,
         load_configured_active_falcon_paper_epoch_context,
     )
 except Exception:
+    falcon_paper_epoch_isolation_required = None
     falcon_paper_epoch_modes_are_paper = None
     falcon_paper_epoch_stop_is_consistent = None
     load_configured_active_falcon_paper_epoch_context = None
@@ -73,18 +75,16 @@ OUTCOME_EVALUATOR_ENABLED = os.getenv("CENTRAL_OUTCOME_EVALUATOR_ENABLED", "true
 
 
 def _falcon_paper_epoch_selection_present() -> bool:
-    return bool(
-        str(os.getenv("CENTRAL_FALCON_PAPER_EPOCH_ID") or "").strip()
-        or str(os.getenv("CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT") or "").strip()
-    )
+    if not callable(falcon_paper_epoch_isolation_required):
+        return True
+    return falcon_paper_epoch_isolation_required(data_root=DATA_DIR)
 
 
 def _is_quarantined_legacy_falcon_position(position: Any) -> bool:
     return (
         isinstance(position, dict)
-        and
-        _falcon_paper_epoch_selection_present()
         and str(position.get("bot") or "").strip().upper() == "FALCON"
+        and _falcon_paper_epoch_selection_present()
     )
 
 

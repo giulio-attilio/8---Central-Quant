@@ -9,7 +9,10 @@ from types import SimpleNamespace
 from pathlib import Path
 
 from redis_bandwidth import build_bounded_event_history_payload
-from falcon_paper_epoch_registry import falcon_paper_epoch_modes_are_paper
+from falcon_paper_epoch_registry import (
+    falcon_paper_epoch_isolation_required,
+    falcon_paper_epoch_modes_are_paper,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -134,6 +137,7 @@ def _runtime(
         "TRADES_KEY": "falcon:trades",
         "FALCON_PAPER_GLOBAL_EVENTS_KEY": "falcon:events",
         "FALCON_PAPER_EPOCH_CONFIGURED": False,
+        "falcon_paper_epoch_isolation_required": falcon_paper_epoch_isolation_required,
         "FALCON_PAPER_EPOCH_CONTEXT": None,
         "FALCON_PAPER_EPOCH_EVENTS_KEY": None,
         "BOT_NAME": "Falcon",
@@ -283,6 +287,21 @@ def test_other_falcon_histories_keep_generic_count_bounded_path():
     assert fake.get_calls == []
     assert fake.set_calls == []
     assert persisted == [("falcon:signals", [{"id": 2}, {"id": 3}])]
+
+
+def test_staging_after_startup_blocks_legacy_redis_and_paper_events(tmp_path, monkeypatch):
+    monkeypatch.setenv("CENTRAL_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("CENTRAL_FALCON_PAPER_EPOCH_ID", raising=False)
+    monkeypatch.delenv("CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT", raising=False)
+    namespace, fake = _runtime("[]")
+    assert not falcon_paper_epoch_isolation_required()
+    (tmp_path / "paper_epochs").mkdir()
+    assert namespace["redis_get_json"]("falcon:positions", None) is None
+    assert namespace["redis_set_json"]("falcon:trades", []) is False
+    assert namespace["_append_falcon_event_bounded"]({"execution_mode": "PAPER"}) is False
+    assert namespace["record_event"]("SIGNAL", {"execution_mode": "PAPER"}) is None
+    assert fake.get_calls == []
+    assert fake.set_calls == []
 
 
 def test_epoch_config_routes_paper_events_to_epoch_and_live_events_global():

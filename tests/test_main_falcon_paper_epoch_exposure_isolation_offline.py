@@ -140,6 +140,21 @@ def _epoch_state(rows):
     }
 
 
+@pytest.mark.parametrize("selector", ("", "  "))
+def test_missing_selectors_do_not_expose_legacy_or_report_zero(tmp_path, selector):
+    legacy = _position(bot="FALCON", trade_id="legacy", mode="PAPER")
+    ns = _namespace(registry=_Registry([legacy]))
+    ns["CENTRAL_DATA_DIR"] = tmp_path
+    ns["os"].environ["CENTRAL_FALCON_PAPER_EPOCH_ID"] = selector
+    if not selector:
+        (tmp_path / "paper_epochs").mkdir()
+    with pytest.raises(RuntimeError, match="CONFIGURATION_INCOMPLETE"):
+        ns["_falcon_paper_epoch_open_positions"]()
+    result = ns["central_exposure_snapshot"]()
+    assert result["ok"] is False
+    assert result["total_positions_open"] is None
+
+
 def test_epoch_composes_active_falcon_with_nonfalcon_legacy_and_excludes_legacy_falcon():
     legacy_falcon = _position(bot="FALCON", trade_id="legacy-paper", mode="PAPER")
     turtle = _position(bot="TURTLE", trade_id="turtle-1")

@@ -22,6 +22,7 @@ _SOURCE_KEY = (
 )
 
 _SYNC_FUNCTIONS = {
+    "_falcon_paper_epoch_selected",
     "get_open_positions_from_module",
     "_trpsf_v1_registry_lock",
     "_trade_registry_sync_symbol",
@@ -254,6 +255,7 @@ def test_plain_legacy_candidates_still_sync_to_v1(bot):
 @pytest.mark.parametrize(
     "epoch_env",
     (
+        {"CENTRAL_FALCON_PAPER_EPOCH_ID": "   "},
         {"CENTRAL_FALCON_PAPER_EPOCH_ID": "paper-epoch-a"},
         {"CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT": "a" * 40},
         {
