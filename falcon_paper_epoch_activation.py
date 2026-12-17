@@ -39,6 +39,7 @@ from falcon_paper_epoch_registry import (
 )
 from paper_state_storage import (
     _open_parent_under_root,
+    falcon_epoch_admin_lock,
     paper_data_mount_verified,
     paper_file_exists,
     read_paper_text,
@@ -426,6 +427,22 @@ def activate_falcon_paper_epoch(
     # The preflight can spend time scanning Redis. Recheck before creating any guard.
     _validate_paper_environment(epoch_id=epoch_id, source_commit=source_commit, data_root=data_root)
     root = _resolve_root(data_root)
+    with falcon_epoch_admin_lock(root, EpochActivationError):
+        return _activate_locked(
+            root, epoch_id, source_commit, confirm_epoch_id, confirm_source_commit, preflight
+        )
+
+
+def _activate_locked(
+    root: Path, epoch_id: str, source_commit: str, confirm_epoch_id: str,
+    confirm_source_commit: str, preflight: dict,
+) -> dict:
+    # A stale preflight must not leave a durable guard on a now ACTIVE epoch.
+    _validate_paper_environment(epoch_id=epoch_id, source_commit=source_commit, data_root=root)
+    _verify_single_active_epoch(root, epoch_id)
+    _, text, _ = _validate_epoch_state(root, epoch_id, source_commit)
+    if hashlib.sha256(text.encode("utf-8")).hexdigest() != preflight["pre_activation_manifest_sha256"]:
+        raise EpochActivationError("FALCON_PAPER_EPOCH_MANIFEST_CHANGED_SINCE_PREFLIGHT")
     epochs_root = root / EPOCHS_DIRECTORY
     global_guard = epochs_root / _GLOBAL_ACTIVATION_GUARD_FILENAME
     guard_record = {

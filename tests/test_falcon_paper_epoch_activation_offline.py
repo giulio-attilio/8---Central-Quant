@@ -965,24 +965,103 @@ def test_preexisting_global_activation_guard_blocks_preflight_without_cleanup(
     assert guard_path.read_text(encoding="utf-8") == "operator review required"
     assert legacy_latch.read_bytes() == before_latch
 
+
+def _activation_args(root):
+    return dict(data_root=root, epoch_id=EPOCH_ID, source_commit=SOURCE_COMMIT,
+                confirm_epoch_id=EPOCH_ID, confirm_source_commit=SOURCE_COMMIT)
+
+
+def _second_stage(root):
+    return dict(data_root=root, epoch_id="falcon-second-test", source_commit=SOURCE_COMMIT,
+                signal_candle_cutoff_ms=1_800_000_000_001)
+
+
+@pytest.mark.parametrize("obstacle,code", [
+    ("active", "OTHER_ACTIVE_EPOCH"), ("partial", "DIRECTORY_REVIEW_REQUIRED"),
+    ("attempt", "LOCKED_FOR_REVIEW"), ("guard", "LOCKED_FOR_REVIEW"),
+])
+def test_staging_never_disrupts_existing_authority(monkeypatch, tmp_path, obstacle, code):
+    _set_safe_env(monkeypatch)
+    root, _, first = _prepared_epoch(tmp_path)
+    if obstacle == "active":
+        assert activation.activate_falcon_paper_epoch(**_activation_args(root))["ok"]
+    elif obstacle == "partial":
+        (first.parent / "interrupted-stage").mkdir()
+    elif obstacle == "attempt":
+        (first / registry.ACTIVATION_ATTEMPT_FILENAME).write_bytes(b"review")
+    else:
+        (first.parent / registry.GLOBAL_ACTIVATION_GUARD_FILENAME).write_bytes(b"review")
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    for operation in (staging.inspect_falcon_paper_epoch_staging, staging.prepare_falcon_paper_epoch):
+        with pytest.raises(staging.EpochPreparationError, match=code):
+            operation(**_second_stage(root))
+    assert not (first.parent / "falcon-second-test").exists()
+    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    if obstacle == "active":
+        assert registry.load_configured_active_falcon_paper_epoch_context(data_root=root).epoch_id == EPOCH_ID
+
+
+def test_busy_admin_lock_rejects_both_writers_and_releases(monkeypatch, tmp_path):
+    _set_safe_env(monkeypatch)
+    root, _, first = _prepared_epoch(tmp_path)
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    with staging.falcon_epoch_admin_lock(root, staging.EpochPreparationError):
+        with pytest.raises(staging.EpochPreparationError, match="ADMIN_LOCK_UNAVAILABLE"):
+            staging.prepare_falcon_paper_epoch(**_second_stage(root))
+        with pytest.raises(activation.EpochActivationError, match="ADMIN_LOCK_UNAVAILABLE"):
+            activation.activate_falcon_paper_epoch(**_activation_args(root))
+    assert not (first.parent / "falcon-second-test").exists()
+    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    assert activation.activate_falcon_paper_epoch(**_activation_args(root))["ok"]
+
+
+@pytest.mark.parametrize("operation", ["stage", "activate", "activate-other"])
+def test_stale_preflight_cannot_strand_an_active_epoch(monkeypatch, tmp_path, operation):
+    _set_safe_env(monkeypatch)
+    root, _, first = _prepared_epoch(tmp_path)
+    if operation == "activate-other":
+        staging.prepare_falcon_paper_epoch(**_second_stage(root))
+    writer = staging if operation == "stage" else activation
+    original_lock = writer.falcon_epoch_admin_lock
+
+    def race_before_lock(path, error_type):
+        monkeypatch.setattr(writer, "falcon_epoch_admin_lock", original_lock)
+        with monkeypatch.context() as config:
+            config.setenv("CENTRAL_FALCON_PAPER_EPOCH_ID", EPOCH_ID)
+            assert activation.activate_falcon_paper_epoch(**_activation_args(root))["ok"]
+        return original_lock(path, error_type)
+
+    monkeypatch.setattr(writer, "falcon_epoch_admin_lock", race_before_lock)
+    if operation == "stage":
+        with pytest.raises(staging.EpochPreparationError, match="OTHER_ACTIVE_EPOCH"):
+            staging.prepare_falcon_paper_epoch(**_second_stage(root))
+        assert not (first.parent / "falcon-second-test").exists()
+    else:
+        args = _activation_args(root)
+        if operation == "activate-other":
+            args["epoch_id"] = args["confirm_epoch_id"] = "falcon-second-test"
+            monkeypatch.setenv("CENTRAL_FALCON_PAPER_EPOCH_ID", args["epoch_id"])
+        expected = "OTHER_ACTIVE_EPOCH" if operation == "activate-other" else "MANIFEST_INVALID"
+        with pytest.raises(activation.EpochActivationError, match=expected):
+            activation.activate_falcon_paper_epoch(**args)
+    assert not (first.parent / registry.GLOBAL_ACTIVATION_GUARD_FILENAME).exists()
+    monkeypatch.setenv("CENTRAL_FALCON_PAPER_EPOCH_ID", EPOCH_ID)
+    assert registry.load_configured_active_falcon_paper_epoch_context(data_root=root).epoch_id == EPOCH_ID
+
+
 def test_second_active_epoch_is_rejected_without_changing_its_prepared_artifacts(
     monkeypatch, tmp_path
 ):
     _set_safe_env(monkeypatch)
     root, legacy_latch, first_dir = _prepared_epoch(tmp_path)
+    second_id = "falcon-second-test"
+    staging.prepare_falcon_paper_epoch(**_second_stage(root))
     activation.activate_falcon_paper_epoch(
         data_root=root,
         epoch_id=EPOCH_ID,
         source_commit=SOURCE_COMMIT,
         confirm_epoch_id=EPOCH_ID,
         confirm_source_commit=SOURCE_COMMIT,
-    )
-    second_id = "falcon-second-test"
-    staging.prepare_falcon_paper_epoch(
-        data_root=root,
-        epoch_id=second_id,
-        source_commit=SOURCE_COMMIT,
-        signal_candle_cutoff_ms=1_800_000_000_001,
     )
     monkeypatch.setenv("CENTRAL_FALCON_PAPER_EPOCH_ID", second_id)
     second_dir = root / registry.EPOCHS_DIRECTORY / second_id

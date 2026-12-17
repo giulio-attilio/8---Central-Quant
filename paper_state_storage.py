@@ -6,6 +6,7 @@ import stat
 import tempfile
 import threading
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
@@ -257,6 +258,40 @@ def _open_fd_under_root(
     finally:
         os.close(parent_fd)
         os.close(root_fd)
+
+
+@contextmanager
+def falcon_epoch_admin_lock(root: Path, error_type: type[RuntimeError]):
+    """Nonblocking, process-scoped exclusion for staging and activation only.
+
+    On Linux lock the pinned data directory, not the legacy latch or the
+    activation guard. No new file is needed on the persistent mount.
+    """
+    fd = -1
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                # Windows offline tests cannot flock a directory. Keep this
+                # empty lock file outside the epoch directory across restarts.
+                path = root / ".falcon-paper-admin.lock"
+                if path.is_symlink():
+                    raise OSError("symlink")
+                fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_BINARY, 0o600)
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size:
+                    raise OSError("invalid lock file")
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (OSError, ImportError, AttributeError) as exc:
+            raise error_type("FALCON_PAPER_EPOCH_ADMIN_LOCK_UNAVAILABLE") from exc
+        yield
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def open_paper_text(path: Path, mode: str = "r", *, encoding: str = "utf-8") -> TextIO:

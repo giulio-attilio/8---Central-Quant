@@ -26,10 +26,12 @@ from falcon_paper_epoch_registry import (
     MANIFEST_VERSION,
     PERSISTENCE_LATCH_VERSION,
     REGISTRY_FILENAME,
+    _verify_single_active_epoch,
     render_source_commit_matches,
 )
 from paper_state_storage import (
     _open_fd_under_root,
+    falcon_epoch_admin_lock,
     paper_data_mount_verified,
     paper_file_exists,
     read_paper_text,
@@ -111,6 +113,11 @@ def _validate_inputs(
         raise EpochPreparationError("FALCON_PAPER_EPOCH_ALREADY_EXISTS")
     if not paper_data_mount_verified(epochs_root) or not paper_data_mount_verified(epoch_dir):
         raise EpochPreparationError("PAPER_DATA_MOUNT_NOT_VERIFIED")
+    if epochs_root.exists():
+        try:
+            _verify_single_active_epoch(root, epoch_id)
+        except ValueError as exc:
+            raise EpochPreparationError(str(exc)) from exc
 
     latch_digest = hashlib.sha256(latch_text.encode("utf-8")).hexdigest()
     return root, epoch_id, source_commit, signal_candle_cutoff_ms, latch_digest, latch
@@ -185,8 +192,17 @@ def prepare_falcon_paper_epoch(
     untouched and lacks a final PREPARED manifest. Operator review is required;
     this routine intentionally does not attempt cleanup or automatic resume.
     """
-    root, normalized_id, commit, cutoff, latch_digest, _latch = _validate_inputs(
+    root, *_ = _validate_inputs(
         data_root, epoch_id, source_commit, signal_candle_cutoff_ms
+    )
+    with falcon_epoch_admin_lock(root, EpochPreparationError):
+        return _prepare_locked(root, epoch_id, source_commit, signal_candle_cutoff_ms)
+
+
+def _prepare_locked(root: Path, epoch_id: str, source_commit: str, cutoff_ms: int | None) -> dict:
+    # A concurrent activation may have completed after the first inspection.
+    root, normalized_id, commit, cutoff, latch_digest, _latch = _validate_inputs(
+        root, epoch_id, source_commit, cutoff_ms
     )
     epochs_root = root / EPOCHS_DIRECTORY
     epoch_dir = epochs_root / normalized_id
