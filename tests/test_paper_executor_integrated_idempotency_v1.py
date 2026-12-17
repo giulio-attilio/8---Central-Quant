@@ -154,7 +154,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         }
 
     @staticmethod
-    def _position(bot, idem, status="OPEN", epoch_id=None):
+    def _position(bot, idem, status="OPEN", epoch_id=None, *, short=False, **facts):
         position = {
             "bot": bot,
             "mode": "PAPER",
@@ -172,7 +172,16 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             position["trade_id"] = "PAPER-" + idem
             position["paper_epoch_id"] = epoch_id
             position["opened_at"] = "08/12/2026 12:00:00"
-            position["requested_qty"] = 1.0
+            plan = PaperExecutorIntegratedIdempotencyTest._epoch_plan(
+                SimpleNamespace(epoch_id=epoch_id, signal_candle_cutoff_ms=1_700_000_000_000),
+                short=short, **facts,
+            )
+            position.update({k: plan["payload"][k] for k in (
+                "symbol", "side", "setup", "entry", "ny_date", "tp50", "risk_pct",
+            )})
+            position.update(raw_plan=plan, idempotency_key=plan["idempotency_key"],
+                            sl_initial=plan["payload"]["sl"], sl_current=plan["payload"]["sl"],
+                            requested_qty=plan["requested_qty"], capital_allocated=plan["capital_allocated"])
             position["simulated_fill"] = {
                 "status": "SIMULATED_FULL",
                 "price": position["entry"],
@@ -190,7 +199,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
     @staticmethod
     def _epoch_marker(position):
         return {key: position[key] for key in (
-            "trade_id", "bot", "mode", "paper_epoch_id", "symbol", "side"
+            "trade_id", "bot", "mode", "paper_epoch_id", "symbol", "side", "setup"
         )}
 
     @staticmethod
@@ -437,16 +446,17 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         self.assertFalse(self.log_file.exists())
 
     @staticmethod
-    def _epoch_plan(context, *, ny_date="2026-12-08", short=False, stop=95.0, symbol="BTCUSDT"):
+    def _epoch_plan(context, *, ny_date="2026-12-08", short=False, stop=95.0, symbol="BTCUSDT",
+                    setup="FALCON15", entry=100.0):
         ts = context.signal_candle_cutoff_ms + 900_000
         signal = attach_falcon_signal_identity(
             dict(bot="FALCON", symbol=symbol, side="SHORT" if short else "LONG",
-                 setup="FALCON15", timeframe="15m", ny_date=ny_date, signal_ts=ts,
-                 entry=100.0, stop=105.0 if short else stop, tp50=90.0 if short else 110.0,
+                 setup=setup, timeframe="15m", ny_date=ny_date, signal_ts=ts,
+                 entry=entry, stop=105.0 if short else stop, tp50=90.0 if short else round(entry * 1.1, 8),
                  risk_pct=1.0, execution_mode="PAPER"),
-            birth_facts=dict(closed_candle_ts=ts, closed_candle_close=100.0,
-                             closed_candle_high=101.0, closed_candle_low=99.0,
-                             orb_range_high=105.0 if short else 99.0,
+            birth_facts=dict(closed_candle_ts=ts, closed_candle_close=entry,
+                             closed_candle_high=round(entry * 1.01, 8), closed_candle_low=round(entry * .99, 8),
+                             orb_range_high=105.0 if short else round(entry * .99, 8),
                              orb_range_low=101.0 if short else stop, orb_range_minutes=15,
                              orb_range_start_ny="09:30", orb_range_end_ny="09:45"),
         )
@@ -815,7 +825,8 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         epoch_positions = [
             self._position("FALCON", "falcon-epoch-open", epoch_id=context.epoch_id)
         ]
-        epoch_seen = {"falcon-epoch-open": self._epoch_marker(epoch_positions[0])}
+        epoch_key = epoch_positions[0]["idempotency_key"]
+        epoch_seen = {epoch_key: self._epoch_marker(epoch_positions[0])}
         self.positions_file.write_text(json.dumps(legacy_positions), encoding="utf-8")
         self.seen_file.write_text(json.dumps(legacy_seen), encoding="utf-8")
         paths["paper_positions"].write_text(json.dumps(epoch_positions), encoding="utf-8")
@@ -859,7 +870,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         self.assertEqual(open_result["count"], 2)
         self.assertEqual(
             {position["idempotency_key"] for position in open_result["positions"]},
-            {"donkey-open", "falcon-epoch-open"},
+            {"donkey-open", epoch_key},
         )
 
     def test_epoch_health_fails_closed_on_missing_or_wrong_owner_epoch_files(self):
@@ -956,7 +967,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             ("LONG", 95.0, 90.0, 105.0),
             ("SHORT", 105.0, 110.0, 95.0),
         ):
-            base = self._position("FALCON", "protected", epoch_id=context.epoch_id)
+            base = self._position("FALCON", "protected", epoch_id=context.epoch_id, short=side == "SHORT")
             base.update(side=side, sl_initial=initial, sl_current=initial)
             base["simulated_disaster_stop"] = paper_executor.build_epoch_disaster_stop(base)
             self._write_openings(paths["paper_log"], [base])
@@ -1110,7 +1121,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         positions = [self._position("FALCON", "epoch-open", epoch_id=context.epoch_id)]
         positions[0]["ny_date"] = "2026-12-08"
         closed = self._position(
-            "FALCON", "epoch-closed", status="CLOSED", epoch_id=context.epoch_id
+            "FALCON", "epoch-closed", status="CLOSED", epoch_id=context.epoch_id, ny_date="2026-12-07"
         )
         closed["ny_date"] = "2026-12-07"
         positions.append(closed)
@@ -1150,7 +1161,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         self.assertFalse(health["falcon_paper_epoch_runtime_integration_ready"])
         self.assertTrue(epoch_positions["ok"])
         self.assertEqual(epoch_positions["count"], 1)
-        self.assertEqual(epoch_positions["positions"][0]["idempotency_key"], "epoch-open")
+        self.assertEqual(epoch_positions["positions"][0]["idempotency_key"], positions[0]["idempotency_key"])
         self.assertTrue(epoch_state["ok"])
         self.assertEqual(epoch_state["count"], 2)
         self.assertEqual(len(epoch_state["open_positions"]), 1)
@@ -1269,6 +1280,76 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                 self.assertFalse(denied["payload"]["exchange_executor_called"])
                 self.assertEqual(pristine, {key: path.read_bytes() for key, path in paths.items()})
         self.assertTrue(paper_executor.execute_paper_from_engine(plan)["ok"])
+
+    def test_marked_epoch_plan_cannot_be_relabelled_or_fall_back_to_shared_state(self):
+        context, paths = self._ready_epoch()
+        self.positions_file.write_text("[]", encoding="utf-8")
+        self.seen_file.write_text("{}", encoding="utf-8")
+        def snapshot():
+            return {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+
+        before = snapshot()
+        for owner in ("DONKEY", " FALCON ", "falcon", None, "FALCON"):
+            for marker in ("all", "idempotency_key", "paper_epoch_id", "signal_birth_json"):
+                with self.subTest(owner=owner, marker=marker), mock.patch.dict(paper_executor.os.environ):
+                    plan = self._epoch_plan(context)
+                    plan["payload"]["bot"] = owner
+                    if owner == "FALCON":
+                        paper_executor.os.environ.pop(paper_executor.FALCON_PAPER_EPOCH_ID_ENV)
+                        paper_executor.os.environ.pop(paper_executor.FALCON_PAPER_EPOCH_SOURCE_COMMIT_ENV)
+                    if marker != "all":
+                        if marker != "idempotency_key":
+                            plan["idempotency_key"] = "unmarked"
+                        for key in ("paper_epoch_id", "signal_birth_json", "signal_identity_receipt"):
+                            if key != marker:
+                                del plan["payload"][key]
+                    denied = paper_executor.execute_paper_from_engine({"plan": plan})
+                    self.assertFalse(denied["ok"])
+                    self.assertEqual(denied["payload"]["status"], "FALCON_PAPER_EPOCH_PLAN_IDENTITY_MISMATCH")
+                    self.assertEqual(before, snapshot())
+
+    def test_epoch_binds_execution_and_recovery_to_original_signal(self):
+        context, paths = self._ready_epoch()
+        plan = self._epoch_plan(context)
+        def snapshot():
+            return {name: path.read_bytes() for name, path in paths.items()}
+
+        before = snapshot()
+        for field, value in (
+            ("signal_ts", context.signal_candle_cutoff_ms + 1),
+            ("ny_date", "2026-12-09"), ("symbol", "SOLUSDT"),
+            ("setup", "FALCON30"), ("timeframe", "30m"),
+            ("signal_birth_json", None),
+        ):
+            with self.subTest(field=field), mock.patch.dict(plan["payload"], {field: value}):
+                denial = paper_executor.execute_paper_from_engine(plan)
+                self.assertFalse(denial["ok"])
+                self.assertEqual(denial["payload"]["status"], "FALCON_PAPER_EPOCH_PLAN_BIRTH_MISMATCH")
+                self.assertFalse(denial["payload"]["exchange_executor_called"])
+                self.assertEqual(before, snapshot())
+
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan)["ok"])
+        with mock.patch.dict(paper_executor.os.environ, FALCON_PAPER_NOTIONAL_USDT="5"):
+            self.assertTrue(paper_executor.get_falcon_paper_epoch_state()["ok"])
+        pristine = snapshot()
+        for fault in ("old-candle", "both-dates", "no-plan", "different-asset"):
+            with self.subTest(fault=fault):
+                row, = json.loads(pristine["paper_positions"])
+                payload = row["raw_plan"]["payload"]
+                if fault == "old-candle":
+                    payload["signal_ts"] = context.signal_candle_cutoff_ms
+                elif fault == "both-dates":
+                    row["ny_date"] = payload["ny_date"] = "2026-12-09"
+                elif fault == "no-plan":
+                    del row["raw_plan"]
+                else:
+                    payload["symbol"] = "ETHUSDT"
+                paths["paper_positions"].write_text(json.dumps([row]), encoding="utf-8")
+                self._write_openings(paths["paper_log"], [row])
+                evidence = snapshot()
+                self.assertFalse(paper_executor.get_falcon_paper_epoch_state()["ok"])
+                self.assertFalse(paper_executor.paper_integrated_health()["falcon_paper_epoch_entry_log_ready"])
+                self.assertEqual(evidence, snapshot())
 
     def test_epoch_rejects_changed_admission_fields_in_opening_history(self):
         context, paths = self._ready_epoch()
@@ -1463,7 +1544,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         paths["paper_positions"].write_text(json.dumps([position]), encoding="utf-8")
         paths["paper_seen"].write_text(
             json.dumps({
-                "epoch-lifecycle-health": self._epoch_marker(position)
+                position["idempotency_key"]: self._epoch_marker(position)
             }),
             encoding="utf-8",
         )
@@ -3270,7 +3351,8 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         ]
         epoch_positions = [
             {
-                **self._position("FALCON", "outcome", epoch_id="falcon-epoch-test"),
+                **self._position("FALCON", "outcome", epoch_id="falcon-epoch-test",
+                                 entry=1.0, stop=0.98, symbol="XRPUSDT", setup="OFFLINE_TEST"),
                 **closed_position("FALCON", "FALCON-EPOCH-CLOSED-1"),
                 "paper_epoch_id": "falcon-epoch-test",
                 "requested_qty": 10.0, "sl_initial": 0.98, "sl_current": 0.98,

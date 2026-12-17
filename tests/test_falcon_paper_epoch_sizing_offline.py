@@ -1,5 +1,7 @@
 """Offline-only contract tests for Falcon PAPER epoch sizing."""
 
+import hashlib
+import json
 import socket
 
 import pytest
@@ -153,6 +155,60 @@ def test_epoch_plan_rejects_stale_signal_and_invalid_identity():
     with pytest.raises(ValueError, match="FALCON_SIGNAL_IDENTITY_INVALID"):
         sizing.build_falcon_paper_epoch_plan(
             malformed, paper_epoch_id="epoch-test", signal_candle_cutoff_ms=1
+        )
+
+
+@pytest.mark.parametrize("key,value", [
+    ("signal_ts", 4), ("ny_date", "2026-12-09"), ("timeframe", "1h"),
+    ("symbol", "ETHUSDT"), ("entry", 50010.0), ("side", "SHORT"),
+    ("setup", "FALCON30"), ("range_high", 50010.0), ("range_minutes", 30),
+])
+def test_signal_birth_cannot_be_reused_with_altered_fields(key, value):
+    signal = _signal()
+    signal[key] = value
+    with pytest.raises(ValueError, match="FALCON_SIGNAL_BIRTH_MISMATCH"):
+        sizing.build_falcon_paper_epoch_plan(
+            signal, paper_epoch_id="epoch-test", signal_candle_cutoff_ms=3 if key == "signal_ts" else 1
+        )
+
+
+def test_epoch_requires_unmodified_facts_and_does_not_expand_minimal_receipt():
+    signal = _signal(symbol="BTC/USDT:USDT", side="BUY")
+    kwargs = dict(paper_epoch_id="epoch-test", signal_candle_cutoff_ms=1)
+    plan = sizing.build_falcon_paper_epoch_plan(signal, **kwargs)
+    assert set(plan["payload"]["signal_identity_receipt"]) == {"version", "sha256"}
+    assert sizing.epoch_plan_error(plan, cutoff_ms=1) is None
+    original = signal["signal_identity_provenance"].pop("canonical_material_json")
+    for value in (None, original + " ", "{}", 10):
+        signal["signal_identity_provenance"]["canonical_material_json"] = value
+        with pytest.raises(ValueError, match="FALCON_SIGNAL_BIRTH_MISMATCH"):
+            sizing.build_falcon_paper_epoch_plan(signal, **kwargs)
+        plan["payload"]["signal_birth_json"] = value
+        assert sizing.epoch_plan_error(plan, cutoff_ms=1) == "FALCON_PAPER_EPOCH_PLAN_BIRTH_MISMATCH"
+
+
+@pytest.mark.parametrize("case", ["missing-high", "empty-orb", "extra-field", "wrong-version", "duplicate"])
+def test_digest_over_incomplete_or_ambiguous_birth_material_is_not_authority(case):
+    signal = _signal()
+    origin = signal["signal_identity_provenance"]
+    material = json.loads(origin["canonical_material_json"])
+    if case == "missing-high":
+        del material["closed_candle"]["high"]
+    elif case == "empty-orb":
+        material["orb_range"] = {}
+    elif case == "extra-field":
+        material["unknown"] = True
+    elif case == "wrong-version":
+        material["version"] = "invalid"
+    text = json.dumps(material, sort_keys=True, separators=(",", ":"))
+    if case == "duplicate":
+        text = '{"version":"invalid",' + text[1:]
+    digest = hashlib.sha256(text.encode()).hexdigest().upper()
+    origin.update(canonical_material_json=text, canonical_material_sha256=digest)
+    signal["signal_id"] = sizing.FALCON_SIGNAL_ID_PREFIX + digest
+    with pytest.raises(ValueError, match="FALCON_SIGNAL_BIRTH_MISMATCH"):
+        sizing.build_falcon_paper_epoch_plan(
+            signal, paper_epoch_id="epoch-test", signal_candle_cutoff_ms=1
         )
 
 

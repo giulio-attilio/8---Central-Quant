@@ -14,6 +14,7 @@ from typing import Any
 from falcon_signal_identity import (
     FALCON_SIGNAL_IDENTITY_VERSION,
     FALCON_SIGNAL_ID_PREFIX,
+    falcon_birth_matches,
     falcon_signal_identity_receipt,
     validate_falcon_signal_epoch_freshness,
 )
@@ -52,12 +53,11 @@ def falcon_paper_notional_usdt() -> float:
     return _approved_paper_notional(configured)
 
 
-def epoch_plan_error(plan, *, cutoff_ms):
-    """Recheck the PAPER builder's constraints for alternate engine callers.
-
-    Receipts bind a digest to the ID, not a signature or historical proof.
-    """
-    payload = plan["payload"]
+def epoch_plan_birth_error(plan, *, cutoff_ms):
+    """Validate durable birth facts independently from today's sizing policy."""
+    payload = plan.get("payload") if isinstance(plan, dict) else None
+    if not isinstance(payload, dict):
+        return "FALCON_PAPER_EPOCH_PLAN_RECEIPT_INVALID"
     receipt = payload.get("signal_identity_receipt")
     digest = receipt.get("sha256") if isinstance(receipt, dict) else None
     if (
@@ -70,6 +70,19 @@ def epoch_plan_error(plan, *, cutoff_ms):
     ts = payload.get("signal_ts")
     if type(cutoff_ms) is not int or cutoff_ms <= 0 or type(ts) is not int or ts <= cutoff_ms:
         return "FALCON_PAPER_EPOCH_PLAN_CUTOFF_INVALID"
+    if not falcon_birth_matches(
+        payload, payload.get("signal_birth_json"), digest, plan=True
+    ):
+        return "FALCON_PAPER_EPOCH_PLAN_BIRTH_MISMATCH"
+    return None
+
+
+def epoch_plan_error(plan, *, cutoff_ms):
+    """Recheck the PAPER builder's constraints for alternate engine callers."""
+    error = epoch_plan_birth_error(plan, cutoff_ms=cutoff_ms)
+    if error:
+        return error
+    payload = plan["payload"]
     error = "FALCON_PAPER_EPOCH_PLAN_SIZE_INVALID"
     try:
         notional = _approved_paper_notional(payload.get("paper_notional_usdt"))
@@ -176,6 +189,8 @@ def build_falcon_paper_epoch_plan(
             "signal_id": signal_id.strip(),
             "paper_epoch_id": paper_epoch_id,
             "signal_identity_receipt": identity_receipt,
+            "signal_birth_json": signal["signal_identity_provenance"]["canonical_material_json"],
+            "timeframe": signal["timeframe"],
             "signal_ts": freshness["signal_ts"],
             "execution_mode": "PAPER",
             "paper_notional_usdt": notional,

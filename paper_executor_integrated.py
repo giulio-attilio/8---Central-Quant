@@ -35,7 +35,7 @@ from paper_state_storage import (
     resolve_paper_data_dir,
     write_json_atomically,
 )
-from falcon_paper_epoch_sizing import epoch_plan_error
+from falcon_paper_epoch_sizing import epoch_plan_birth_error, epoch_plan_error
 from runtime_drain_v1 import RUNTIME_DRAIN
 from falcon_paper_epoch_registry import (
     EPOCH_ID_ENV as FALCON_PAPER_EPOCH_ID_ENV,
@@ -806,6 +806,28 @@ def _falcon_paper_epoch_lifecycle_storage_state(context, positions):
         }
 
 
+def _epoch_opening_matches_birth(context, position):
+    """Two identical copies of an opening cannot substitute for its original facts."""
+    plan = position.get("raw_plan")
+    if epoch_plan_birth_error(plan, cutoff_ms=context.signal_candle_cutoff_ms):
+        return False
+    payload = plan["payload"]
+    idem = f"FALCON-PAPER-EPOCH:{context.epoch_id}:{payload['signal_id']}"
+    return (
+        plan.get("idempotency_key") == position.get("idempotency_key") == idem
+        and payload.get("paper_epoch_id") == position.get("paper_epoch_id") == context.epoch_id
+        and payload.get("bot") == position.get("bot") == "FALCON"
+        and payload.get("execution_mode") == "PAPER"
+        and falcon_paper_epoch_modes_are_paper(payload)
+        and falcon_paper_epoch_modes_are_paper({"mode": "PAPER", **plan})
+        and _clean_symbol(payload["symbol"]) == position.get("symbol")
+        and _normalize_side(payload["side"]) == position.get("side")
+        and payload["setup"] == position.get("setup")
+        and payload["ny_date"] == position.get("ny_date")
+        and _paper_json_values_match_exactly(payload["entry"], position.get("entry"))
+    )
+
+
 def _falcon_paper_epoch_entry_log_state(context, positions):
     """Require a durable, epoch-owned opening event for each executor position."""
     try:
@@ -831,6 +853,8 @@ def _falcon_paper_epoch_entry_log_state(context, positions):
         for position in positions:
             if not falcon_paper_epoch_stop_is_consistent(position):
                 raise ValueError("FALCON_PAPER_EPOCH_PROTECTION_INVALID")
+            if not _epoch_opening_matches_birth(context, position):
+                raise ValueError("FALCON_PAPER_EPOCH_OPENING_BIRTH_INVALID")
             trade_id = position.get("trade_id")
             idem = position.get("idempotency_key")
             if (
@@ -1444,8 +1468,37 @@ def execute_paper_from_engine(engine_payload: Dict[str, Any]) -> Dict[str, Any]:
     Função chamada pelo Execution Engine V2 quando mode=PAPER.
     """
     plan = _extract_plan(engine_payload)
+    payload = plan.get("payload")
+    if isinstance(payload, dict):
+        # Snapshot the mutable envelope before selecting a store or waiting on
+        # the execution lock. The canonical birth JSON itself is immutable.
+        payload = dict(payload)
+        if isinstance(payload.get("signal_identity_receipt"), dict):
+            payload["signal_identity_receipt"] = dict(payload["signal_identity_receipt"])
+        plan = {**plan, "payload": payload}
+    else:
+        payload = {}
     validation = validate_paper_plan(plan)
     normalized = validation["normalized"]
+    idem = normalized["idempotency_key"]
+    marked = (
+        isinstance(idem, str) and idem.upper().startswith("FALCON-PAPER-EPOCH:")
+        or any(k in part for part in (plan, payload)
+               for k in ("paper_epoch_id", "signal_birth_json", "signal_identity_receipt"))
+    )
+    # Rejected or disabled entries must not even log into the shared store.
+    configured = _falcon_paper_epoch_selection_present()
+    owner = normalized["bot"]
+    falcon = str(owner or "").strip().upper() == "FALCON"
+    if (marked and (not configured or owner != "FALCON")) or (
+        configured and falcon and owner != "FALCON"
+    ):
+        return {"ok": False, "payload": {
+            "ok": False,
+            "status": "FALCON_PAPER_EPOCH_PLAN_IDENTITY_MISMATCH",
+            "exchange_executor_called": False,
+            "paper_executor_called": True,
+        }}
     max_open_positions = _paper_max_open_positions()
 
     if not PAPER_EXECUTION_ENABLED:
@@ -1501,7 +1554,14 @@ def execute_paper_from_engine(engine_payload: Dict[str, Any]) -> Dict[str, Any]:
         }
         return {"ok": False, "payload": result}
 
-    if epoch_context is not None and str(normalized.get("bot") or "").upper() == "FALCON":
+    if (marked or (configured and falcon)) and epoch_context is None:
+        return {"ok": False, "payload": {
+            "ok": False,
+            "status": "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID",
+            "exchange_executor_called": False,
+            "paper_executor_called": True,
+        }}
+    if epoch_context is not None:
         signal_id = normalized.get("signal_id")
         expected_idempotency_key = (
             "FALCON-PAPER-EPOCH:"
@@ -1517,6 +1577,7 @@ def execute_paper_from_engine(engine_payload: Dict[str, Any]) -> Dict[str, Any]:
             or not falcon_paper_epoch_modes_are_paper(plan["payload"])
             or not falcon_paper_epoch_modes_are_paper({"mode": "PAPER", **plan})
             or normalized.get("idempotency_key") != expected_idempotency_key
+            or plan.get("idempotency_key") != expected_idempotency_key
         ):
             result = {
                 "ok": False,
