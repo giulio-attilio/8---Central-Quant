@@ -215,19 +215,23 @@ def simulate(phase, root):
         fixture = runpy.run_path(str(HERE.with_name("falcon_epoch_runtime_fixture.py")))
         shutdown = fixture["runtime_cycle"](
             phase, ctx, signal, root, failure, scanner=runtime in ("--scanner", "--mounted"),
-            race=runtime == "--race",
+            race=runtime == "--race", lost_projection=runtime == "--lost-projection" and phase != "open",
         )
     else:
         sys.modules["main"] = SimpleNamespace(
             CENTRAL_RUNTIME_READY=True, LOADED_BOTS={"FALCON": SimpleNamespace(
                 HEALTH=manager, MAX_OPEN_POSITIONS=10, FALCON_MODE="PAPER", FALCON_PAPER_EPOCH_CONFIGURED=True,
                 FALCON_PAPER_EPOCH_CONTEXT=ctx, central_trade_registry=ctx.registry,
+                _falcon_epoch_entry_evidence=lambda _: tuple(
+                    row["trade_id"] for row in json.loads(positions.read_bytes())
+                ),
                 **{attr: ctx.redis_key(key) for attr, key in registry.EPOCH_REDIS_BINDINGS.items()},
             )}
         )
         direct_cycle(phase, ctx, plan, manager, positions, assert_denied if phase == "open" else None)
 
-    check_persistence(phase, ctx, positions, latch, root, failure)
+    check_persistence(phase, ctx, positions, latch, root, failure,
+                      lost_projection=runtime == "--lost-projection" and phase != "open")
     if seen_conflict:
         assert seen_path.read_bytes() == evidence
         assert not executor.get_falcon_paper_epoch_state()["ok"]
@@ -292,7 +296,7 @@ def direct_cycle(phase, ctx, plan, manager, positions, assert_denied):
         assert initial == durable()
 
 
-def check_persistence(phase, ctx, positions, latch, root, failure):
+def check_persistence(phase, ctx, positions, latch, root, failure, *, lost_projection=False):
     import paper_executor_integrated as executor
     h = executor.paper_integrated_health()
     assert h["falcon_legacy_history_quarantined"] is True
@@ -320,7 +324,11 @@ def check_persistence(phase, ctx, positions, latch, root, failure):
         assert pos["close_reason"] == "PAPER_DISASTER_STOP" and pos["exit_price"] == 94
         for name in ("lifecycle_log", "outcome_log"):
             assert len(ctx.state_path(name).read_bytes().splitlines()) == 1
-    assert h["falcon_paper_epoch_runtime_integration_ready"] is True
+    if lost_projection:
+        assert h["falcon_reconciliation_required"] is True
+        assert h["falcon_paper_epoch_admission_ready"] is False
+        assert h["falcon_paper_epoch_admission_status"] == "FALCON_PAPER_EPOCH_REDIS_PROJECTION_CONFLICT"
+    assert h["falcon_paper_epoch_runtime_integration_ready"] is (not lost_projection)
     assert h["falcon_paper_epoch_open_positions"] == int(phase == "open")
     assert h["falcon_paper_epoch_simulated_disaster_closes"] == int(phase != "open")
     assert h["falcon_paper_epoch_pending_outcome"] == h["falcon_paper_epoch_lifecycle_outbox_pending"] == 0
@@ -337,7 +345,7 @@ def main():
         simulate(sys.argv[1], Path(sys.argv[2]))
         return
     modes = ("--runtime", "--scanner", "--race", "--fail-signals", "--fail-events",
-             "--seen-conflict", "--lost-selectors", "--mounted")
+             "--seen-conflict", "--lost-selectors", "--mounted", "--lost-projection")
     if sys.argv[1:] and (len(sys.argv) != 2 or sys.argv[1] not in modes):
         raise SystemExit("Expected no flags or one of: " + ", ".join(modes))
     allowed = ("SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "PATH", "LANG", "LC_ALL")

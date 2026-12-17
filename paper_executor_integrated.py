@@ -211,6 +211,13 @@ def _falcon_paper_reconciliation_gate() -> Dict[str, Any]:
                 "blocked": True,
                 "status": "FALCON_PAPER_RECONCILIATION_REQUIRED_IN_MEMORY",
             }
+        if isinstance(falcon_health, dict):
+            projection_status = falcon_health.get("falcon_paper_epoch_projection_status")
+            if projection_status in (
+                "FALCON_PAPER_EPOCH_REDIS_PROJECTION_CONFLICT",
+                "FALCON_PAPER_EPOCH_REDIS_PROJECTION_UNAVAILABLE",
+            ):
+                return {"blocked": True, "status": projection_status}
         # The active manifest binds the unchanged legacy latch by digest and
         # explicitly quarantines that unresolved history. It must not block a
         # fresh epoch forever; the separate epoch latch/state gate below still
@@ -1247,6 +1254,7 @@ def get_falcon_paper_epoch_management_state() -> Dict[str, Any]:
         "falcon_paper_epoch_persistence_state_ready": True,
         "falcon_paper_epoch_persistence_state_status": state["status"],
         "falcon_paper_epoch_id": state["epoch_id"],
+        "falcon_paper_epoch_entry_count": len(state["positions"]),
         "positions": state["open_positions"],
         "pending_outcome": state["pending_outcome_count"],
         "falcon_paper_epoch_pending_outcome": state["pending_outcome_count"],
@@ -1707,6 +1715,20 @@ def execute_paper_from_engine(engine_payload: Dict[str, Any]) -> Dict[str, Any]:
                 "paper_executor_called": True,
             }}
 
+    # Obtain a fresh sample before taking the disk lock; recheck the exact
+    # admitted identities under that lock, including direct engine calls.
+    projection_ids = None
+    if (
+        epoch_context is not None
+        and not RUNTIME_DRAIN.is_draining()
+        and _falcon_paper_epoch_manager_gate(epoch_context)["ready"]
+    ):
+        try:
+            falcon = sys.modules["main"].LOADED_BOTS["FALCON"]
+            projection_ids = falcon._falcon_epoch_entry_evidence(epoch_context)
+        except Exception:
+            projection_ids = None
+
     with _PAPER_EXECUTION_LOCK, _epoch_entry_lease(epoch_context) as admitted:
         if not admitted:
             return {"ok": False, "payload": {
@@ -1946,6 +1968,15 @@ def execute_paper_from_engine(engine_payload: Dict[str, Any]) -> Dict[str, Any]:
             except Exception:
                 pass
             return {"ok": False, "payload": result}
+
+        if epoch_context is not None and projection_ids != tuple(row["trade_id"] for row in positions):
+            error = "FALCON_PAPER_EPOCH_REDIS_PROJECTION_UNVERIFIED"
+            return {"ok": False, "payload": {
+                "ok": False, "status": error, "errors": [error],
+                "version": VERSION, "generated_at": _now_br(),
+                "idempotency_key": idem,
+                "exchange_executor_called": False, "paper_executor_called": True,
+            }}
 
         if not seen_file_present:
             result = {

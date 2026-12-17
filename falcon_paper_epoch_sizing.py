@@ -196,3 +196,52 @@ def build_falcon_paper_epoch_plan(
             "paper_notional_usdt": notional,
         },
     }
+
+
+def epoch_entry_projections_match(context, positions, signals, events):
+    """Check derived Redis histories against the ordered, validated disk ledger.
+
+    Never use the short display reference as identity. A trimmed event stream
+    without evidence for each retained signal is insufficient for admission.
+    """
+    entries = [event for event in events if event.get("event_type") == "SIGNAL"]
+    retained = positions[-5000:]  # redis_list_append's signal retention
+    if len(signals) != len(retained) or len(entries) != len(retained):
+        return False
+    for position, signal, event in zip(retained, signals, entries):
+        plan = position["raw_plan"]
+        trade_id = position["trade_id"]
+        if any(row.get("paper_executor_trade_id") != trade_id for row in (signal, event)):
+            return False
+        try:
+            rebuilt = build_falcon_paper_epoch_plan(
+                signal,
+                paper_epoch_id=context.epoch_id,
+                signal_candle_cutoff_ms=context.signal_candle_cutoff_ms,
+                notional_usdt=plan["payload"]["paper_notional_usdt"],
+            )
+        except (ValueError, KeyError, TypeError):
+            return False
+        if rebuilt != plan:
+            return False
+        if any(
+            event.get(field) != signal.get(field)
+            for field in ("symbol", "setup", "side", "entry", "stop", "tp50", "risk_pct")
+        ):
+            return False
+        decision = event.get("execution_decision")
+        if (
+            not isinstance(decision, dict)
+            or decision.get("trade_id") != trade_id
+            or decision.get("idempotency_key") != plan["idempotency_key"]
+            or decision.get("allowed") is not True
+            or decision.get("status") != "PAPER_OPENED"
+            or decision.get("decision") != "PAPER_ACCEPTED"
+            or decision.get("paper_executor_called") is not True
+            or decision.get("paper_notional_usdt") != plan["capital_allocated"]
+            or any(decision.get(k) is not False for k in (
+                "sent", "send_attempted", "exchange_executor_called"
+            ))
+        ):
+            return False
+    return True

@@ -494,6 +494,9 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         return SimpleNamespace(
             HEALTH=health, MAX_OPEN_POSITIONS=10, FALCON_MODE="PAPER", FALCON_PAPER_EPOCH_CONFIGURED=True,
             FALCON_PAPER_EPOCH_CONTEXT=context, central_trade_registry=context.registry,
+            _falcon_epoch_entry_evidence=lambda ctx: tuple(
+                row["trade_id"] for row in json.loads(ctx.state_path("paper_positions").read_bytes())
+            ),
             **{attr: context.redis_key(key) for attr, key in epoch_registry.EPOCH_REDIS_BINDINGS.items()},
         )
 
@@ -2440,6 +2443,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             "_falcon_process_paper_entry_serialized",
             "_falcon_runtime_drain_denial",
             "_falcon_process_paper_epoch_entry",
+            "_falcon_epoch_entry_evidence",
             "_falcon_manage_paper_epoch_cycle",
             "scanner_loop",
             "_is_falcon_paper_legacy_state_key",
@@ -2590,6 +2594,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         module = ast.Module(body=sorted(selected, key=lambda node: node.lineno), type_ignores=[])
         exec(compile(module, str(ROOT / "bots" / "falcon.py"), "exec"), namespace)
 
+        falcon_runtime._falcon_epoch_entry_evidence = namespace["_falcon_epoch_entry_evidence"]
         # A real initial manager pass must establish runtime readiness before
         # the health endpoint and scanner are allowed to admit an entry.
         initial_manager_cycle = namespace["_falcon_manage_paper_epoch_cycle"]()
@@ -2631,6 +2636,36 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         trade_id = opened["positions"][0]["trade_id"]
         self.assertEqual(projected_signals[0]["paper_executor_trade_id"], trade_id)
         self.assertEqual(projected_events[0]["paper_executor_trade_id"], trade_id)
+
+        # The first fill must invalidate the manager's zero-entry sample.
+        # Neither the five-minute window nor direct engine admission may
+        # conceal a changed, missing or duplicated derived history.
+        sample = namespace["_falcon_epoch_entry_evidence"]
+        saved = dict(epoch_redis_values)
+        entry = projected_signals[0]
+        event = projected_events[0]
+        for key, rows in (
+            (epoch_signal_key, []),
+            (epoch_signal_key, [entry, entry]),
+            (epoch_signal_key, [{**entry, "paper_executor_trade_id": "wrong"}]),
+            (epoch_signal_key, [{**entry, "stop": 91.0}]),
+            (epoch_event_key, []),
+            (epoch_event_key, [{**event, "entry": 90.0}]),
+            (epoch_event_key, [{**event, "execution_decision": {
+                **event["execution_decision"], "sent": True,
+            }}]),
+        ):
+            with self.subTest(key=key, size=len(rows)):
+                epoch_redis_values[key] = json.dumps(rows)
+                self.assertIsNone(sample(context, manager_count=1))
+                self.assertFalse(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
+                epoch_redis_values.update(saved)
+        self.assertEqual(sample(context), (trade_id,))
+        with mock.patch.dict(namespace, bandwidth_redis_get=mock.Mock(side_effect=OSError("private"))):
+            self.assertTrue(sample(context, manager_count=1))
+            self.assertIsNone(sample(context))
+            self.assertNotIn("private", runtime_health.get("last_warning", ""))
+        self.assertEqual(epoch_redis_values, saved)
 
         # Simulate a process restart after durable entry: discard in-memory
         # manager readiness, reload the ACTIVE authority from its manifest,

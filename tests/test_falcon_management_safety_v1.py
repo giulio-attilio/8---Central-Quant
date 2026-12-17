@@ -65,6 +65,7 @@ def _load_functions(names: tuple[str, ...], globals_dict: dict) -> dict:
         selected.append(definitions[-1])
     module = ast.Module(body=sorted(selected, key=lambda node: node.lineno), type_ignores=[])
     namespace = dict(globals_dict)
+    namespace.setdefault("_falcon_epoch_entry_evidence", lambda *_a, **_kw: ())
     if "_falcon_process_paper_entry_serialized" in names:
         namespace.setdefault("RUNTIME_DRAIN", RuntimeDrainState())
     if "_falcon_manage_paper_epoch_cycle" in names:

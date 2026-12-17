@@ -808,7 +808,7 @@ def redis_get_json(key, default, *, strict=False):
             ]
         return data
     except Exception as exc:
-        HEALTH["last_warning"] = f"redis get {key}: {exc}"
+        HEALTH["last_warning"] = f"redis get {key}: {type(exc).__name__}"
         if strict:
             raise RuntimeError(f"redis get {key} failed") from None
         return default
@@ -2282,6 +2282,61 @@ def read_falcon_paper_epoch_events():
     ):
         return "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID", None
     return "CONFIGURED", epoch_events
+
+
+def _falcon_epoch_entry_evidence(context, *, manager_count=None):
+    """Verify projections outside the shared disk lock. Never repair Redis here.
+
+    The manager checks cold starts, ledger growth and every five minutes.
+    Each executor admission always needs a fresh sample, even within that TTL.
+    """
+    from falcon_paper_epoch_sizing import epoch_entry_projections_match
+    from paper_executor_integrated import falcon_paper_epoch_report_snapshot
+
+    with position_mutation_lock:
+        now = time.monotonic()
+        last = HEALTH.get("falcon_paper_epoch_projection_checked_monotonic")
+        if (
+            manager_count is not None
+            and manager_count == HEALTH.get("falcon_paper_epoch_projection_count")
+            and HEALTH.get("falcon_paper_epoch_projection_epoch") == context.epoch_id
+            and type(last) in (int, float) and 0 <= now - last < 300
+            and HEALTH.get("falcon_paper_epoch_projection_status") == "VERIFIED"
+        ):
+            return True
+        status = "FALCON_PAPER_EPOCH_REDIS_PROJECTION_UNAVAILABLE"
+        try:
+            if (
+                context != FALCON_PAPER_EPOCH_CONTEXT
+                or SIGNALS_KEY != context.redis_key("falcon:signals")
+                or FALCON_PAPER_EPOCH_EVENTS_KEY != context.redis_key("falcon:events")
+                or load_configured_active_falcon_paper_epoch_context() != context
+            ):
+                raise ValueError
+            try:
+                positions, _ = falcon_paper_epoch_report_snapshot(context.epoch_id)
+            except Exception:
+                # Disk validation takes precedence. The executor rechecks the
+                # ledger under lock; don't label a local failure as Redis loss.
+                return None
+            rows = redis_get_json(SIGNALS_KEY, [], strict=True)
+            signals = _falcon_paper_epoch_history_rows(SIGNALS_KEY, rows)
+            event_status, events = read_falcon_paper_epoch_events()
+            if event_status != "CONFIGURED" or signals is None:
+                raise ValueError
+            if epoch_entry_projections_match(context, positions, signals, events):
+                HEALTH["falcon_paper_epoch_projection_count"] = len(positions)
+                HEALTH["falcon_paper_epoch_projection_epoch"] = context.epoch_id
+                HEALTH["falcon_paper_epoch_projection_checked_monotonic"] = now
+                HEALTH["falcon_paper_epoch_projection_status"] = "VERIFIED"
+                return tuple(p["trade_id"] for p in positions)
+            status = "FALCON_PAPER_EPOCH_REDIS_PROJECTION_CONFLICT"
+        except Exception:
+            pass
+        HEALTH["falcon_paper_epoch_projection_status"] = status
+        HEALTH["falcon_paper_epoch_runtime_integration_ready"] = False
+        HEALTH["falcon_paper_epoch_runtime_integration_status"] = status
+        return None
 
 
 def get_last_candles_by_symbol():
@@ -16049,6 +16104,18 @@ def _falcon_manage_paper_epoch_cycle():
     management_only = (
         final_state.get("falcon_paper_epoch_management_only") is True
     )
+    projection_error = None
+    if not management_only and pending_outcome == 0:
+        if _falcon_epoch_entry_evidence(
+            epoch_context, manager_count=final_state.get("falcon_paper_epoch_entry_count")
+        ) is None:
+            projection_error = HEALTH.get("falcon_paper_epoch_projection_status")
+            if projection_error not in (
+                "FALCON_PAPER_EPOCH_REDIS_PROJECTION_CONFLICT",
+                "FALCON_PAPER_EPOCH_REDIS_PROJECTION_UNAVAILABLE",
+            ):
+                return fail("FALCON_PAPER_EPOCH_MANAGER_SNAPSHOT_INVALID")
+            management_only = True
     HEALTH["falcon_paper_epoch_manager_ready"] = True
     HEALTH["falcon_paper_epoch_manager_status"] = (
         "MANAGED_WITH_RECONCILIATION_REQUIRED"
@@ -16061,7 +16128,7 @@ def _falcon_manage_paper_epoch_cycle():
         pending_outcome == 0 and not management_only
     )
     HEALTH["falcon_paper_epoch_runtime_integration_status"] = (
-        "FALCON_PAPER_EPOCH_RECONCILIATION_REQUIRED_MANAGEMENT_ONLY"
+        projection_error or "FALCON_PAPER_EPOCH_RECONCILIATION_REQUIRED_MANAGEMENT_ONLY"
         if management_only
         else "FALCON_PAPER_EPOCH_RUNTIME_INTEGRATED"
         if pending_outcome == 0

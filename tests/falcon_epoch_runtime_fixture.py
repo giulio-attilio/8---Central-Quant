@@ -360,7 +360,7 @@ def check_central_exposure(main, client, auth, state, root, phase):
         mutating.assert_not_called()
 
 
-def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=False):
+def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=False, lost_projection=False):
     import socket
     assert socket.create_connection.__name__ == "forbidden"
     assert os.environ["CENTRAL_AUTO_START_RUNTIME"] == "false"
@@ -436,6 +436,8 @@ def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=Fals
 
     def get(key):
         touched.add(key)
+        if lost_projection and key == bot.SIGNALS_KEY:
+            return None
         return records.get(key)
 
     def put(key, value):
@@ -468,8 +470,22 @@ def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=Fals
         else:
             run_once(bot, "management", bot.management_loop, bot.MANAGEMENT_SLEEP_SECONDS)
         assert bot.HEALTH["falcon_paper_epoch_manager_ready"]
+        if phase == "open":
+            assert touched == {bot.SIGNALS_KEY, bot.FALCON_PAPER_EPOCH_EVENTS_KEY}
+            touched.clear()
         assert quote.call_count == int(phase == "close")
         health = read("health")
+        if lost_projection:
+            assert health["falcon_reconciliation_required"]
+            assert health["falcon_paper_epoch_admission_status"] == "FALCON_PAPER_EPOCH_REDIS_PROJECTION_CONFLICT"
+            assert not health["falcon_paper_epoch_runtime_integration_ready"]
+            assert not health["falcon_paper_epoch_admission_ready"]
+            assert read("falcon_epoch/state")["positions"][0]["status"] == "CLOSED"
+            accepted, detail = bot._falcon_process_paper_entry_serialized(dict(signal), {})
+            assert not accepted and not detail.get("paper_executor_called")
+            assert latch.read_bytes() == previous and not notify.called
+            assert not busy_at_write and touched <= allowed
+            return shutdown
         if latched:
             assert bot.HEALTH["falcon_paper_epoch_manager_status"] == "MANAGED_WITH_RECONCILIATION_REQUIRED"
             assert not health["falcon_paper_epoch_admission_ready"]
