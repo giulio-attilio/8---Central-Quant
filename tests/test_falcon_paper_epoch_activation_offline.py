@@ -285,6 +285,8 @@ def test_render_activation_rejects_source_commit_not_running_deploy_before_write
         (None, SOURCE_COMMIT),
         ("another-paper-epoch", SOURCE_COMMIT),
         (EPOCH_ID, "b" * 40),
+        (" " + EPOCH_ID, SOURCE_COMMIT),
+        (EPOCH_ID, SOURCE_COMMIT + " "),
     ],
 )
 def test_activation_rejects_missing_partial_or_mismatched_epoch_selectors_before_writes(
@@ -320,6 +322,83 @@ def test_activation_rejects_missing_partial_or_mismatched_epoch_selectors_before
     assert not attempt_path.exists()
     assert not receipt_path.exists()
     assert manifest_path.read_bytes() == manifest_before
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "error"),
+    [
+        (registry.EPOCH_ID_ENV, EPOCH_ID + " ", "SELECTOR_MISMATCH"),
+        (registry.EPOCH_SOURCE_COMMIT_ENV, " " + SOURCE_COMMIT, "SELECTOR_MISMATCH"),
+        ("CENTRAL_PAPER_EXECUTION_ENABLED", "1", "REQUIRES_PAPER_EXECUTION"),
+        ("CENTRAL_PAPER_EXECUTION_ENABLED", "true ", "REQUIRES_PAPER_EXECUTION"),
+        ("CENTRAL_DATA_DIR", "/data/other", "RUNTIME_DATA_ROOT_MISMATCH"),
+        ("RENDER_GIT_COMMIT", SOURCE_COMMIT + " ", "RUNTIME_SOURCE_COMMIT_MISMATCH"),
+    ],
+)
+def test_preflight_apply_and_restart_reject_same_invalid_binding(
+    tmp_path, monkeypatch, name, value, error
+):
+    redis = _set_safe_env(monkeypatch)
+    root, _, _ = _prepared_epoch(tmp_path)
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    if name in {"CENTRAL_DATA_DIR", "RENDER_GIT_COMMIT"}:
+        monkeypatch.setenv("RENDER", "true")
+        monkeypatch.setenv("RENDER_GIT_COMMIT", SOURCE_COMMIT)
+        monkeypatch.setenv("CENTRAL_DATA_DIR", "/data")
+        # Never point an apply test at a host's real mount, even on regression.
+        monkeypatch.setattr(activation, "_resolve_root", lambda _: pytest.fail("unexpected I/O"))
+    monkeypatch.setenv(name, value)
+    args = dict(data_root=root, epoch_id=EPOCH_ID, source_commit=SOURCE_COMMIT)
+    with pytest.raises(activation.EpochActivationError, match=error):
+        activation.inspect_falcon_paper_epoch_activation(**args)
+    with pytest.raises(activation.EpochActivationError, match=error):
+        activation.activate_falcon_paper_epoch(
+            **args, confirm_epoch_id=EPOCH_ID, confirm_source_commit=SOURCE_COMMIT
+        )
+    with pytest.raises(ValueError, match=error):
+        registry.load_configured_active_falcon_paper_epoch_context(data_root=root)
+    assert not redis.calls
+    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("when", (1, 2, 3))
+def test_selector_drift_during_redis_scan_never_releases_authority(
+    tmp_path, monkeypatch, when
+):
+    redis = _set_safe_env(monkeypatch)
+    root, legacy, epoch_dir = _prepared_epoch(tmp_path)
+    original = legacy.read_bytes()
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    scan = redis.scan
+
+    def drift(*args, **kwargs):
+        result = scan(*args, **kwargs)
+        if len(redis.calls) == when:
+            monkeypatch.setenv(registry.EPOCH_ID_ENV, EPOCH_ID + " ")
+        return result
+
+    monkeypatch.setattr(redis, "scan", drift)
+    args = dict(data_root=root, epoch_id=EPOCH_ID, source_commit=SOURCE_COMMIT,
+                confirm_epoch_id=EPOCH_ID, confirm_source_commit=SOURCE_COMMIT)
+    guard = epoch_dir.parent / registry.GLOBAL_ACTIVATION_GUARD_FILENAME
+    if when < 3:
+        with pytest.raises(activation.EpochActivationError, match="SELECTOR_MISMATCH"):
+            activation.activate_falcon_paper_epoch(**args)
+        assert not (epoch_dir / registry.ACTIVATION_RECEIPT_FILENAME).exists()
+    else:
+        result = activation.activate_falcon_paper_epoch(**args)
+        assert result["ok"] is False and result["review_required"] is True
+        assert result["status"] == "FALCON_PAPER_EPOCH_ACTIVE_POSTCHECK_FAILED"
+    assert len(redis.calls) == when
+    assert legacy.read_bytes() == original
+    if when == 1:
+        assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+        assert not guard.exists()
+    else:
+        assert guard.is_file() and (epoch_dir / registry.ACTIVATION_ATTEMPT_FILENAME).is_file()
+        monkeypatch.setenv(registry.EPOCH_ID_ENV, EPOCH_ID)
+        with pytest.raises(ValueError):
+            registry.load_configured_active_falcon_paper_epoch_context(data_root=root)
 
 
 def test_activation_rejects_manifest_changed_after_preflight_before_attempt_write(

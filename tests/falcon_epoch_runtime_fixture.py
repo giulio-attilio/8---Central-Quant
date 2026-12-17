@@ -378,6 +378,10 @@ def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=Fals
     ):
         import central_wsgi
     main = central_wsgi.central_main
+    if root == Path("/data"):
+        assert main._central_persistent_registry_startup_admission_v1() == {
+            "ok": True, "status": "PERSISTENT_TRADE_REGISTRY_READY",
+        }
     assert not main.CENTRAL_RUNTIME_STARTED and not main.CENTRAL_RUNTIME_READY
     client = central_wsgi.app.test_client()
     prefix = "/paper_integrated/"

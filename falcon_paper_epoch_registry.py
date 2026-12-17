@@ -114,7 +114,7 @@ def render_source_commit_matches(source_commit: str) -> bool:
     """Require Render epoch operations to name the commit actually deployed."""
     if os.environ.get("RENDER", "").strip().lower() != "true":
         return True
-    deployed_commit = str(os.environ.get("RENDER_GIT_COMMIT") or "").strip()
+    deployed_commit = os.environ.get("RENDER_GIT_COMMIT", "")
     return bool(
         _GIT_SHA.fullmatch(source_commit)
         and _GIT_SHA.fullmatch(deployed_commit)
@@ -794,15 +794,40 @@ def load_configured_active_falcon_paper_epoch_context(
     if not epoch_id or not source_commit:
         raise ValueError("FALCON_PAPER_EPOCH_CONFIGURATION_INCOMPLETE")
 
-    # Restart must attest the same explicit PAPER controls as activation.
-    # Do not infer readiness from absent settings when an epoch is selected.
+    validate_falcon_paper_epoch_environment(
+        epoch_id=epoch_id, source_commit=source_commit, data_root=data_root
+    )
+    return load_active_falcon_paper_epoch_context(
+        epoch_id,
+        expected_source_commit=source_commit,
+        data_root=data_root,
+    )
+
+
+def validate_falcon_paper_epoch_environment(
+    *, epoch_id: str, source_commit: str, data_root: Path | str | None
+) -> None:
+    """Activation and cold start must agree before granting any authority."""
+    if (
+        not _SAFE_EPOCH_ID.fullmatch(epoch_id)
+        or not _GIT_SHA.fullmatch(source_commit)
+        or os.environ.get(EPOCH_ID_ENV) != epoch_id
+        or os.environ.get(EPOCH_SOURCE_COMMIT_ENV) != source_commit
+    ):
+        raise ValueError("FALCON_PAPER_EPOCH_SELECTOR_MISMATCH")
+    if not render_source_commit_matches(source_commit):
+        raise ValueError("FALCON_PAPER_EPOCH_RUNTIME_SOURCE_COMMIT_MISMATCH")
+    if os.environ.get("RENDER", "").strip().lower() == "true":
+        runtime_root = resolve_paper_data_dir(__file__)
+        if runtime_root != Path("/data") or (
+            data_root is not None and Path(data_root) != runtime_root
+        ):
+            raise ValueError("FALCON_PAPER_EPOCH_RUNTIME_DATA_ROOT_MISMATCH")
     falcon_mode = os.environ.get("FALCON_MODE", "").strip().upper()
     if falcon_mode != "PAPER":
         raise ValueError("FALCON_PAPER_EPOCH_REQUIRES_PAPER_MODE")
-    paper_enabled = os.environ.get(
-        "CENTRAL_PAPER_EXECUTION_ENABLED", "false"
-    ).strip().lower()
-    if paper_enabled not in _TRUE_ENV_VALUES:
+    # Use exactly the parser in paper_executor_integrated.PAPER_EXECUTION_ENABLED.
+    if os.environ.get("CENTRAL_PAPER_EXECUTION_ENABLED", "").lower() != "true":
         raise ValueError("FALCON_PAPER_EPOCH_REQUIRES_PAPER_EXECUTION")
     if os.environ.get("BROKER_DRY_RUN", "").strip().lower() not in _TRUE_ENV_VALUES:
         raise ValueError("FALCON_PAPER_EPOCH_REQUIRES_BROKER_DRY_RUN")
@@ -820,14 +845,9 @@ def load_configured_active_falcon_paper_epoch_context(
         if normalized_value not in _FALSE_ENV_VALUES:
             raise ValueError("FALCON_PAPER_EPOCH_REAL_CAPABILITY_SETTING_INVALID")
 
-    return load_active_falcon_paper_epoch_context(
-        epoch_id,
-        expected_source_commit=source_commit,
-        data_root=data_root,
-    )
-
 
 __all__ = [
+    "validate_falcon_paper_epoch_environment",
     "falcon_paper_epoch_isolation_required",
     "falcon_paper_epoch_modes_are_paper",
     "falcon_paper_epoch_stop_is_consistent",

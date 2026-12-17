@@ -9,8 +9,10 @@ Use --seen-conflict to corrupt only the synthetic marker between worker starts.
 Use --lost-selectors to restart without routing configuration while a trade is open.
 Use --scanner for synthetic OHLCV through the actual Falcon scanner and analyzer.
 Use --race for concurrent PAPER admission, management, authenticated HTTP and drain.
+Use --mounted only under Linux bwrap --unshare-all with --tmpfs /data and a
+read-only isolated export at /tmp/cq-rehearsal-mount/release. No host disk.
 """
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 import json
@@ -30,10 +32,51 @@ COMMIT = "a" * 40  # fixture, not an assertion of production release identity
 LATCH = b'{"version":"FALCON_PAPER_PERSISTENCE_LATCH_V1","reconciliation_required":true,"reason":"FALCON_ACCEPTED_SIGNAL_RECONCILIATION_REQUIRED"}'
 
 
+def require_disposable_mount(root):
+    # Both the parent and each worker must pass before touching any files.
+    if not (__debug__ and sys.flags.isolated and sys.dont_write_bytecode
+            and sys.platform == "linux" and root == Path("/data")
+            and PROJECT == Path("/tmp/cq-rehearsal-mount/release")):
+        raise SystemExit("--mounted requires a disposable bwrap sandbox")
+    assert not any(key.startswith("RENDER") for key in os.environ)
+    assert Path("/proc/1/comm").read_text().strip() == "bwrap"
+    assert not Path("/mnt/c").exists() and not (PROJECT / ".env").exists()
+    assert os.statvfs(PROJECT).f_flag & os.ST_RDONLY
+    interfaces = Path("/proc/net/dev").read_text().splitlines()[2:]
+    assert [row.partition(":")[0].strip() for row in interfaces] == ["lo"]
+    mounts = Path("/proc/self/mountinfo").read_text().splitlines()
+    for target in ("/", "/data"):
+        rows = [line for line in mounts if line.split()[4] == target]
+        assert len(rows) == 1 and " - tmpfs tmpfs " in rows[0]
+    assert not any(row.split()[4].startswith("/data/") for row in mounts)
+    assert root.is_mount() and not root.is_symlink()
+    assert root.stat().st_dev != root.parent.stat().st_dev
+
+
+def synthetic_registry():
+    # Exercise a nonempty shared registry without using production identifiers.
+    return json.dumps({
+        "ok": True, "version": "offline-legacy",
+        "open_trades": {
+            f"legacy-{i}": dict(bot="TURTLE" if i else "FALCON", trade_id=f"legacy-{i}",
+                                mode="PAPER", status="OPEN" if i < 9 else "MISSING_FROM_BOTS")
+            for i in range(101)
+        },
+        "closed_trades": [
+            dict(bot="TURTLE", trade_id=f"closed-{i}", mode="PAPER", status="CLOSED", filler="a" * 3115)
+            for i in range(5913)
+        ],
+    }, separators=(",", ":")).encode()
+
+
 def simulate(phase, root):
     assert os.environ.pop("CQ_OFFLINE_RESTART_ROOT", "") == str(root)
-    assert root.parent == Path(tempfile.gettempdir()).resolve()
-    assert root.is_dir() and root.name.startswith("cq-synthetic-restart-")
+    runtime = os.environ.pop("CQ_OFFLINE_RUNTIME", "")
+    if runtime == "--mounted":
+        require_disposable_mount(root)
+    else:
+        assert root.parent == Path(tempfile.gettempdir()).resolve()
+        assert root.is_dir() and root.name.startswith("cq-synthetic-restart-")
     assert not root.is_symlink() and not (root / ".env").exists()
     guards = runpy.run_path(str(PROJECT / "tests/run_falcon_pilot_minimal_offline.py"))
     assert guards["socket"].create_connection is guards["forbidden"]
@@ -49,8 +92,11 @@ def simulate(phase, root):
         CENTRAL_REAL_EXECUTION_ENABLED="false", ENABLE_REAL_TRADING="false",
         CENTRAL_REAL_PILOT_ENABLED="false", FALCON_PAPER_NOTIONAL_USDT="10",
     )
+    if runtime == "--mounted":
+        os.environ.update(RENDER="true", RENDER_SERVICE_ID="synthetic", RENDER_GIT_COMMIT=COMMIT,
+                          TRADE_REGISTRY_FILE=str(root / "trade_registry.json"))
     if phase == "unbound":
-        assert os.environ.get("CQ_OFFLINE_RUNTIME") == "--lost-selectors"
+        assert runtime in ("--lost-selectors", "--mounted")
         os.environ.pop("CENTRAL_FALCON_PAPER_EPOCH_ID")
         os.environ.pop("CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT")
     import falcon_paper_epoch_registry as registry
@@ -66,15 +112,17 @@ def simulate(phase, root):
     assert executor.REAL_EXECUTION_ENABLED is False
     args = dict(data_root=root, epoch_id=EPOCH, source_commit=COMMIT)
     latch = root / registry.LEGACY_LATCH_FILENAME
-    runtime = os.environ.pop("CQ_OFFLINE_RUNTIME", "")
     if phase == "open":
-        assert not list(root.iterdir())
+        if runtime == "--mounted":
+            assert list(root.iterdir()) == [root / "trade_registry.json"]
+        else:
+            assert not list(root.iterdir())
         with latch.open("xb") as handle:
             handle.write(LATCH)
         scan = SimpleNamespace(scan=lambda cursor, match, count: (0, []))
         with ExitStack() as setup:
             setup.enter_context(patch.object(activation, "_redis_client_from_env", return_value=scan))
-            if runtime == "--scanner":
+            if runtime in ("--scanner", "--mounted"):
                 # Fixed activation boundary: 09:45 NY on the preceding session.
                 for module in (staging, activation):
                     clock = setup.enter_context(patch.object(module, "datetime", wraps=datetime))
@@ -166,7 +214,8 @@ def simulate(phase, root):
     if runtime:
         fixture = runpy.run_path(str(HERE.with_name("falcon_epoch_runtime_fixture.py")))
         shutdown = fixture["runtime_cycle"](
-            phase, ctx, signal, root, failure, scanner=runtime == "--scanner", race=runtime == "--race"
+            phase, ctx, signal, root, failure, scanner=runtime in ("--scanner", "--mounted"),
+            race=runtime == "--race",
         )
     else:
         sys.modules["main"] = SimpleNamespace(
@@ -288,23 +337,38 @@ def main():
         simulate(sys.argv[1], Path(sys.argv[2]))
         return
     modes = ("--runtime", "--scanner", "--race", "--fail-signals", "--fail-events",
-             "--seen-conflict", "--lost-selectors")
+             "--seen-conflict", "--lost-selectors", "--mounted")
     if sys.argv[1:] and (len(sys.argv) != 2 or sys.argv[1] not in modes):
         raise SystemExit("Expected no flags or one of: " + ", ".join(modes))
     allowed = ("SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "PATH", "LANG", "LC_ALL")
     env = {key: os.environ[key] for key in allowed if key in os.environ}
     if sys.argv[1:]:
         env["CQ_OFFLINE_RUNTIME"] = sys.argv[1]
-    with tempfile.TemporaryDirectory(prefix="cq-synthetic-restart-") as data:
+    mounted = sys.argv[1:] == ["--mounted"]
+    if mounted:
+        require_disposable_mount(Path("/data"))
+        assert not list(Path("/data").iterdir())
+        shared = Path("/data/trade_registry.json")
+        original = synthetic_registry()
+        with shared.open("xb") as handle:
+            handle.write(original)
+        initial = shared.stat()
+    store = nullcontext("/data") if mounted else tempfile.TemporaryDirectory(prefix="cq-synthetic-restart-")
+    with store as data:
         env["CQ_OFFLINE_RESTART_ROOT"] = str(Path(data).resolve())
         phases = ("open", "close", "replay")
-        if sys.argv[1:] == ["--lost-selectors"]:
+        if mounted or sys.argv[1:] == ["--lost-selectors"]:
             phases = ("open", "unbound", "close", "replay")
         for phase in phases:
             subprocess.run(
                 [sys.executable, "-I", "-B", str(HERE), phase, str(Path(data).resolve())],
                 env=env, check=True, timeout=75,
             )
+            if mounted:
+                current = shared.stat()
+                assert current.st_ino == initial.st_ino and current.st_mtime_ns == initial.st_mtime_ns
+                assert shared.read_bytes() == original
+                print(f"{phase}: synthetic shared registry unchanged ({len(original)} bytes)")
 
 
 if __name__ == "__main__":

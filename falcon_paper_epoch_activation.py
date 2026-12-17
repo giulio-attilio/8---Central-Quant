@@ -22,8 +22,6 @@ from falcon_paper_epoch_registry import (
     ACTIVATION_RECEIPT_FILENAME,
     ACTIVATION_RECEIPT_VERSION,
     EPOCHS_DIRECTORY,
-    EPOCH_ID_ENV,
-    EPOCH_SOURCE_COMMIT_ENV,
     EPOCH_STATE_FILES,
     GLOBAL_ACTIVATION_GUARD_FILENAME,
     LEGACY_LATCH_FILENAME,
@@ -37,7 +35,7 @@ from falcon_paper_epoch_registry import (
     _verify_single_active_epoch as _verify_epoch_directory,
     load_active_falcon_paper_epoch_context,
     load_prepared_falcon_paper_epoch_registry,
-    render_source_commit_matches,
+    validate_falcon_paper_epoch_environment,
 )
 from paper_state_storage import (
     _open_parent_under_root,
@@ -51,8 +49,6 @@ from paper_state_storage import (
 _SAFE_EPOCH_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
 _GIT_SHA = re.compile(r"^[0-9a-f]{40}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
-_TRUE = frozenset({"1", "true", "yes", "sim", "on"})
-_FALSE = frozenset({"0", "false", "no", "off"})
 _ACTIVATION_ATTEMPT_FILENAME = ACTIVATION_ATTEMPT_FILENAME
 _GLOBAL_ACTIVATION_GUARD_FILENAME = GLOBAL_ACTIVATION_GUARD_FILENAME
 
@@ -216,33 +212,15 @@ def _unlink_regular_under_root(path: Path, root: Path) -> None:
             os.close(root_fd)
 
 
-def _validate_paper_environment(*, epoch_id: str, source_commit: str) -> None:
-    if os.environ.get("FALCON_MODE", "").strip().upper() != "PAPER":
-        raise EpochActivationError("FALCON_PAPER_EPOCH_REQUIRES_PAPER_MODE")
-    if (
-        os.environ.get("CENTRAL_PAPER_EXECUTION_ENABLED", "").strip().lower()
-        not in _TRUE
-    ):
-        raise EpochActivationError("FALCON_PAPER_EPOCH_REQUIRES_PAPER_EXECUTION")
-    if os.environ.get("BROKER_DRY_RUN", "").strip().lower() not in _TRUE:
-        raise EpochActivationError("FALCON_PAPER_EPOCH_REQUIRES_BROKER_DRY_RUN")
-    for name in (
-        "ENABLE_REAL_TRADING",
-        "CENTRAL_REAL_EXECUTION_ENABLED",
-        "CENTRAL_REAL_PILOT_ENABLED",
-    ):
-        value = os.environ.get(name)
-        if value is None or value.strip().lower() not in _FALSE:
-            raise EpochActivationError("FALCON_PAPER_EPOCH_LIVE_GUARD_INVALID")
-    selected_epoch_id = os.environ.get(EPOCH_ID_ENV, "").strip()
-    selected_source_commit = os.environ.get(EPOCH_SOURCE_COMMIT_ENV, "").strip()
-    if (
-        not _SAFE_EPOCH_ID.fullmatch(selected_epoch_id)
-        or not _GIT_SHA.fullmatch(selected_source_commit)
-        or selected_epoch_id != epoch_id
-        or selected_source_commit != source_commit
-    ):
-        raise EpochActivationError("FALCON_PAPER_EPOCH_SELECTOR_MISMATCH")
+def _validate_paper_environment(
+    *, epoch_id: str, source_commit: str, data_root: Path | str
+) -> None:
+    try:
+        validate_falcon_paper_epoch_environment(
+            epoch_id=epoch_id, source_commit=source_commit, data_root=data_root
+        )
+    except ValueError as exc:
+        raise EpochActivationError(str(exc)) from exc
 
 
 def _resolve_root(data_root: Path | str) -> Path:
@@ -399,11 +377,7 @@ def inspect_falcon_paper_epoch_activation(
         raise EpochActivationError("FALCON_PAPER_EPOCH_ID_INVALID")
     if not isinstance(source_commit, str) or not _GIT_SHA.fullmatch(source_commit):
         raise EpochActivationError("FALCON_PAPER_EPOCH_SOURCE_COMMIT_INVALID")
-    if not render_source_commit_matches(source_commit):
-        raise EpochActivationError(
-            "FALCON_PAPER_EPOCH_RUNTIME_SOURCE_COMMIT_MISMATCH"
-        )
-    _validate_paper_environment(epoch_id=epoch_id, source_commit=source_commit)
+    _validate_paper_environment(epoch_id=epoch_id, source_commit=source_commit, data_root=data_root)
     root = _resolve_root(data_root)
     _verify_single_active_epoch(root, epoch_id)
     epoch_dir, manifest_text, manifest = _validate_epoch_state(
@@ -415,6 +389,7 @@ def inspect_falcon_paper_epoch_activation(
     if latch_digest != manifest.get("legacy_latch_sha256"):
         raise EpochActivationError("FALCON_PAPER_EPOCH_LEGACY_LATCH_MISMATCH")
     redis_namespace_audit = _audit_empty_epoch_redis_namespace(epoch_id)
+    _validate_paper_environment(epoch_id=epoch_id, source_commit=source_commit, data_root=root)
     return {
         "ok": True,
         "status": "FALCON_PAPER_EPOCH_ACTIVATION_PREFLIGHT_OK",
@@ -448,6 +423,8 @@ def activate_falcon_paper_epoch(
     preflight = inspect_falcon_paper_epoch_activation(
         data_root=data_root, epoch_id=epoch_id, source_commit=source_commit
     )
+    # The preflight can spend time scanning Redis. Recheck before creating any guard.
+    _validate_paper_environment(epoch_id=epoch_id, source_commit=source_commit, data_root=data_root)
     root = _resolve_root(data_root)
     epochs_root = root / EPOCHS_DIRECTORY
     global_guard = epochs_root / _GLOBAL_ACTIVATION_GUARD_FILENAME
@@ -518,6 +495,7 @@ def activate_falcon_paper_epoch(
     # namespace must remain empty immediately before committing the receipt.
     redis_namespace_audit = _audit_empty_epoch_redis_namespace(epoch_id)
 
+    _validate_paper_environment(epoch_id=epoch_id, source_commit=source_commit, data_root=root)
     activated_at_dt = datetime.now(timezone.utc)
     activated_at = activated_at_dt.isoformat()
     # The staging cutoff can become stale while a candidate waits for review or
@@ -557,6 +535,7 @@ def activate_falcon_paper_epoch(
     )
     _verify_activation_record(global_guard, guard_record)
     _verify_activation_record(attempt_path, attempt_record)
+    _validate_paper_environment(epoch_id=epoch_id, source_commit=source_commit, data_root=root)
     if current_text != manifest_text:
         raise EpochActivationError(
             "FALCON_PAPER_EPOCH_MANIFEST_CHANGED_SINCE_PREFLIGHT"
@@ -602,6 +581,7 @@ def activate_falcon_paper_epoch(
         # A final bounded read under the guard detects late Redis writes.
         # SCAN is not a distributed lock; other writers must remain quiescent.
         _audit_empty_epoch_redis_namespace(epoch_id)
+        _validate_paper_environment(epoch_id=epoch_id, source_commit=source_commit, data_root=root)
         _verify_single_active_epoch(root, epoch_id, allow_global_guard=True)
         load_active_falcon_paper_epoch_context(
             epoch_id,
