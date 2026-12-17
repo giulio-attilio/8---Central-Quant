@@ -368,6 +368,64 @@ def _assert_regular_path(path: Path, *, missing_error: str) -> None:
         raise FileNotFoundError(missing_error)
 
 
+def _verify_prepared_sibling(child: Path) -> None:
+    """An unselected epoch must be unambiguously staged, never mid-activation."""
+    path = child / MANIFEST_FILENAME
+    review = "FALCON_PAPER_EPOCH_DIRECTORY_REVIEW_REQUIRED"
+    try:
+        _assert_regular_path(path, missing_error=review)
+        manifest = json.loads(
+            read_paper_text(path, encoding="utf-8", max_bytes=MANIFEST_MAX_BYTES)
+        )
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ValueError(review) from exc
+    if not isinstance(manifest, dict):
+        raise ValueError(review)
+    if manifest.get("status") == "ACTIVE":
+        raise ValueError("FALCON_PAPER_EPOCH_OTHER_ACTIVE_EPOCH_EXISTS")
+    if not _SAFE_EPOCH_ID.fullmatch(child.name) or "activation" in manifest:
+        raise ValueError(review)
+    # A staged candidate may belong to another release; it confers no authority.
+    try:
+        _validate_manifest(
+            manifest, child.name, manifest.get("source_commit"), expected_status="PREPARED"
+        )
+    except ValueError as exc:
+        raise ValueError(review) from exc
+    for name in (ACTIVATION_RECEIPT_FILENAME, ACTIVATION_ATTEMPT_FILENAME):
+        try:
+            (child / name).lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ValueError("FALCON_PAPER_EPOCH_ACTIVATION_LOCKED_FOR_REVIEW") from exc
+        raise ValueError("FALCON_PAPER_EPOCH_ACTIVATION_LOCKED_FOR_REVIEW")
+
+
+def _verify_single_active_epoch(
+    root: Path, target_epoch_id: str, *, allow_global_guard: bool = False
+) -> None:
+    """Check all siblings on activation and every ACTIVE load, even cache hits."""
+    epochs_root = root / EPOCHS_DIRECTORY
+    if epochs_root.is_symlink():
+        raise ValueError("FALCON_PAPER_EPOCH_SYMLINK_REJECTED")
+    try:
+        with os.scandir(epochs_root) as entries:
+            for entry in entries:
+                if entry.name == GLOBAL_ACTIVATION_GUARD_FILENAME:
+                    if allow_global_guard and entry.is_file(follow_symlinks=False):
+                        continue
+                    raise ValueError("FALCON_PAPER_EPOCH_ACTIVATION_LOCKED_FOR_REVIEW")
+                if not entry.is_dir(follow_symlinks=False):
+                    raise ValueError("FALCON_PAPER_EPOCH_DIRECTORY_REVIEW_REQUIRED")
+                if entry.name != target_epoch_id:
+                    _verify_prepared_sibling(Path(entry.path))
+    except FileNotFoundError as exc:
+        raise ValueError("FALCON_PAPER_EPOCH_DIRECTORY_MISSING") from exc
+    except OSError as exc:
+        raise ValueError("FALCON_PAPER_EPOCH_DIRECTORY_UNREADABLE") from exc
+
+
 def _load_registry_module(epoch_id: str, registry_path: Path, module_path: Path) -> ModuleType:
     cache_key = (epoch_id, str(registry_path))
     with _MODULE_CACHE_LOCK:
@@ -568,6 +626,9 @@ def _load_falcon_paper_epoch_registry(
             != activation.get("pre_activation_manifest_sha256")
         ):
             raise ValueError("FALCON_PAPER_EPOCH_ACTIVATION_REVIEW_REQUIRED")
+        _verify_single_active_epoch(
+            root, epoch_id, allow_global_guard=allow_activation_guarded_state
+        )
     _validate_legacy_latch(root, manifest)
 
     module_path = Path(__file__).resolve().with_name(REGISTRY_MODULE_FILENAME)

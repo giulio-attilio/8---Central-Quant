@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import platform
+import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -573,6 +574,22 @@ def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=Fals
         if scanner:
             check_central_exposure(main, client, auth, state, root, phase)
             assert read("falcon_epoch/state")["positions"] == state["positions"]
+            if phase == "open":
+                # Keep the same worker and heartbeat; only disk authority changes.
+                with tempfile.TemporaryDirectory(dir=ctx.epoch_dir.parent) as conflict:
+                    (Path(conflict) / "manifest.json").write_bytes(b'{"status":"ACTIVE"}')
+                    with patch.object(bot.redis, "get") as fetch:
+                        blocked = client.get(prefix + "health", auth=auth).get_json()
+                        assert blocked["falcon_paper_epoch_admission_ready"] is False
+                        assert blocked["falcon_paper_epoch_runtime_integration_ready"] is False
+                        assert blocked["falcon_paper_epoch_open_positions"] is None
+                        denied = client.get(prefix + "falcon_epoch/state", auth=auth).get_json()
+                        assert denied["ok"] is False and denied["positions"] is None
+                        response = client.get(prefix + "falcon_epoch/events", auth=auth)
+                        assert response.status_code == 503
+                        assert response.get_json()["events"] is None
+                        fetch.assert_not_called()
+                assert read("falcon_epoch/events")["events"] == events["events"]
         assert state["count"] == 1 and len(state["open_positions"]) == int(phase == "open")
         position, = state["positions"]
         assert position["simulated_fill"]["filled_quantity"] == 0.1

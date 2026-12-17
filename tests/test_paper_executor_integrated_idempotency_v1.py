@@ -2410,6 +2410,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             "position_mutation_lock": threading.RLock(),
             "FALCON_PAPER_EPOCH_CONFIGURED": True,
             "FALCON_PAPER_EPOCH_CONTEXT": context,
+            "load_configured_active_falcon_paper_epoch_context": lambda: context,
             "FALCON_MODE": "PAPER",
             "MAX_OPEN_POSITIONS": 10,
             "HEALTH": runtime_health,

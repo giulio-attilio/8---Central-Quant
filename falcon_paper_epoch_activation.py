@@ -34,6 +34,7 @@ from falcon_paper_epoch_registry import (
     REDIS_NAMESPACE_SCAN_MAX_CALLS,
     _assert_regular_path,
     _validate_redis_namespace_audit,
+    _verify_single_active_epoch as _verify_epoch_directory,
     load_active_falcon_paper_epoch_context,
     load_prepared_falcon_paper_epoch_registry,
     render_source_commit_matches,
@@ -265,58 +266,10 @@ def _resolve_root(data_root: Path | str) -> Path:
 def _verify_single_active_epoch(
     root: Path, target_epoch_id: str, *, allow_global_guard: bool = False
 ) -> None:
-    epochs_root = root / EPOCHS_DIRECTORY
-    if epochs_root.is_symlink():
-        raise EpochActivationError("FALCON_PAPER_EPOCH_SYMLINK_REJECTED")
-    if not epochs_root.exists():
-        raise EpochActivationError("FALCON_PAPER_EPOCH_DIRECTORY_MISSING")
     try:
-        children = list(epochs_root.iterdir())
-    except OSError as exc:
-        raise EpochActivationError("FALCON_PAPER_EPOCH_DIRECTORY_UNREADABLE") from exc
-    active_count = 0
-    for child in children:
-        if child.name == _GLOBAL_ACTIVATION_GUARD_FILENAME:
-            if allow_global_guard and child.is_file() and not child.is_symlink():
-                continue
-            raise EpochActivationError("FALCON_PAPER_EPOCH_ACTIVATION_LOCKED_FOR_REVIEW")
-        if child.is_symlink() or not child.is_dir():
-            raise EpochActivationError("FALCON_PAPER_EPOCH_DIRECTORY_REVIEW_REQUIRED")
-        if child.name == target_epoch_id:
-            continue
-        manifest_path = child / MANIFEST_FILENAME
-        if not manifest_path.exists():
-            raise EpochActivationError("FALCON_PAPER_EPOCH_DIRECTORY_REVIEW_REQUIRED")
-        manifest = _strict_json(manifest_path, max_bytes=16 * 1024)
-        if (
-            not isinstance(manifest, dict)
-            or manifest.get("status") not in {"PREPARED", "ACTIVE"}
-        ):
-            raise EpochActivationError("FALCON_PAPER_EPOCH_DIRECTORY_REVIEW_REQUIRED")
-        if manifest.get("status") == "ACTIVE":
-            active_count += 1
-            continue
-        # A prior interrupted activation may have lost its global guard while
-        # leaving its per-epoch durable receipt/attempt marker. Do not activate
-        # a different epoch over that evidence; require explicit operator review.
-        for marker_name in (
-            ACTIVATION_RECEIPT_FILENAME,
-            _ACTIVATION_ATTEMPT_FILENAME,
-        ):
-            marker_path = child / marker_name
-            try:
-                marker_path.lstat()
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                raise EpochActivationError(
-                    "FALCON_PAPER_EPOCH_ACTIVATION_LOCKED_FOR_REVIEW"
-                ) from exc
-            raise EpochActivationError(
-                "FALCON_PAPER_EPOCH_ACTIVATION_LOCKED_FOR_REVIEW"
-            )
-    if active_count:
-        raise EpochActivationError("FALCON_PAPER_EPOCH_OTHER_ACTIVE_EPOCH_EXISTS")
+        _verify_epoch_directory(root, target_epoch_id, allow_global_guard=allow_global_guard)
+    except ValueError as exc:
+        raise EpochActivationError(str(exc)) from exc
 
 
 def _validate_epoch_state(

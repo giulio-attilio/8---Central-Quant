@@ -171,6 +171,9 @@ def _runtime(
         "redis_get_json": lambda _key, default, *, strict=False: list(default) if isinstance(default, list) else default,
         "redis_set_json": lambda _key, _value: True,
     }
+    namespace["load_configured_active_falcon_paper_epoch_context"] = (
+        lambda: namespace["FALCON_PAPER_EPOCH_CONTEXT"]
+    )
     _load_functions(namespace)
     return namespace, fake
 
@@ -490,6 +493,32 @@ def test_get_events_quarantines_legacy_paper_and_unknown_mode_rows():
     assert namespace["HEALTH"]["falcon_paper_epoch_routing_status"] == (
         "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID"
     )
+
+
+def test_epoch_event_read_needs_current_authority_before_and_after_redis():
+    namespace, fake = _runtime("[]")
+    original = SimpleNamespace(epoch_id="epoch-1", signal_candle_cutoff_ms=100)
+    namespace.update(
+        FALCON_PAPER_EPOCH_CONFIGURED=True,
+        FALCON_PAPER_EPOCH_CONTEXT=original,
+        FALCON_PAPER_EPOCH_EVENTS_KEY="falcon:paper_epochs:epoch-1:events",
+    )
+    read = namespace["read_falcon_paper_epoch_events"]
+    invalid = ("FALCON_PAPER_EPOCH_CONFIGURATION_INVALID", None)
+
+    def conflict():
+        raise ValueError("FALCON_PAPER_EPOCH_OTHER_ACTIVE_EPOCH_EXISTS")
+
+    namespace["load_configured_active_falcon_paper_epoch_context"] = conflict
+    assert read() == invalid
+    namespace["load_configured_active_falcon_paper_epoch_context"] = lambda: None
+    assert read() == invalid
+    assert not fake.get_calls
+    changed = SimpleNamespace(epoch_id="epoch-1", signal_candle_cutoff_ms=101)
+    contexts = iter((original, changed))
+    namespace["load_configured_active_falcon_paper_epoch_context"] = lambda: next(contexts)
+    assert read() == invalid
+    assert len(fake.get_calls) == 1 and not fake.set_calls
 
 
 def test_epoch_event_read_failure_is_not_reported_as_empty_history():

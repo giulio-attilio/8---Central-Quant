@@ -492,6 +492,61 @@ def test_redis_namespace_audit_rejects_scan_count_outside_budget(scan_calls):
         epoch_registry._validate_redis_namespace_audit(audit, "epoch-audit-budget")
 
 
+@pytest.mark.parametrize(
+    "case,code",
+    [
+        ("second-active", "OTHER_ACTIVE_EPOCH_EXISTS"),
+        ("receipt", "ACTIVATION_LOCKED_FOR_REVIEW"),
+        ("attempt", "ACTIVATION_LOCKED_FOR_REVIEW"),
+        ("bad-id", "DIRECTORY_REVIEW_REQUIRED"),
+        ("bad-status", "DIRECTORY_REVIEW_REQUIRED"),
+        ("partial-activation", "DIRECTORY_REVIEW_REQUIRED"),
+        ("missing-manifest", "DIRECTORY_REVIEW_REQUIRED"),
+        ("broken-json", "DIRECTORY_REVIEW_REQUIRED"),
+        ("stray-file", "DIRECTORY_REVIEW_REQUIRED"),
+    ],
+)
+def test_active_reload_checks_siblings_before_reusing_registry(tmp_path, case, code):
+    load = epoch_registry.load_active_falcon_paper_epoch_context
+    args = dict(expected_source_commit=EXPECTED_COMMIT, data_root=tmp_path)
+    first = _write_prepared_epoch(tmp_path, "epoch-first", status="ACTIVE")
+    initial = load(first.name, **args)
+    sibling = _write_prepared_epoch(tmp_path, "epoch-other", source_commit="b" * 40)
+    assert load(first.name, **args).registry is initial.registry
+    path = sibling / epoch_registry.MANIFEST_FILENAME
+    if case == "second-active":
+        _activate_fixture_manifest(sibling)
+    elif case == "receipt":
+        (sibling / epoch_registry.ACTIVATION_RECEIPT_FILENAME).write_bytes(b"{}")
+    elif case == "attempt":
+        (sibling / epoch_registry.ACTIVATION_ATTEMPT_FILENAME).write_bytes(b"{}")
+    elif case == "missing-manifest":
+        (first.parent / "epoch-partial").mkdir()
+    elif case == "broken-json":
+        path.write_bytes(b"{")
+    elif case == "stray-file":
+        (first.parent / "unexpected").write_bytes(b"")
+    else:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data.update({
+            "bad-id": {"epoch_id": first.name},
+            "bad-status": {"status": []},
+            "partial-activation": {"activation": {}},
+        }[case])
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def snapshot():
+        return {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    with pytest.raises(ValueError, match=code):
+        load(first.name, **args)
+    if case == "second-active":
+        with pytest.raises(ValueError, match=code):
+            load(sibling.name, expected_source_commit="b" * 40, data_root=tmp_path)
+    assert snapshot() == before
+
+
 def test_active_context_rejects_interrupted_activation_attempt(tmp_path):
     epoch_id = "epoch-interrupted-attempt"
     epoch_dir = _write_prepared_epoch(tmp_path, epoch_id)

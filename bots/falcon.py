@@ -2245,16 +2245,31 @@ def get_events():
 
 def read_falcon_paper_epoch_events():
     """Return this read's status and rows together, without reading global events."""
-    epoch_id = getattr(FALCON_PAPER_EPOCH_CONTEXT, "epoch_id", None)
+    bound = FALCON_PAPER_EPOCH_CONTEXT
+    epoch_id = getattr(bound, "epoch_id", None)
     if not FALCON_PAPER_EPOCH_CONFIGURED or not isinstance(epoch_id, str) or not epoch_id.strip():
         return "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID", None
     epoch_events_key = FALCON_PAPER_EPOCH_EVENTS_KEY
     if epoch_events_key != f"falcon:paper_epochs:{epoch_id}:events":
         return "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID", None
+
+    # A worker can outlive a change of authority on disk. Never present its
+    # cached stream as active after a failed reload or a change during Redis I/O.
+    def authority_matches():
+        try:
+            current = load_configured_active_falcon_paper_epoch_context()
+            return current == bound and FALCON_PAPER_EPOCH_CONTEXT is bound
+        except Exception:
+            return False
+
+    if not authority_matches():
+        return "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID", None
     try:
         epoch_events = redis_get_json(epoch_events_key, [], strict=True)
     except Exception:
         return "FALCON_PAPER_EPOCH_EVENT_READ_FAILED", None
+    if not authority_matches():
+        return "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID", None
     if not isinstance(epoch_events, list) or any(
         not falcon_paper_epoch_modes_are_paper(event)
         or event.get("paper_epoch_id") != epoch_id
