@@ -1577,7 +1577,9 @@ def call_turtle_risk_guard(sig):
         dispatcher = globals().get("CENTRAL_CAN_OPEN_TRADE_DISPATCH")
         if callable(dispatcher):
             try:
-                data = dispatcher(payload)
+                from local_risk_dispatch import checked_local_risk_decision
+
+                data = checked_local_risk_decision(dispatcher(payload))
             except Exception:
                 return {
                     "ok": False,
@@ -1589,7 +1591,7 @@ def call_turtle_risk_guard(sig):
                     "payload": payload,
                     "version": TURTLE_RISK_GUARD_CONNECTOR_VERSION,
                 }
-            if not isinstance(data, dict) or type(data.get("allowed")) is not bool:
+            if data is None:
                 return {
                     "ok": False,
                     "allowed": False,

@@ -1869,7 +1869,9 @@ def central_can_open_trade(sig):
         dispatcher = globals().get("CENTRAL_CAN_OPEN_TRADE_DISPATCH")
         if PREDATOR_MODE in {"PAPER", "VERIFY"} and callable(dispatcher):
             try:
-                data = dispatcher(payload)
+                from local_risk_dispatch import checked_local_risk_decision
+
+                data = checked_local_risk_decision(dispatcher(payload))
             except Exception:
                 return {
                     "allowed": False,
@@ -1879,7 +1881,7 @@ def central_can_open_trade(sig):
                     "dispatch_transport": "IN_PROCESS",
                     "payload": payload,
                 }
-            if not isinstance(data, dict) or not isinstance(data.get("allowed"), bool):
+            if data is None:
                 return {
                     "allowed": False,
                     "decision": "DENY",

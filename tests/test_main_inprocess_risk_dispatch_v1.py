@@ -286,10 +286,10 @@ def _run_meme(mode, dispatcher, requests):
         "requests": requests,
         "nome_limpo": lambda value: str(value).upper(),
         "central_personal_http_auth": lambda _url: None,
-        "normalizar_decisao_risco": lambda data: dict(data),
         "data_hora_sp_str": lambda: "now",
         "time": SimpleNamespace(time=lambda: 1),
     }
+    _function("bots/meme.py", "normalizar_decisao_risco", namespace)
     _function("bots/meme.py", "consultar_central_risk_manager", namespace)
     return namespace["consultar_central_risk_manager"]({"symbol": "BTCUSDT", "side": "LONG"})
 
@@ -403,6 +403,53 @@ def test_other_official_paper_bots_fail_closed_on_invalid_local_result(runner):
     assert "synthetic provider failure" not in repr(result)
     assert "CENTRAL_LOCAL_RISK_UNAVAILABLE" in repr(result)
     assert requests.calls == []
+
+
+@pytest.mark.parametrize("bot", ["COBRA", "DONKEY", "TRENDPRO", "FALCON", "PREDATOR", "MEME", "TURTLE"])
+@pytest.mark.parametrize("reply", [
+    {"allowed": True, "decision": "DENY"},
+    {"allowed": False, "decision": "ALLOW"},
+    {"allowed": True, "decision": "WAIT"},
+    {"allowed": True},
+    {"allowed": 1, "decision": "ALLOW"},
+    {"allowed": True, "decision": "ALLOW", "ok": False},
+    {"allowed": True, "decision": "ALLOW", "ok": 1},
+    {"allowed": True, "decision": "ALLOW", "ok": None},
+    {"allowed": True, "decision": "ALLOW"},
+    {"allowed": True, "decision": "ALLOW", "ok": True},
+    {"allowed": False, "decision": "DENY", "reasons": ["LIMIT"]},
+])
+def test_local_risk_requires_consistent_decision_without_modifying_provider(bot, reply):
+    requests = _Requests()
+    original = dict(reply)
+    calls = []
+
+    def provide(payload):
+        calls.append(payload)
+        return reply
+
+    if bot == "TURTLE":
+        result = _run_turtle(provide, requests)
+    elif bot in {"COBRA", "DONKEY", "TRENDPRO"}:
+        result, signal = _run_simple_bot(bot, "PAPER", provide, requests)
+        if bot == "TRENDPRO":
+            assert signal["risk_precheck_allowed"] is result["allowed"]
+            assert signal["risk_precheck_decision"] == result["decision"]
+    else:
+        runner = {"FALCON": _run_falcon, "PREDATOR": _run_predator, "MEME": _run_meme}[bot]
+        result = runner("PAPER", provide, requests)
+    approved = (
+        original.get("ok", True) is True
+        and original.get("allowed") is True
+        and original.get("decision") == "ALLOW"
+    )
+    assert result["allowed"] is approved
+    assert result["decision"] == ("ALLOW" if approved else "DENY")
+    if original.get("reasons"):
+        assert result.get("raw", result)["reasons"] == ["LIMIT"]
+    assert len(calls) == 1
+    assert requests.calls == []
+    assert reply == original
 
 
 @pytest.mark.parametrize("bot", ["COBRA", "DONKEY", "TRENDPRO"])

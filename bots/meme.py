@@ -621,7 +621,9 @@ def consultar_central_risk_manager(s):
         dispatcher = globals().get("CENTRAL_CAN_OPEN_TRADE_DISPATCH")
         if MEME_EXECUTION_MODE in {"PAPER", "VERIFY"} and callable(dispatcher):
             try:
-                data = dispatcher(payload)
+                from local_risk_dispatch import checked_local_risk_decision
+
+                data = checked_local_risk_decision(dispatcher(payload))
             except Exception:
                 return {
                     "allowed": False,
@@ -633,7 +635,7 @@ def consultar_central_risk_manager(s):
                     "checked_at": data_hora_sp_str() if "data_hora_sp_str" in globals() else None,
                     "checked_ts": time.time(),
                 }
-            if not isinstance(data, dict) or type(data.get("allowed")) is not bool:
+            if data is None:
                 return {
                     "allowed": False,
                     "decision": "DENY",
