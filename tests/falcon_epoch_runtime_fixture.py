@@ -402,7 +402,7 @@ def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=Fals
 
     redis_path = root / "synthetic-redis.json"
     records = json.loads(redis_path.read_bytes()) if redis_path.exists() else {}
-    failing_key = ctx.redis_key("falcon:" + failure) if failure else None
+    failing_key = ctx.redis_key("falcon:" + failure) if failure in ("signals", "events") else None
     rejected = []
     busy_at_write = []
     allowed = {ctx.redis_key("falcon:" + key) for key in ("events", "signals", "trades", "funnel")}

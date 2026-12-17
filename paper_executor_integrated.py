@@ -539,6 +539,28 @@ def _paper_state_shape_is_valid(
     )
 
 
+def _epoch_seen_matches_positions(positions, seen):
+    """Check the derived cache after shape/ownership validation, never the reverse.
+
+    A failed marker write is recoverable from the audited position ledger. An
+    existing marker must identify that exact position, even after it is closed.
+    """
+    by_key = {row["idempotency_key"]: row for row in positions}
+    for key, marker in seen.items():
+        position = by_key.get(key)
+        if position is None or marker.get("idempotency_key", key) != key:
+            return False
+        for field in ("trade_id", "symbol", "side"):
+            value = marker.get(field)
+            if not isinstance(value, str) or not value or value != position.get(field):
+                return False
+        # Markers recovered by older retry paths did not include setup.
+        if "setup" in marker or marker.get("recovered_from_position_ledger") is not True:
+            if marker.get("setup") != position.get("setup"):
+                return False
+    return True
+
+
 def _paper_json_values_match_exactly(left, right):
     """Compare persisted JSON values without Python's bool/int coercion."""
     try:
@@ -1025,6 +1047,12 @@ def _falcon_paper_epoch_runtime_state(
         # position manager to continue existing epoch-owned lifecycle work,
         # but keep admission and the normal health/state readers blocked.
         management_only = True
+    if not _epoch_seen_matches_positions(positions, seen):
+        if not allow_projection_latch_for_management:
+            return {"ready": False, "status": "FALCON_PAPER_EPOCH_SEEN_IDENTITY_CONFLICT"}
+        # The manager can still protect an audited position. Require the same
+        # opening log and lifecycle checks as for a failed Redis projection.
+        management_only = True
     entry_log_state = _falcon_paper_epoch_entry_log_state(context, positions)
     if entry_log_state.get("ready") is not True:
         return {
@@ -1179,8 +1207,8 @@ def get_falcon_paper_epoch_management_state() -> Dict[str, Any]:
     """Read safe existing positions for management without reopening admission.
 
     Only a valid epoch ledger with a matching durable entry log and one of the
-    explicit derived-Redis projection latch reasons may use this path. Unknown,
-    malformed, or position-persistence latches remain unavailable.
+    explicit derived-Redis projection latch reasons or a conflicting seen cache
+    may use this path. Unknown, malformed, or position latches remain unavailable.
     """
     with _PAPER_EXECUTION_LOCK:
         state = _falcon_paper_epoch_runtime_state(
@@ -1774,6 +1802,7 @@ def execute_paper_from_engine(engine_payload: Dict[str, Any]) -> Dict[str, Any]:
                             "bot": "FALCON",
                             "mode": "PAPER",
                             "paper_epoch_id": epoch_context.epoch_id,
+                            "setup": existing_position.get("setup"),
                         }
                         if epoch_context is not None
                         else {}
@@ -2023,7 +2052,10 @@ def _paper_integrated_health_locked() -> Dict[str, Any]:
     )
     if (
         epoch_configured
-        and epoch_runtime_state.get("status") == "FALCON_PAPER_EPOCH_RECONCILIATION_REQUIRED"
+        and epoch_runtime_state.get("status") in {
+            "FALCON_PAPER_EPOCH_RECONCILIATION_REQUIRED",
+            "FALCON_PAPER_EPOCH_SEEN_IDENTITY_CONFLICT",
+        }
         and falcon_reconciliation.get("blocked") is False
     ):
         falcon_reconciliation = {"blocked": True, "status": epoch_runtime_state["status"]}
@@ -2110,6 +2142,7 @@ def _paper_integrated_health_locked() -> Dict[str, Any]:
                         epoch_seen,
                         epoch_id=epoch_context.epoch_id,
                     )
+                    and _epoch_seen_matches_positions(epoch_positions, epoch_seen)
                 )
             state_files_status = (
                 "PAPER_STATE_FILES_PRESENT" if state_files_valid else "PAPER_STATE_FILES_INVALID"
@@ -2451,7 +2484,7 @@ def _get_paper_integrated_open_positions_locked() -> Dict[str, Any]:
                 legacy_positions, _read_state_json(PAPER_SEEN_FILE, {}, required=True)
             ) or not _paper_state_shape_is_valid(
                 epoch_positions, epoch_seen, epoch_id=epoch_id
-            ):
+            ) or not _epoch_seen_matches_positions(epoch_positions, epoch_seen):
                 raise ValueError("PAPER_STATE_FILES_INVALID")
             positions = [
                 p for p in legacy_positions if not _is_legacy_falcon_position(p)

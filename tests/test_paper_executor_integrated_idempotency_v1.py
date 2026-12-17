@@ -188,6 +188,12 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         return position
 
     @staticmethod
+    def _epoch_marker(position):
+        return {key: position[key] for key in (
+            "trade_id", "bot", "mode", "paper_epoch_id", "symbol", "side"
+        )}
+
+    @staticmethod
     def _write_openings(path, positions):
         events = []
         for position in positions:
@@ -809,13 +815,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         epoch_positions = [
             self._position("FALCON", "falcon-epoch-open", epoch_id=context.epoch_id)
         ]
-        epoch_seen = {
-            "falcon-epoch-open": {
-                "bot": "FALCON",
-                "mode": "PAPER",
-                "paper_epoch_id": context.epoch_id,
-            }
-        }
+        epoch_seen = {"falcon-epoch-open": self._epoch_marker(epoch_positions[0])}
         self.positions_file.write_text(json.dumps(legacy_positions), encoding="utf-8")
         self.seen_file.write_text(json.dumps(legacy_seen), encoding="utf-8")
         paths["paper_positions"].write_text(json.dumps(epoch_positions), encoding="utf-8")
@@ -1115,18 +1115,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         closed["ny_date"] = "2026-12-07"
         positions.append(closed)
         self._write_openings(paths["paper_log"], positions)
-        seen = {
-            "epoch-open": {
-                "bot": "FALCON",
-                "mode": "PAPER",
-                "paper_epoch_id": context.epoch_id,
-            },
-            "epoch-closed": {
-                "bot": "FALCON",
-                "mode": "PAPER",
-                "paper_epoch_id": context.epoch_id,
-            },
-        }
+        seen = {row["idempotency_key"]: self._epoch_marker(row) for row in positions}
         paths["paper_positions"].write_text(json.dumps(positions), encoding="utf-8")
         paths["paper_seen"].write_text(json.dumps(seen), encoding="utf-8")
         paths["reconciliation_latch"].write_text(
@@ -1376,6 +1365,44 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         self.assertEqual(marker["trade_id"], position["trade_id"])
         self.assertEqual(len(paths["paper_log"].read_bytes().splitlines()), 1)
 
+    def test_epoch_conflicting_seen_blocks_admission_without_rewriting_evidence(self):
+        context, paths = self._ready_epoch()
+        plan = self._epoch_plan(context)
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan)["ok"])
+        seen = json.loads(paths["paper_seen"].read_bytes())
+        (key, marker), = seen.items()
+        other = self._epoch_plan(context, symbol="ETHUSDT")
+        variants = {
+            "orphan": {**seen, "orphan": dict(marker, trade_id="unrelated")},
+            "wrong-key": {"wrong-key": marker},
+            "no-trade": {key: {k: v for k, v in marker.items() if k != "trade_id"}},
+            "no-setup": {key: {k: v for k, v in marker.items() if k != "setup"}},
+        }
+        for field in ("trade_id", "symbol", "side", "setup", "idempotency_key"):
+            variants[field] = {key: {**marker, field: "unrelated"}}
+        reason = "FALCON_PAPER_EPOCH_SEEN_IDENTITY_CONFLICT"
+        for case, data in variants.items():
+            with self.subTest(case=case):
+                paths["paper_seen"].write_text(json.dumps(data), encoding="utf-8")
+                before = {name: path.read_bytes() for name, path in paths.items()}
+                health = paper_executor.paper_integrated_health()
+                self.assertFalse(health["falcon_paper_epoch_runtime_integration_ready"])
+                self.assertFalse(health["falcon_paper_epoch_admission_ready"])
+                self.assertTrue(health["falcon_reconciliation_required"])
+                self.assertEqual(health["falcon_paper_epoch_admission_status"], reason)
+                self.assertFalse(paper_executor.get_falcon_paper_epoch_state()["ok"])
+                managed = paper_executor.get_falcon_paper_epoch_management_state()
+                self.assertTrue(managed["ok"] and managed["falcon_paper_epoch_management_only"])
+                self.assertFalse(managed["falcon_paper_epoch_admission_ready"])
+                self.assertEqual(managed["positions"][0]["trade_id"], marker["trade_id"])
+                for candidate in (plan, other):
+                    attempt = paper_executor.execute_paper_from_engine(candidate)
+                    self.assertFalse(attempt["ok"])
+                    self.assertEqual(attempt["payload"]["status"], reason)
+                self.assertEqual(before, {name: path.read_bytes() for name, path in paths.items()})
+        paths["paper_log"].write_bytes(b"")
+        self.assertFalse(paper_executor.get_falcon_paper_epoch_management_state()["ok"])
+
     def test_epoch_lost_seen_write_keeps_audited_position_authoritative(self):
         context, paths = self._ready_epoch()
         plan = self._epoch_plan(context)
@@ -1396,6 +1423,10 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         marker = seen[plan["idempotency_key"]]
         self.assertTrue(marker["recovered_from_position_ledger"])
         self.assertEqual(marker["trade_id"], opened["payload"]["trade_id"])
+        self.assertEqual(marker["setup"], opened["payload"]["position"]["setup"])
+        self.assertTrue(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
+        del marker["setup"]  # Previously recovered cache entries did not include setup.
+        paths["paper_seen"].write_text(json.dumps(seen), encoding="utf-8")
         self.assertTrue(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
 
     def test_epoch_rechecks_durable_results_even_with_fresh_manager(self):
@@ -1432,11 +1463,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         paths["paper_positions"].write_text(json.dumps([position]), encoding="utf-8")
         paths["paper_seen"].write_text(
             json.dumps({
-                "epoch-lifecycle-health": {
-                    "bot": "FALCON",
-                    "mode": "PAPER",
-                    "paper_epoch_id": context.epoch_id,
-                }
+                "epoch-lifecycle-health": self._epoch_marker(position)
             }),
             encoding="utf-8",
         )

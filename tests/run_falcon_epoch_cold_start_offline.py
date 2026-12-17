@@ -5,6 +5,7 @@ The parent only starts copies of this file. Each child installs the standard
 offline guards before importing project code. Redis scan and heartbeat are fake
 by default. Add --runtime for WSGI hooks, Flask, real manager cycles and fake Redis GET/SET.
 Use --fail-signals or --fail-events to lose a Redis acknowledgement after fill.
+Use --seen-conflict to corrupt only the synthetic marker between worker starts.
 Use --scanner for synthetic OHLCV through the actual Falcon scanner and analyzer.
 Use --race for concurrent PAPER admission, management, authenticated HTTP and drain.
 """
@@ -95,12 +96,27 @@ def simulate(phase, root):
     assert plan["capital_allocated"] == 10 and plan["requested_qty"] == 0.1
 
     failure = runtime.removeprefix("--fail-") if runtime.startswith("--fail-") else None
+    seen_conflict = runtime == "--seen-conflict" and phase != "open"
+    if seen_conflict:
+        failure = "seen"
+        seen_path = ctx.state_path("paper_seen")
+        if phase == "close":
+            cache = json.loads(seen_path.read_bytes())
+            marker, = cache.values()
+            marker["trade_id"] = "synthetic-wrong-trade"
+            seen_path.write_text(json.dumps(cache), encoding="utf-8")
+        evidence = seen_path.read_bytes()
+        marker, = json.loads(evidence).values()
+        assert marker["trade_id"] == "synthetic-wrong-trade"
     before = executor.paper_integrated_health()
     assert before["falcon_paper_epoch_runtime_integration_ready"] is False
     if failure and phase != "open":
         assert before["falcon_paper_epoch_open_positions"] is None
         assert before["falcon_reconciliation_required"] is True
-        assert before["falcon_reconciliation_status"] == "FALCON_PAPER_EPOCH_RECONCILIATION_REQUIRED"
+        assert before["falcon_reconciliation_status"] == (
+            "FALCON_PAPER_EPOCH_SEEN_IDENTITY_CONFLICT" if seen_conflict
+            else "FALCON_PAPER_EPOCH_RECONCILIATION_REQUIRED"
+        )
     else:
         assert before["falcon_paper_epoch_open_positions"] == int(phase == "close")
     if phase == "open":
@@ -139,6 +155,10 @@ def simulate(phase, root):
         direct_cycle(phase, ctx, plan, manager, positions, assert_denied if phase == "open" else None)
 
     check_persistence(phase, ctx, positions, latch, root, failure)
+    if seen_conflict:
+        assert seen_path.read_bytes() == evidence
+        assert not executor.get_falcon_paper_epoch_state()["ok"]
+        assert executor.get_falcon_paper_epoch_management_state()["falcon_paper_epoch_management_only"]
     if runtime:
         shutdown()
         assert latch.read_bytes() == LATCH
@@ -243,7 +263,7 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] in ("open", "close", "replay"):
         simulate(sys.argv[1], Path(sys.argv[2]))
         return
-    modes = ("--runtime", "--scanner", "--race", "--fail-signals", "--fail-events")
+    modes = ("--runtime", "--scanner", "--race", "--fail-signals", "--fail-events", "--seen-conflict")
     if sys.argv[1:] and (len(sys.argv) != 2 or sys.argv[1] not in modes):
         raise SystemExit("Expected no flags or one of: " + ", ".join(modes))
     allowed = ("SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "PATH", "LANG", "LC_ALL")
