@@ -111,6 +111,10 @@ def simulate(phase, root):
     assert executor.DATA_DIR == lifecycle.DATA_DIR == evaluator.DATA_DIR == root
     assert executor.REAL_EXECUTION_ENABLED is False
     args = dict(data_root=root, epoch_id=EPOCH, source_commit=COMMIT)
+    ack_loss = runtime.removeprefix("--ack-loss-") if runtime in (
+        "--ack-loss-signals", "--ack-loss-events"
+    ) else None
+    scanner = runtime in ("--scanner", "--mounted") or bool(ack_loss)
     latch = root / registry.LEGACY_LATCH_FILENAME
     if phase == "open":
         if runtime == "--mounted":
@@ -122,7 +126,7 @@ def simulate(phase, root):
         scan = SimpleNamespace(scan=lambda cursor, match, count: (0, []))
         with ExitStack() as setup:
             setup.enter_context(patch.object(activation, "_redis_client_from_env", return_value=scan))
-            if runtime in ("--scanner", "--mounted"):
+            if scanner:
                 # Fixed activation boundary: 09:45 NY on the preceding session.
                 for module in (staging, activation):
                     clock = setup.enter_context(patch.object(module, "datetime", wraps=datetime))
@@ -168,6 +172,7 @@ def simulate(phase, root):
     assert plan["capital_allocated"] == 10 and plan["requested_qty"] == 0.1
 
     failure = runtime.removeprefix("--fail-") if runtime.startswith("--fail-") else None
+    lost_projection = bool(ack_loss or (runtime == "--lost-projection" and phase != "open"))
     seen_conflict = runtime == "--seen-conflict" and phase != "open"
     if seen_conflict:
         failure = "seen"
@@ -214,8 +219,9 @@ def simulate(phase, root):
     if runtime:
         fixture = runpy.run_path(str(HERE.with_name("falcon_epoch_runtime_fixture.py")))
         shutdown = fixture["runtime_cycle"](
-            phase, ctx, signal, root, failure, scanner=runtime in ("--scanner", "--mounted"),
-            race=runtime == "--race", lost_projection=runtime == "--lost-projection" and phase != "open",
+            phase, ctx, signal, root, failure,
+            scanner=scanner,
+            race=runtime == "--race", lost_projection=lost_projection, ack_loss=ack_loss,
         )
     else:
         sys.modules["main"] = SimpleNamespace(
@@ -230,8 +236,7 @@ def simulate(phase, root):
         )
         direct_cycle(phase, ctx, plan, manager, positions, assert_denied if phase == "open" else None)
 
-    check_persistence(phase, ctx, positions, latch, root, failure,
-                      lost_projection=runtime == "--lost-projection" and phase != "open")
+    check_persistence(phase, ctx, positions, latch, root, failure, lost_projection=lost_projection)
     if seen_conflict:
         assert seen_path.read_bytes() == evidence
         assert not executor.get_falcon_paper_epoch_state()["ok"]
@@ -345,7 +350,8 @@ def main():
         simulate(sys.argv[1], Path(sys.argv[2]))
         return
     modes = ("--runtime", "--scanner", "--race", "--fail-signals", "--fail-events",
-             "--seen-conflict", "--lost-selectors", "--mounted", "--lost-projection")
+             "--seen-conflict", "--lost-selectors", "--mounted", "--lost-projection",
+             "--ack-loss-signals", "--ack-loss-events")
     if sys.argv[1:] and (len(sys.argv) != 2 or sys.argv[1] not in modes):
         raise SystemExit("Expected no flags or one of: " + ", ".join(modes))
     allowed = ("SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "PATH", "LANG", "LC_ALL")

@@ -214,6 +214,7 @@ def _falcon_paper_reconciliation_gate() -> Dict[str, Any]:
         if isinstance(falcon_health, dict):
             projection_status = falcon_health.get("falcon_paper_epoch_projection_status")
             if projection_status in (
+                "FALCON_PAPER_EPOCH_REDIS_PROJECTION_PENDING",
                 "FALCON_PAPER_EPOCH_REDIS_PROJECTION_CONFLICT",
                 "FALCON_PAPER_EPOCH_REDIS_PROJECTION_UNAVAILABLE",
             ):

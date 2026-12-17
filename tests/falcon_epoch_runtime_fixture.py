@@ -360,7 +360,8 @@ def check_central_exposure(main, client, auth, state, root, phase):
         mutating.assert_not_called()
 
 
-def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=False, lost_projection=False):
+def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=False,
+                  lost_projection=False, ack_loss=None):
     import socket
     assert socket.create_connection.__name__ == "forbidden"
     assert os.environ["CENTRAL_AUTO_START_RUNTIME"] == "false"
@@ -427,8 +428,10 @@ def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=Fals
     redis_path = root / "synthetic-redis.json"
     records = json.loads(redis_path.read_bytes()) if redis_path.exists() else {}
     failing_key = ctx.redis_key("falcon:" + failure) if failure in ("signals", "events") else None
+    lost_key = ctx.redis_key("falcon:" + ack_loss) if ack_loss else None
     rejected = []
     busy_at_write = []
+    pending_samples = []
     allowed = {ctx.redis_key("falcon:" + key) for key in ("events", "signals", "trades", "funnel")}
     if scanner:
         allowed.add(ctx.redis_key("falcon:last_scanned_candles_by_symbol"))
@@ -436,7 +439,7 @@ def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=Fals
 
     def get(key):
         touched.add(key)
-        if lost_projection and key == bot.SIGNALS_KEY:
+        if lost_projection and not ack_loss and key == bot.SIGNALS_KEY:
             return None
         return records.get(key)
 
@@ -446,6 +449,11 @@ def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=Fals
         if key == failing_key:
             rejected.append(key)
             return False
+        if key == lost_key:
+            # Health must not call back into Redis while its SET is in flight.
+            pending_samples.append(read("health"))
+            rejected.append(key)
+            return True  # ACK but no durable record (e.g. immediate eviction).
         records[key] = value
         redis_path.write_text(json.dumps(records), encoding="utf-8")
         return True
@@ -475,7 +483,7 @@ def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=Fals
             touched.clear()
         assert quote.call_count == int(phase == "close")
         health = read("health")
-        if lost_projection:
+        if lost_projection and phase != "open":
             assert health["falcon_reconciliation_required"]
             assert health["falcon_paper_epoch_admission_status"] == "FALCON_PAPER_EPOCH_REDIS_PROJECTION_CONFLICT"
             assert not health["falcon_paper_epoch_runtime_integration_ready"]
@@ -560,6 +568,28 @@ def runtime_cycle(phase, ctx, signal, root, failure, *, scanner=False, race=Fals
         if scanner:
             ts = ctx.signal_candle_cutoff_ms + 86_400_000
             if phase == "open":
+                if ack_loss:
+                    assert scan_once(bot, root, ts) == 0
+                    decision = bot.HEALTH["last_execution_decision"]
+                    assert rejected == [lost_key] and lost_key not in records
+                    pending, = pending_samples
+                    assert pending["falcon_paper_epoch_admission_status"] == "FALCON_PAPER_EPOCH_REDIS_PROJECTION_PENDING"
+                    assert not pending["falcon_paper_epoch_runtime_integration_ready"]
+                    assert not decision["allowed"] and not notify.called
+                    assert decision["position_persisted"] is True
+                    assert decision["reconciliation_required"] and decision["paper_executor_called"]
+                    assert decision["status"] == "FALCON_PAPER_EPOCH_REDIS_PROJECTION_CONFLICT"
+                    assert not decision["exchange_executor_called"] and not decision["sent"]
+                    assert latch.read_bytes() == previous
+                    stored, = read("falcon_epoch/state")["positions"]
+                    assert stored["status"] == "OPEN" and stored["trade_id"] == decision["trade_id"]
+                    assert not stored["simulated_fill"]["exchange_order_sent"]
+                    assert not read("health")["falcon_paper_epoch_runtime_integration_ready"]
+                    history = json.loads(records.get(bot.FALCON_PAPER_EPOCH_EVENTS_KEY, "[]"))
+                    assert [row["event_type"] for row in history] == ([] if ack_loss == "events" else ["SIGNAL"])
+                    assert bot.RUNTIME_DRAIN.wait_for_shutdown_work(0)
+                    assert set(records) <= allowed and touched <= allowed
+                    return shutdown
                 assert scan_once(bot, root, ctx.signal_candle_cutoff_ms) == 0
                 assert bot.HEALTH["last_execution_decision"]["status"] == (
                     "FALCON_SIGNAL_CANDLE_PRECEDES_EPOCH_CUTOFF"

@@ -562,6 +562,7 @@ def test_falcon_epoch_scanner_sends_validated_paper_plan_only_to_integrated_exec
                 }}
             ),
             "SIGNALS_KEY": "falcon:paper_epochs:epoch-test:signals",
+            "_falcon_epoch_entry_evidence": lambda _ctx: (position["trade_id"],),
             "redis_list_append": lambda key, item: (
                 calls["signals"].append((key, item)) or True
             ),

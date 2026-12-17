@@ -2637,10 +2637,11 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         self.assertEqual(projected_signals[0]["paper_executor_trade_id"], trade_id)
         self.assertEqual(projected_events[0]["paper_executor_trade_id"], trade_id)
 
-        # The first fill must invalidate the manager's zero-entry sample.
-        # Neither the five-minute window nor direct engine admission may
-        # conceal a changed, missing or duplicated derived history.
+        # A post-fill sample must replace the manager's zero-entry sample.
+        # Direct engine admission must never reuse its five-minute window.
         sample = namespace["_falcon_epoch_entry_evidence"]
+        self.assertEqual(runtime_health["falcon_paper_epoch_projection_count"], 1)
+        self.assertEqual(runtime_health["falcon_paper_epoch_projection_status"], "VERIFIED")
         saved = dict(epoch_redis_values)
         entry = projected_signals[0]
         event = projected_events[0]
@@ -2657,13 +2658,18 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         ):
             with self.subTest(key=key, size=len(rows)):
                 epoch_redis_values[key] = json.dumps(rows)
-                self.assertIsNone(sample(context, manager_count=1))
+                self.assertIsNone(sample(context))
                 self.assertFalse(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
                 epoch_redis_values.update(saved)
         self.assertEqual(sample(context), (trade_id,))
         with mock.patch.dict(namespace, bandwidth_redis_get=mock.Mock(side_effect=OSError("private"))):
             self.assertTrue(sample(context, manager_count=1))
-            self.assertIsNone(sample(context))
+            self.assertIsNone(sample(context, manager_count=2))
+            self.assertNotIn("private", runtime_health.get("last_warning", ""))
+        self.assertEqual(sample(context), (trade_id,))
+        runtime_health["falcon_paper_epoch_projection_checked_monotonic"] -= 301
+        with mock.patch.dict(namespace, bandwidth_redis_get=mock.Mock(side_effect=OSError("private"))):
+            self.assertIsNone(sample(context, manager_count=1))
             self.assertNotIn("private", runtime_health.get("last_warning", ""))
         self.assertEqual(epoch_redis_values, saved)
 

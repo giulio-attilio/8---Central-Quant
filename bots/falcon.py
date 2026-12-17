@@ -7108,11 +7108,14 @@ def _falcon_process_paper_epoch_entry(sig, positions):
         }
         sig["execution_decision"] = decision
         HEALTH["last_execution_decision"] = decision
+        if isinstance(payload, dict) and payload.get("position_persisted") is True:
+            decision["position_persisted"] = True
+            decision["reconciliation_required"] = True
         return False, decision
 
-    # The file ledger is authoritative for idempotency/management. Redis is
-    # only a derived scanner history; if its write fails, latch the epoch so
-    # a restart cannot silently bypass the daily-trade guard.
+    # The disk fill already exists. Don't claim end-to-end readiness while
+    # projecting it. Recovering the position never depends on Redis.
+    HEALTH["falcon_paper_epoch_projection_status"] = "FALCON_PAPER_EPOCH_REDIS_PROJECTION_PENDING"
     signal_row = dict(sig)
     signal_row["execution_mode"] = "PAPER"
     signal_row["paper_epoch_id"] = context.epoch_id
@@ -7133,6 +7136,7 @@ def _falcon_process_paper_epoch_entry(sig, positions):
             "allowed": False,
             "decision": "DENY",
             "status": "FALCON_PAPER_EPOCH_SIGNAL_HISTORY_WRITE_FAILED",
+            "position_persisted": True,
             "reasons": ["FALCON_PAPER_EPOCH_SIGNAL_HISTORY_WRITE_FAILED"],
             "warnings": ["posição PAPER já persistida no ledger da epoch"],
             "sent": False,
@@ -7200,6 +7204,7 @@ def _falcon_process_paper_epoch_entry(sig, positions):
             "allowed": False,
             "decision": "DENY",
             "status": "FALCON_PAPER_EPOCH_EVENT_HISTORY_WRITE_FAILED",
+            "position_persisted": True,
             "reasons": ["FALCON_PAPER_EPOCH_EVENT_HISTORY_WRITE_FAILED"],
             "warnings": ["posição PAPER já persistida no ledger da epoch"],
             "sent": False,
@@ -7212,6 +7217,30 @@ def _falcon_process_paper_epoch_entry(sig, positions):
         sig["execution_decision"] = decision
         HEALTH["last_execution_decision"] = decision
         HEALTH["last_warning"] = decision["status"]
+        return False, decision
+    # Even a positive SET acknowledgement can be followed by immediate
+    # eviction. Confirm this fill against BOTH streams before notifying.
+    try:
+        observed = _falcon_epoch_entry_evidence(context)
+    except Exception:
+        observed = None
+    if not isinstance(observed, tuple) or observed[-1:] != (position["trade_id"],):
+        status = HEALTH.get("falcon_paper_epoch_projection_status")
+        if status != "FALCON_PAPER_EPOCH_REDIS_PROJECTION_CONFLICT":
+            status = "FALCON_PAPER_EPOCH_REDIS_PROJECTION_UNAVAILABLE"
+        HEALTH["falcon_paper_epoch_projection_status"] = status
+        HEALTH["falcon_paper_epoch_runtime_integration_ready"] = False
+        HEALTH["falcon_paper_epoch_runtime_integration_status"] = status
+        HEALTH["falcon_paper_epoch_event_projection_status"] = "UNVERIFIED"
+        decision = {
+            **decision, "allowed": False, "decision": "DENY", "status": status,
+            "reasons": [status], "reconciliation_required": True,
+            "position_persisted": True,
+            "warnings": ["posição PAPER persistida; histórico Redis não confirmado"],
+        }
+        sig["execution_decision"] = decision
+        HEALTH["last_execution_decision"] = decision
+        HEALTH["last_warning"] = status
         return False, decision
     HEALTH["falcon_paper_epoch_event_projection_status"] = "PERSISTED"
     funnel_inc("sinais_enviados")
@@ -7334,6 +7363,16 @@ def scanner_loop():
                             and execution_decision.get("status") == "ENTRY_BLOCKED_RUNTIME_DRAIN"
                         ):
                             return
+                        if (
+                            FALCON_MODE == "PAPER"
+                            and globals().get("FALCON_PAPER_EPOCH_CONFIGURED") is True
+                            and execution_decision.get("position_persisted") is True
+                        ):
+                            # A real disk fill in the simulator is NOT a risk
+                            # rejection. Never append TRADE_BLOCKED over an
+                            # unsettled SIGNAL stream or count it as a denial.
+                            HEALTH["last_warning"] = execution_decision["status"]
+                            break
                         funnel_inc("reprovados_risco")
                         HEALTH["last_warning"] = "execução bloqueada: " + "; ".join([str(x) for x in execution_decision.get("reasons", [])[:3]])
                         record_event(
