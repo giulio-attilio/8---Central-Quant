@@ -286,6 +286,7 @@ def _load_real_flask_auth_app(*, draining=False, runtime_ready=True):
         "central_personal_thread_diagnostics_v1",
         "paper_integrated_health_route",
         "paper_integrated_open_route",
+        "_paper_executor_http_response",
         "falcon_paper_epoch_state_route",
         "falcon_paper_epoch_events_route",
         "_falcon_paper_epoch_modes_are_paper",
@@ -308,9 +309,9 @@ def _load_real_flask_auth_app(*, draining=False, runtime_ready=True):
         "RUNTIME_DRAIN": SimpleNamespace(is_draining=lambda: draining),
         "CENTRAL_RUNTIME_LOCK": threading.RLock(),
         "CENTRAL_RUNTIME_READY": runtime_ready,
-        "paper_integrated_health": lambda: {"ok": True, "admission_ready": False},
-        "get_paper_integrated_open_positions": lambda: {"ok": True, "positions": []},
-        "get_falcon_paper_epoch_state": lambda: {
+        "paper_integrated_health": lambda *, for_http: {"ok": True, "admission_ready": False},
+        "get_paper_integrated_open_positions": lambda *, for_http: {"ok": for_http, "positions": []},
+        "get_falcon_paper_epoch_state": lambda *, for_http: {
             "ok": True,
             "falcon_paper_epoch_id": "auth-fixture-epoch",
             "positions": [],
@@ -329,8 +330,8 @@ def _load_real_flask_auth_app(*, draining=False, runtime_ready=True):
             )
         },
         "data_hora_sp_str": lambda: "10/12/2026 18:00:00",
-        "read_paper_integrated_log": lambda *, limit: {
-            "ok": True,
+        "read_paper_integrated_log": lambda *, limit, for_http: {
+            "ok": for_http,
             "items": [],
             "limit": limit,
         },

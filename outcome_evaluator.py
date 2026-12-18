@@ -46,6 +46,7 @@ except Exception as _closed_identity_import_exc:
 
 try:
     from falcon_paper_epoch_registry import (
+        epoch_json_loads,
         falcon_paper_epoch_isolation_required,
         falcon_paper_epoch_modes_are_paper,
         falcon_paper_epoch_stop_is_consistent,
@@ -171,7 +172,8 @@ def _read_state_json(
     if required:
         # A required position ledger disappearing after a presence check is an
         # error, not an empty portfolio that may later be written back.
-        return json.loads(read_paper_text(path, encoding="utf-8"))
+        decode = epoch_json_loads if path.parent.parent.name == "paper_epochs" else json.loads
+        return decode(read_paper_text(path, encoding="utf-8"))
     if not paper_file_exists(path):
         return default
     return json.loads(read_paper_text(path, encoding="utf-8"))
@@ -260,7 +262,7 @@ def _existing_outcome_event_ids(
     return event_ids
 
 
-def _read_falcon_paper_epoch_outcome_log(path: Path, epoch_id: str) -> list[dict[str, Any]]:
+def _read_falcon_paper_epoch_outcome_log(path: Path, epoch_id: str, *, for_http=False) -> list[dict[str, Any]]:
     """Read a bounded epoch-only log and fail closed on corrupt or foreign rows."""
     if not isinstance(epoch_id, str) or not epoch_id.strip():
         raise ValueError("FALCON_PAPER_EPOCH_ID_REQUIRED")
@@ -273,11 +275,13 @@ def _read_falcon_paper_epoch_outcome_log(path: Path, epoch_id: str) -> list[dict
         encoding="utf-8",
         max_bytes=_FALCON_PAPER_EPOCH_OUTCOME_LOG_MAX_BYTES,
     )
+    if text and not text.endswith("\n"):
+        raise ValueError("FALCON_PAPER_EPOCH_OUTCOME_LOG_UNTERMINATED")
     events = []
     seen_event_ids = set()
     for line in text.splitlines():
         try:
-            event = json.loads(line)
+            event = epoch_json_loads(line)
         except Exception as exc:
             raise ValueError("FALCON_PAPER_EPOCH_OUTCOME_LOG_INVALID") from exc
         outcome = event.get("outcome") if isinstance(event, dict) else None
@@ -357,7 +361,7 @@ def _falcon_epoch_outcome_records_reconcile(
             continue
         identity = _closed_execution_identity(position)
         if not identity.get("ok") or identity.get("has_alias_conflict"):
-            continue
+            return False
         outcome = {
             "trade_id": str(position.get("trade_id") or ""),
             "closed_execution_key": identity.get("canonical_key"),
@@ -377,6 +381,7 @@ def _falcon_epoch_outcome_records_reconcile(
             "closed_at": position.get("closed_at"),
             "source": "PAPER",
             "paper_epoch_id": epoch_id,
+            "evaluated_at": position.get("outcome_evaluated_at"),
         }
         event_id = _outcome_event_id(outcome)
         if event_id in positions_by_event_id:
@@ -385,8 +390,27 @@ def _falcon_epoch_outcome_records_reconcile(
         state = _closed_execution_evaluation_state(
             position, stats, ambiguous_ids
         )
+        if position.get("outcome_evaluated") is True:
+            if (position.get("outcome_version") != VERSION
+                    or position.get("outcome_execution_key") != identity["canonical_key"]
+                    or position.get("outcome_execution_identity_kind") != identity["identity_kind"]
+                    or not isinstance(position.get("outcome_evaluated_at"), str)
+                    or not position["outcome_evaluated_at"].strip()):
+                return False
+        elif (state.get("status") != "PENDING" or event_id in marker_event_ids
+              or any(field in position for field in ("outcome_version", "outcome_execution_key",
+                     "outcome_execution_identity_kind", "outcome_evaluated_at"))):
+            return False
+        if state.get("status") == "ALREADY_EVALUATED":
+            if (event_id not in marker_event_ids or "marker_index" not in state
+                    or json.dumps(markers[state["marker_index"]], sort_keys=True, allow_nan=False)
+                    != json.dumps(_closed_execution_marker(position, identity), sort_keys=True, allow_nan=False)):
+                return False
+        elif state.get("status") != "PENDING" or event_id in marker_event_ids:
+            return False
         if state.get("status") == "PENDING":
-            pending_event_ids.add(event_id)
+            if position.get("outcome_evaluated") is True:
+                pending_event_ids.add(event_id)
 
     if not marker_event_ids.issubset(positions_by_event_id):
         return False
@@ -419,11 +443,12 @@ def _falcon_epoch_outcome_records_reconcile(
         "closed_at",
         "source",
         "paper_epoch_id",
+        "evaluated_at",
     )
     for event_id, event in events_by_id.items():
         expected = positions_by_event_id.get(event_id)
         outcome = event.get("outcome")
-        if not isinstance(expected, dict) or not isinstance(outcome, dict):
+        if event.get("version") != VERSION or not isinstance(expected, dict) or not isinstance(outcome, dict):
             return False
         if any(
             type(outcome.get(field)) is not type(expected.get(field))
@@ -500,11 +525,11 @@ def _falcon_epoch_outcome_records_reconcile(
     return True
 
 
-def require_reconciled_falcon_epoch_results(context, positions):
-    """For admission and reports: caller holds PAPER_STATE_LOCK on the validated snapshot."""
+def require_reconciled_falcon_epoch_results(context, positions, *, for_http=False):
+    """Admission/reports hold PAPER_STATE_LOCK; HTTP rechecks versions after this read."""
     epoch_id = context.epoch_id
     stats = _read_state_json(context.state_path("outcome_stats"), {}, required=True)
-    events = _read_falcon_paper_epoch_outcome_log(context.state_path("outcome_log"), epoch_id)
+    events = _read_falcon_paper_epoch_outcome_log(context.state_path("outcome_log"), epoch_id, for_http=for_http)
     closed = [row for row in positions if row["status"] == "CLOSED"]
     if (
         not _falcon_epoch_outcome_stats_are_valid(stats, epoch_id)
@@ -512,6 +537,7 @@ def require_reconciled_falcon_epoch_results(context, positions):
         or len(events) != len(closed)
         or len(stats["evaluated_closed_executions"]) != len(closed)
         or any(row.get("outcome_evaluated") is not True for row in closed)
+        or not _epoch_http_markers_complete(epoch_id, positions, stats, events)
     ):
         raise ValueError("FALCON_PAPER_EPOCH_OUTCOME_RECONCILIATION_INVALID")
 
@@ -901,7 +927,7 @@ def _update_bucket(bucket: Dict[str, Any], trade: Dict[str, Any]) -> Dict[str, A
     return bucket
 
 
-def outcome_evaluator_health() -> Dict[str, Any]:
+def outcome_evaluator_health(*, for_http=False) -> Dict[str, Any]:
     positions, state_files_status = read_paper_positions_state(PAPER_POSITIONS_FILE)
     positions_path_verified = paper_data_mount_verified(PAPER_POSITIONS_FILE)
     stats_path_verified = paper_data_mount_verified(OUTCOME_STATS_FILE)
@@ -1002,7 +1028,7 @@ def outcome_evaluator_health() -> Dict[str, Any]:
                     else:
                         try:
                             epoch_events = _read_falcon_paper_epoch_outcome_log(
-                                epoch_log_path, epoch_context.epoch_id
+                                epoch_log_path, epoch_context.epoch_id, for_http=for_http
                             )
                         except Exception:
                             epoch_state_valid = False
@@ -1017,6 +1043,13 @@ def outcome_evaluator_health() -> Dict[str, Any]:
                             epoch_state_status = (
                                 "FALCON_PAPER_EPOCH_OUTCOME_RECONCILIATION_INVALID"
                             )
+                        # Only HTTP promises confirmed result counts. The manager
+                        # must still see intermediate state to evaluate pending trades.
+                        if for_http and epoch_state_valid and not _epoch_http_results_confirmed(
+                            epoch_context, epoch_positions, epoch_stats, epoch_events
+                        ):
+                            epoch_state_valid = False
+                            epoch_state_status = "FALCON_PAPER_EPOCH_STATS_UNCONFIRMED"
                         if epoch_state_valid:
                             epoch_closed = [
                                 pos for pos in epoch_positions if pos.get("status") == "CLOSED"
@@ -1030,10 +1063,7 @@ def outcome_evaluator_health() -> Dict[str, Any]:
                                 )
                                 if evaluation_state.get("status") == "BLOCKED":
                                     epoch_identity_blocked.append(trade)
-                                elif (
-                                    not trade.get("outcome_evaluated")
-                                    and evaluation_state.get("status") == "PENDING"
-                                ):
+                                elif evaluation_state.get("status") == "PENDING":
                                     epoch_pending.append(trade)
         except Exception as exc:
             epoch_state_status = f"FALCON_PAPER_EPOCH_STATE_READ_FAILED:{type(exc).__name__}"
@@ -1044,7 +1074,8 @@ def outcome_evaluator_health() -> Dict[str, Any]:
     )
 
     return {
-        "ok": bool(not OUTCOME_EVALUATOR_ENABLED or (mount_verified and state_files_valid and route_ready)),
+        "ok": bool((not OUTCOME_EVALUATOR_ENABLED and (not for_http or route_ready))
+                   or (mount_verified and state_files_valid and route_ready)),
         "module": "outcome_evaluator",
         "loaded": True,
         "version": VERSION,
@@ -1294,6 +1325,10 @@ def _evaluate_closed_paper_trades_locked(
             )
             continue
 
+        # In this epoch the first durable write may have survived without
+        # the event or statistics. Resume the original assessment, not a new one.
+        assessed_at = (pos["outcome_evaluated_at"] if epoch_falcon_store
+                       and pos.get("outcome_evaluated") is True else _now_br())
         outcome = {
             "trade_id": trade_id,
             "closed_execution_key": identity.get("canonical_key"),
@@ -1312,7 +1347,7 @@ def _evaluate_closed_paper_trades_locked(
             "opened_at": pos.get("opened_at"),
             "closed_at": pos.get("closed_at"),
             "source": "PAPER",
-            "evaluated_at": _now_br(),
+            "evaluated_at": assessed_at,
         }
         if epoch_falcon_store:
             outcome["paper_epoch_id"] = epoch_id
@@ -1345,7 +1380,7 @@ def _evaluate_closed_paper_trades_locked(
             )
 
         pos["outcome_evaluated"] = True
-        pos["outcome_evaluated_at"] = _now_br()
+        pos["outcome_evaluated_at"] = assessed_at if epoch_falcon_store else _now_br()
         pos["outcome_version"] = VERSION
         pos["outcome_execution_key"] = execution_key
         pos["outcome_execution_identity_kind"] = identity.get(
@@ -1573,7 +1608,62 @@ def evaluate_closed_paper_trades(
         }
 
 
-def get_outcome_stats() -> Dict[str, Any]:
+def _epoch_stats_displayable(context, stats, *, events=None):
+    """Read-only HTTP snapshot. Never drive admission, retry or position management."""
+    positions, status = read_paper_positions_state(context.state_path("paper_positions"))
+    if status != "PAPER_STATE_FILES_PRESENT":
+        return False
+    epoch_id = context.epoch_id
+    if events is None:
+        events = _read_falcon_paper_epoch_outcome_log(context.state_path("outcome_log"), epoch_id, for_http=True)
+    return (_epoch_http_results_confirmed(context, positions, stats, events)
+            and _falcon_epoch_outcome_records_reconcile(positions, stats, events, epoch_id))
+
+
+def _epoch_http_results_confirmed(context, positions, stats, events):
+    # Only external diagnostics require this additional ledger read. Internal
+    # evaluation must still see an interrupted result and finish its own write.
+    from paper_executor_integrated import epoch_http_ledger_confirmed
+
+    return (_epoch_http_markers_complete(context.epoch_id, positions, stats, events)
+            and epoch_http_ledger_confirmed(context, positions))
+
+
+def _epoch_http_markers_complete(epoch_id, positions, stats, events):
+    """HTTP views require the same evidence from the snapshot already read."""
+    markers = stats.get("evaluated_closed_executions")
+    if not isinstance(markers, list) or len(markers) != len(events):
+        return False
+    # An event ID is derived from the current version, not the version on disk.
+    # HTTP must not certify an unknown format even if both copies agree.
+    if any(event.get("version") != VERSION for event in events):
+        return False
+    expected = {}
+    for row in positions:
+        if not _is_falcon_paper_epoch_position(row, epoch_id) or not falcon_paper_epoch_stop_is_consistent(row):
+            return False
+        if row["status"] != "CLOSED":
+            continue
+        if row.get("outcome_evaluated") is not True or row.get("outcome_version") != VERSION:
+            return False
+        identity = _closed_execution_identity(row)
+        key = identity.get("canonical_key")
+        if (not identity.get("ok") or identity.get("has_alias_conflict") or key in expected
+                or row.get("outcome_execution_key") != key
+                or row.get("outcome_execution_identity_kind") != identity.get("identity_kind")):
+            return False
+        expected[key] = _closed_execution_marker(row, identity)
+    # A matching event ID alone does not authenticate the marker's record or version.
+    for marker in markers:
+        record = expected.pop(marker.get("canonical_key"), None)
+        if record is None or json.dumps(record, sort_keys=True, allow_nan=False) != json.dumps(
+            marker, sort_keys=True, allow_nan=False
+        ):
+            return False
+    return not expected
+
+
+def get_outcome_stats(*, for_http=False) -> Dict[str, Any]:
     epoch_configured = _falcon_paper_epoch_selection_present()
     if epoch_configured:
         if not (
@@ -1636,6 +1726,11 @@ def get_outcome_stats() -> Dict[str, Any]:
             )
             if not _falcon_epoch_outcome_stats_are_valid(epoch_stats, context.epoch_id):
                 raise ValueError("FALCON_PAPER_EPOCH_OUTCOME_STATS_INVALID")
+            if for_http and not _epoch_stats_displayable(context, epoch_stats):
+                return {
+                    "ok": False, "status": "FALCON_PAPER_EPOCH_STATS_UNCONFIRMED",
+                    "generated_at": _now_br(), "stats": None,
+                }
         except Exception as exc:
             return {
                 "ok": False,
@@ -1696,7 +1791,7 @@ def get_outcome_stats() -> Dict[str, Any]:
     }
 
 
-def read_outcome_log(limit: int = 20) -> Dict[str, Any]:
+def read_outcome_log(limit: int = 20, *, for_http=False) -> Dict[str, Any]:
     epoch_configured = _falcon_paper_epoch_selection_present()
     if not paper_data_mount_verified(OUTCOME_LOG_FILE):
         return {
@@ -1748,7 +1843,8 @@ def read_outcome_log(limit: int = 20) -> Dict[str, Any]:
             continue
         items.append(event)
 
-    if _falcon_paper_epoch_selection_present():
+    scope = {}
+    if epoch_configured:
         try:
             if not callable(load_configured_active_falcon_paper_epoch_context):
                 raise ImportError("FALCON_PAPER_EPOCH_HELPER_UNAVAILABLE")
@@ -1758,11 +1854,21 @@ def read_outcome_log(limit: int = 20) -> Dict[str, Any]:
             if context is None:
                 raise ValueError("FALCON_PAPER_EPOCH_CONTEXT_UNAVAILABLE")
             epoch_log_path = context.state_path("outcome_log")
-            items.extend(
-                _read_falcon_paper_epoch_outcome_log(
-                    epoch_log_path, context.epoch_id
-                )
-            )
+            events = _read_falcon_paper_epoch_outcome_log(epoch_log_path, context.epoch_id, for_http=for_http)
+            if for_http:
+                # Validate the full stream before pagination, using the very same
+                # records that will be returned. Raw internal audit reads stay separate.
+                stats = _read_state_json(context.state_path("outcome_stats"), {}, required=True)
+                if (not _falcon_epoch_outcome_stats_are_valid(stats, context.epoch_id)
+                        or not _epoch_stats_displayable(context, stats, events=events)):
+                    return {
+                        "ok": False, "status": "FALCON_PAPER_EPOCH_OUTCOME_LOG_UNCONFIRMED",
+                        "generated_at": _now_br(), "count": None, "items": None,
+                    }
+                scope = {"falcon_paper_epoch_id": context.epoch_id,
+                         "runtime_admission_evaluated": False,
+                         "falcon_paper_epoch_outcomes_confirmed": True}
+            items.extend(events)
         except Exception as exc:
             return {
                 "ok": False,
@@ -1774,8 +1880,13 @@ def read_outcome_log(limit: int = 20) -> Dict[str, Any]:
             }
 
     items = items[-max(1, int(limit)):]
+    if scope:
+        # Legacy rows precede the active stream and are not certified by it.
+        active_count = min(len(items), len(events))
+        scope.update(falcon_paper_epoch_count=active_count, legacy_count=len(items) - active_count)
 
     return {
+        **scope,
         "ok": True,
         "status": "OUTCOME_LOG_PRESENT",
         "legacy_log_status": (

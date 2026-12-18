@@ -26,15 +26,23 @@ from falcon_paper_epoch_registry import (
     GLOBAL_ACTIVATION_GUARD_FILENAME,
     LEGACY_LATCH_FILENAME,
     MANIFEST_FILENAME,
+    MANIFEST_MAX_BYTES,
     MANIFEST_VERSION,
     PERSISTENCE_LATCH_VERSION,
     REDIS_NAMESPACE_AUDIT_VERSION,
     REDIS_NAMESPACE_SCAN_MAX_CALLS,
+    REDIS_PROJECTION_READ_PROOF,
+    REGISTRY_FILENAME,
     _assert_regular_path,
+    _epoch_cutoff_ms,
+    _epoch_utc,
     _validate_redis_namespace_audit,
     _verify_single_active_epoch as _verify_epoch_directory,
+    epoch_json_loads,
     load_active_falcon_paper_epoch_context,
     load_prepared_falcon_paper_epoch_registry,
+    parse_epoch_admin_args,
+    prepared_epoch_sha256,
     validate_falcon_paper_epoch_environment,
 )
 from paper_state_storage import (
@@ -45,6 +53,7 @@ from paper_state_storage import (
     read_paper_text,
     write_json_atomically,
 )
+from redis_bandwidth import install_redis_get_timeout, read_falcon_epoch_projection, read_falcon_epoch_scan_page
 
 
 _SAFE_EPOCH_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
@@ -66,12 +75,14 @@ def _redis_client_from_env():
     try:
         from upstash_redis import Redis
 
-        return Redis(
+        client = Redis(
             url=url,
             token=token,
             rest_retries=0,
             allow_telemetry=False,
         )
+        install_redis_get_timeout(client, timeout_seconds=7.5)
+        return client
     except Exception as exc:
         raise EpochActivationError(
             "FALCON_PAPER_EPOCH_REDIS_AUDIT_UNAVAILABLE"
@@ -79,8 +90,9 @@ def _redis_client_from_env():
 
 
 def _audit_empty_epoch_redis_namespace(epoch_id: str) -> dict[str, Any]:
-    """Read-only bounded SCAN; never emits key names or values in diagnostics."""
+    """Bounded SCAN plus the runtime's read-only probe; no writes or fallback."""
     prefix = f"falcon:paper_epochs:{epoch_id}:"
+    client = None
     try:
         client = _redis_client_from_env()
         scan = getattr(client, "scan", None)
@@ -93,14 +105,14 @@ def _audit_empty_epoch_redis_namespace(epoch_id: str) -> dict[str, Any]:
             if cursor in seen_cursors:
                 raise EpochActivationError("FALCON_PAPER_EPOCH_REDIS_SCAN_INCOMPLETE")
             seen_cursors.add(cursor)
-            response = scan(cursor, match=f"{prefix}*", count=1000)
+            response = read_falcon_epoch_scan_page(client, epoch_id, cursor)
             if not isinstance(response, (tuple, list)) or len(response) != 2:
                 raise EpochActivationError("FALCON_PAPER_EPOCH_REDIS_SCAN_INVALID")
             next_cursor, keys = response
             if (
                 isinstance(next_cursor, bool)
                 or not isinstance(next_cursor, int)
-                or next_cursor < 0
+                or not 0 <= next_cursor < (1 << 64)
                 or not isinstance(keys, (tuple, list))
             ):
                 raise EpochActivationError("FALCON_PAPER_EPOCH_REDIS_SCAN_INVALID")
@@ -120,6 +132,12 @@ def _audit_empty_epoch_redis_namespace(epoch_id: str) -> dict[str, Any]:
             cursor = next_cursor
         else:
             raise EpochActivationError("FALCON_PAPER_EPOCH_REDIS_SCAN_INCOMPLETE")
+        try:
+            pair = read_falcon_epoch_projection(client, epoch_id, caller=__name__)
+        except Exception:
+            raise EpochActivationError("FALCON_PAPER_EPOCH_REDIS_PROJECTION_UNAVAILABLE") from None
+        if pair != ("", ""):
+            raise EpochActivationError("FALCON_PAPER_EPOCH_REDIS_PROJECTION_NOT_EMPTY")
         audit = {
             "version": REDIS_NAMESPACE_AUDIT_VERSION,
             "epoch_id": epoch_id,
@@ -127,13 +145,21 @@ def _audit_empty_epoch_redis_namespace(epoch_id: str) -> dict[str, Any]:
             "status": "EMPTY",
             "key_count": 0,
             "scan_calls": scan_calls,
+            "projection_read": REDIS_PROJECTION_READ_PROOF,
             "completed_at_utc": datetime.now(timezone.utc).isoformat(),
         }
         return _validate_redis_namespace_audit(audit, epoch_id)
     except EpochActivationError:
         raise
-    except Exception as exc:
-        raise EpochActivationError("FALCON_PAPER_EPOCH_REDIS_AUDIT_FAILED") from exc
+    except Exception:
+        raise EpochActivationError("FALCON_PAPER_EPOCH_REDIS_AUDIT_FAILED") from None
+    finally:
+        close = getattr(client, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                raise EpochActivationError("FALCON_PAPER_EPOCH_REDIS_CLOSE_FAILED") from None
 
 
 def _strict_json(path: Path, *, max_bytes: int = 2 * 1024 * 1024) -> Any:
@@ -142,7 +168,8 @@ def _strict_json(path: Path, *, max_bytes: int = 2 * 1024 * 1024) -> Any:
     if not paper_file_exists(path):
         raise EpochActivationError("FALCON_PAPER_EPOCH_STATE_FILE_MISSING")
     try:
-        return json.loads(read_paper_text(path, encoding="utf-8", max_bytes=max_bytes))
+        return epoch_json_loads(read_paper_text(path, encoding="utf-8", max_bytes=max_bytes),
+                                integers_only=True)
     except Exception as exc:
         raise EpochActivationError("FALCON_PAPER_EPOCH_STATE_FILE_INVALID") from exc
 
@@ -251,6 +278,56 @@ def _verify_single_active_epoch(
         raise EpochActivationError(str(exc)) from exc
 
 
+def _check_initial_inventory(epoch_dir: Path, *, attempt: bool, receipt: bool) -> None:
+    """Only for an empty epoch before handoff, never for a running ledger."""
+    names = {MANIFEST_FILENAME, REGISTRY_FILENAME, *EPOCH_STATE_FILES.values()}
+    if attempt:
+        names.add(ACTIVATION_ATTEMPT_FILENAME)
+    if receipt:
+        names.add(ACTIVATION_RECEIPT_FILENAME)
+    root = epoch_dir.parent.parent
+    parent_fd = root_fd = -1
+    error = "FALCON_PAPER_EPOCH_INVENTORY_INVALID"
+    try:
+        if os.name != "nt":
+            parent_fd, _, root_fd, _, _ = _open_parent_under_root(
+                epoch_dir / MANIFEST_FILENAME, root, require_mount=root == Path("/data")
+            )
+        with os.scandir(parent_fd if parent_fd >= 0 else epoch_dir) as entries:
+            for entry in entries:
+                if entry.name not in names:
+                    raise EpochActivationError(error)
+                info = entry.stat(follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise EpochActivationError(error)
+                names.remove(entry.name)
+        if names:
+            raise EpochActivationError(error)
+    except OSError:
+        raise EpochActivationError(error) from None
+    finally:
+        if parent_fd >= 0:
+            os.close(parent_fd)
+        if root_fd >= 0:
+            os.close(root_fd)
+
+
+def _check_prepared_snapshot(
+    epoch_dir: Path, manifest_text: str, expected: str | None = None
+) -> str:
+    """Recheck exact empty ledgers, keeping the original manifest across promotion."""
+    documents = {MANIFEST_FILENAME: manifest_text}
+    try:
+        for name in (REGISTRY_FILENAME, *EPOCH_STATE_FILES.values()):
+            documents[name] = read_paper_text(epoch_dir / name, max_bytes=MANIFEST_MAX_BYTES)
+    except (OSError, UnicodeError) as exc:
+        raise EpochActivationError("FALCON_PAPER_EPOCH_PREPARED_SNAPSHOT_UNAVAILABLE") from exc
+    current = prepared_epoch_sha256(documents)
+    if expected is not None and current != expected:
+        raise EpochActivationError("FALCON_PAPER_EPOCH_PREPARED_SNAPSHOT_CHANGED")
+    return current
+
+
 def _validate_epoch_state(
     root: Path,
     epoch_id: str,
@@ -258,7 +335,9 @@ def _validate_epoch_state(
     *,
     allow_activation_lock: bool = False,
     expected_receipt: dict | None = None,
-) -> tuple[Path, str, dict]:
+    expected_manifest_digest: str | None = None,
+    expected_prepared_sha256: str | None = None,
+) -> tuple[Path, str, dict, str]:
     epoch_dir = root / EPOCHS_DIRECTORY / epoch_id
     if epoch_dir.is_symlink() or not epoch_dir.is_dir():
         raise EpochActivationError("FALCON_PAPER_EPOCH_DIRECTORY_MISSING")
@@ -272,11 +351,14 @@ def _validate_epoch_state(
     manifest_path = resolved_epoch / MANIFEST_FILENAME
     if manifest_path.is_symlink() or not paper_data_mount_verified(manifest_path):
         raise EpochActivationError("FALCON_PAPER_EPOCH_MANIFEST_UNAVAILABLE")
+    receipt_path = resolved_epoch / ACTIVATION_RECEIPT_FILENAME
+    attempt_path = resolved_epoch / _ACTIVATION_ATTEMPT_FILENAME
+    _check_initial_inventory(resolved_epoch, attempt=attempt_path.exists(), receipt=receipt_path.exists())
     try:
         manifest_text = read_paper_text(
             manifest_path, encoding="utf-8", max_bytes=16 * 1024
         )
-        manifest = json.loads(manifest_text)
+        manifest = epoch_json_loads(manifest_text, integers_only=True)
     except Exception as exc:
         raise EpochActivationError("FALCON_PAPER_EPOCH_MANIFEST_INVALID") from exc
     if (
@@ -288,6 +370,11 @@ def _validate_epoch_state(
         or manifest.get("legacy_history_status") != "QUARANTINED_UNRECONCILED"
     ):
         raise EpochActivationError("FALCON_PAPER_EPOCH_MANIFEST_INVALID")
+    if (
+        expected_manifest_digest is not None
+        and hashlib.sha256(manifest_text.encode("utf-8")).hexdigest() != expected_manifest_digest
+    ):
+        raise EpochActivationError("FALCON_PAPER_EPOCH_MANIFEST_CHANGED_SINCE_PREFLIGHT")
 
     legacy_latch_path = root / LEGACY_LATCH_FILENAME
     try:
@@ -310,15 +397,15 @@ def _validate_epoch_state(
         require_empty_registry=True,
     )
     _validate_empty_ledgers(resolved_epoch, epoch_id, source_commit, manifest)
-    receipt_path = resolved_epoch / ACTIVATION_RECEIPT_FILENAME
-    attempt_path = resolved_epoch / _ACTIVATION_ATTEMPT_FILENAME
     if expected_receipt is not None:
         _verify_activation_record(receipt_path, expected_receipt)
     elif receipt_path.exists() or receipt_path.is_symlink():
         raise EpochActivationError("FALCON_PAPER_EPOCH_ACTIVATION_ALREADY_STARTED")
     if attempt_path.is_symlink() or (attempt_path.exists() and not allow_activation_lock):
         raise EpochActivationError("FALCON_PAPER_EPOCH_ACTIVATION_ALREADY_STARTED")
-    return resolved_epoch, manifest_text, manifest
+    _check_initial_inventory(resolved_epoch, attempt=allow_activation_lock, receipt=expected_receipt is not None)
+    prepared_sha256 = _check_prepared_snapshot(resolved_epoch, manifest_text, expected_prepared_sha256)
+    return resolved_epoch, manifest_text, manifest, prepared_sha256
 
 
 def _verify_activation_record(path: Path, expected: dict) -> None:
@@ -339,6 +426,8 @@ def _validate_empty_ledgers(
             raise EpochActivationError("FALCON_PAPER_EPOCH_SEEN_NOT_EMPTY")
         if key == "outcome_stats" and (
             not isinstance(state, dict)
+            or set(state) != {"falcon_paper_epoch_id", "by_bot", "evaluated_trade_ids",
+                              "evaluated_closed_execution_keys", "evaluated_closed_executions"}
             or state.get("falcon_paper_epoch_id") != epoch_id
             or state.get("by_bot") != {}
             or state.get("evaluated_trade_ids") != []
@@ -348,6 +437,8 @@ def _validate_empty_ledgers(
             raise EpochActivationError("FALCON_PAPER_EPOCH_OUTCOME_STATS_NOT_EMPTY")
         if key == "reconciliation_latch" and (
             not isinstance(state, dict)
+            or set(state) != {"version", "paper_epoch_id", "reconciliation_required",
+                              "legacy_history_status", "legacy_latch_sha256", "source_commit"}
             or state.get("version") != PERSISTENCE_LATCH_VERSION
             or state.get("paper_epoch_id") != epoch_id
             or state.get("reconciliation_required") is not False
@@ -370,8 +461,35 @@ def _validate_empty_ledgers(
             raise EpochActivationError("FALCON_PAPER_EPOCH_STATE_FILE_UNAVAILABLE") from exc
 
 
+def _check_audit_clock(audit: dict, epoch_id: str, *, earliest=None, latest=None) -> None:
+    try:
+        _validate_redis_namespace_audit(audit, epoch_id, earliest=earliest, latest=latest)
+    except ValueError:
+        raise EpochActivationError("FALCON_PAPER_EPOCH_REDIS_NAMESPACE_AUDIT_INVALID") from None
+
+
+def _audit_and_recheck_prepared(
+    root: Path, epoch_id: str, source_commit: str, manifest_text: str, *, guarded: bool,
+    prepared_sha256: str,
+) -> dict:
+    """Redis I/O can outlive the snapshot. Never certify the pre-I/O view alone."""
+    audit = _audit_empty_epoch_redis_namespace(epoch_id)
+    _validate_paper_environment(epoch_id=epoch_id, source_commit=source_commit, data_root=root)
+    _verify_single_active_epoch(root, epoch_id, allow_global_guard=guarded)
+    _, current_text, manifest, _ = _validate_epoch_state(
+        root, epoch_id, source_commit, allow_activation_lock=guarded,
+        expected_prepared_sha256=prepared_sha256,
+    )
+    if current_text != manifest_text:
+        raise EpochActivationError("FALCON_PAPER_EPOCH_MANIFEST_CHANGED_SINCE_PREFLIGHT")
+    prepared_at = _epoch_utc(manifest["prepared_at_utc"], "FALCON_PAPER_EPOCH_MANIFEST_INVALID")
+    _check_audit_clock(audit, epoch_id, earliest=prepared_at)
+    return audit
+
+
 def inspect_falcon_paper_epoch_activation(
-    *, data_root: Path | str, epoch_id: str, source_commit: str
+    *, data_root: Path | str, epoch_id: str, source_commit: str,
+    expected_prepared_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Read-only preflight; reports no readiness unless all invariants hold."""
     if not isinstance(epoch_id, str) or not _SAFE_EPOCH_ID.fullmatch(epoch_id):
@@ -381,19 +499,21 @@ def inspect_falcon_paper_epoch_activation(
     _validate_paper_environment(epoch_id=epoch_id, source_commit=source_commit, data_root=data_root)
     root = _resolve_root(data_root)
     _verify_single_active_epoch(root, epoch_id)
-    epoch_dir, manifest_text, manifest = _validate_epoch_state(
-        root, epoch_id, source_commit
+    _, manifest_text, manifest, prepared_sha256 = _validate_epoch_state(
+        root, epoch_id, source_commit, expected_prepared_sha256=expected_prepared_sha256
     )
     latch_path = root / LEGACY_LATCH_FILENAME
     latch_text = read_paper_text(latch_path, encoding="utf-8", max_bytes=16 * 1024)
     latch_digest = hashlib.sha256(latch_text.encode("utf-8")).hexdigest()
     if latch_digest != manifest.get("legacy_latch_sha256"):
         raise EpochActivationError("FALCON_PAPER_EPOCH_LEGACY_LATCH_MISMATCH")
-    redis_namespace_audit = _audit_empty_epoch_redis_namespace(epoch_id)
-    _validate_paper_environment(epoch_id=epoch_id, source_commit=source_commit, data_root=root)
+    redis_namespace_audit = _audit_and_recheck_prepared(
+        root, epoch_id, source_commit, manifest_text, guarded=False, prepared_sha256=prepared_sha256
+    )
     return {
         "ok": True,
         "status": "FALCON_PAPER_EPOCH_ACTIVATION_PREFLIGHT_OK",
+        "prepared_sha256": prepared_sha256,
         "epoch_id": epoch_id,
         "source_commit": source_commit,
         "legacy_history_status": "QUARANTINED_UNRECONCILED",
@@ -417,12 +537,16 @@ def activate_falcon_paper_epoch(
     source_commit: str,
     confirm_epoch_id: str,
     confirm_source_commit: str,
+    confirm_prepared_sha256: str,
 ) -> dict[str, Any]:
     """Promote one empty PREPARED epoch after explicit typed confirmations."""
     if confirm_epoch_id != epoch_id or confirm_source_commit != source_commit:
         raise EpochActivationError("FALCON_PAPER_EPOCH_CONFIRMATION_MISMATCH")
+    if type(confirm_prepared_sha256) is not str or not _SHA256.fullmatch(confirm_prepared_sha256):
+        raise EpochActivationError("FALCON_PAPER_EPOCH_PREPARED_CONFIRMATION_REQUIRED")
     preflight = inspect_falcon_paper_epoch_activation(
-        data_root=data_root, epoch_id=epoch_id, source_commit=source_commit
+        data_root=data_root, epoch_id=epoch_id, source_commit=source_commit,
+        expected_prepared_sha256=confirm_prepared_sha256,
     )
     # The preflight can spend time scanning Redis. Recheck before creating any guard.
     _validate_paper_environment(epoch_id=epoch_id, source_commit=source_commit, data_root=data_root)
@@ -440,9 +564,10 @@ def _activate_locked(
     # A stale preflight must not leave a durable guard on a now ACTIVE epoch.
     _validate_paper_environment(epoch_id=epoch_id, source_commit=source_commit, data_root=root)
     _verify_single_active_epoch(root, epoch_id)
-    _, text, _ = _validate_epoch_state(root, epoch_id, source_commit)
-    if hashlib.sha256(text.encode("utf-8")).hexdigest() != preflight["pre_activation_manifest_sha256"]:
-        raise EpochActivationError("FALCON_PAPER_EPOCH_MANIFEST_CHANGED_SINCE_PREFLIGHT")
+    guarded_manifest_digest = preflight["pre_activation_manifest_sha256"]
+    prepared_sha256 = preflight["prepared_sha256"]
+    _validate_epoch_state(root, epoch_id, source_commit, expected_manifest_digest=guarded_manifest_digest,
+                          expected_prepared_sha256=prepared_sha256)
     epochs_root = root / EPOCHS_DIRECTORY
     global_guard = epochs_root / _GLOBAL_ACTIVATION_GUARD_FILENAME
     guard_record = {
@@ -464,16 +589,10 @@ def _activate_locked(
     # the same no-other-active preflight for a different epoch.
     try:
         _verify_single_active_epoch(root, epoch_id, allow_global_guard=True)
-        epoch_dir, manifest_text, manifest = _validate_epoch_state(
-            root, epoch_id, source_commit
+        epoch_dir, _, _, _ = _validate_epoch_state(
+            root, epoch_id, source_commit, expected_manifest_digest=guarded_manifest_digest,
+            expected_prepared_sha256=prepared_sha256,
         )
-        guarded_manifest_digest = hashlib.sha256(
-            manifest_text.encode("utf-8")
-        ).hexdigest()
-        if guarded_manifest_digest != preflight["pre_activation_manifest_sha256"]:
-            raise EpochActivationError(
-                "FALCON_PAPER_EPOCH_MANIFEST_CHANGED_SINCE_PREFLIGHT"
-            )
     except Exception:
         # Keep the global guard as durable evidence; never auto-clean ambiguity.
         raise
@@ -493,16 +612,11 @@ def _activate_locked(
     # Re-run all read-only gates after acquiring the exclusive guard.
     try:
         _verify_single_active_epoch(root, epoch_id, allow_global_guard=True)
-        epoch_dir, manifest_text, manifest = _validate_epoch_state(
-            root, epoch_id, source_commit, allow_activation_lock=True
+        epoch_dir, manifest_text, manifest, _ = _validate_epoch_state(
+            root, epoch_id, source_commit, allow_activation_lock=True,
+            expected_manifest_digest=guarded_manifest_digest,
+            expected_prepared_sha256=prepared_sha256,
         )
-        revalidated_manifest_digest = hashlib.sha256(
-            manifest_text.encode("utf-8")
-        ).hexdigest()
-        if revalidated_manifest_digest != guarded_manifest_digest:
-            raise EpochActivationError(
-                "FALCON_PAPER_EPOCH_MANIFEST_CHANGED_SINCE_PREFLIGHT"
-            )
     except Exception:
         # Keep the guard as durable evidence; do not auto-clean an interrupted or
         # ambiguous activation attempt.
@@ -510,17 +624,24 @@ def _activate_locked(
 
     # Verify once more under the durable activation guard. The PREPARED epoch
     # namespace must remain empty immediately before committing the receipt.
-    redis_namespace_audit = _audit_empty_epoch_redis_namespace(epoch_id)
-
-    _validate_paper_environment(epoch_id=epoch_id, source_commit=source_commit, data_root=root)
+    redis_namespace_audit = _audit_and_recheck_prepared(
+        root, epoch_id, source_commit, manifest_text, guarded=True, prepared_sha256=prepared_sha256
+    )
+    _verify_activation_record(global_guard, guard_record)
+    _verify_activation_record(attempt_path, attempt_record)
     activated_at_dt = datetime.now(timezone.utc)
+    preflight_at = _epoch_utc(
+        preflight["redis_namespace_audit"]["completed_at_utc"],
+        "FALCON_PAPER_EPOCH_REDIS_NAMESPACE_AUDIT_INVALID",
+    )
+    _check_audit_clock(redis_namespace_audit, epoch_id, earliest=preflight_at, latest=activated_at_dt)
     activated_at = activated_at_dt.isoformat()
     # The staging cutoff can become stale while a candidate waits for review or
     # deployment. Re-anchor it at the guarded activation instant so no candle
     # that opened before this epoch became ACTIVE can pass the freshness gate.
-    activation_cutoff_ms = (
-        int(activated_at_dt.timestamp()) * 1000 + activated_at_dt.microsecond // 1000
-    )
+    activation_cutoff_ms = _epoch_cutoff_ms(activated_at_dt)
+    if activation_cutoff_ms <= 0:
+        raise EpochActivationError("FALCON_PAPER_EPOCH_SIGNAL_CUTOFF_INVALID")
     manifest_digest = hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()
     receipt = {
         "version": ACTIVATION_RECEIPT_VERSION,
@@ -547,8 +668,9 @@ def _activate_locked(
     # SCAN and receipt persistence may have taken time. Do not overwrite a
     # different PREPARED snapshot or release another activation's guard.
     _verify_single_active_epoch(root, epoch_id, allow_global_guard=True)
-    _, current_text, _ = _validate_epoch_state(
-        root, epoch_id, source_commit, allow_activation_lock=True, expected_receipt=receipt
+    _, current_text, _, _ = _validate_epoch_state(
+        root, epoch_id, source_commit, allow_activation_lock=True, expected_receipt=receipt,
+        expected_prepared_sha256=prepared_sha256,
     )
     _verify_activation_record(global_guard, guard_record)
     _verify_activation_record(attempt_path, attempt_record)
@@ -597,7 +719,8 @@ def _activate_locked(
     try:
         # A final bounded read under the guard detects late Redis writes.
         # SCAN is not a distributed lock; other writers must remain quiescent.
-        _audit_empty_epoch_redis_namespace(epoch_id)
+        final_audit = _audit_empty_epoch_redis_namespace(epoch_id)
+        _check_audit_clock(final_audit, epoch_id, earliest=activated_at_dt)
         _validate_paper_environment(epoch_id=epoch_id, source_commit=source_commit, data_root=root)
         _verify_single_active_epoch(root, epoch_id, allow_global_guard=True)
         load_active_falcon_paper_epoch_context(
@@ -612,6 +735,8 @@ def _activate_locked(
         _verify_activation_record(receipt_path, receipt)
         _verify_activation_record(attempt_path, attempt_record)
         _verify_activation_record(global_guard, guard_record)
+        _check_initial_inventory(epoch_dir, attempt=True, receipt=True)
+        _check_prepared_snapshot(epoch_dir, manifest_text, prepared_sha256)
     except Exception as exc:
         # The runtime loader rejects the still-present global guard. Preserve the
         # attempt and guard for operator review if this guarded post-check fails.
@@ -643,6 +768,7 @@ def _activate_locked(
     return {
         "ok": True,
         "status": "FALCON_PAPER_EPOCH_ACTIVE",
+        "prepared_sha256": prepared_sha256,
         "epoch_id": epoch_id,
         "source_commit": source_commit,
         "legacy_history_status": "QUARANTINED_UNRECONCILED",
@@ -660,18 +786,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Fail-closed Falcon PAPER epoch activation; default is read-only preflight."
     )
-    parser.add_argument("--data-root", required=True)
-    parser.add_argument("--epoch-id", required=True)
-    parser.add_argument("--source-commit", required=True)
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--confirm-epoch-id")
     parser.add_argument("--confirm-source-commit")
-    args = parser.parse_args(argv)
+    parser.add_argument("--confirm-prepared-sha256", help="Exact prepared_sha256 from staging; required for --apply.")
+    args = parse_epoch_admin_args(parser, argv)
     activation_attempted = False
     try:
         if args.apply:
             if not args.confirm_epoch_id or not args.confirm_source_commit:
                 raise EpochActivationError("FALCON_PAPER_EPOCH_CONFIRMATION_REQUIRED")
+            if not _SHA256.fullmatch(args.confirm_prepared_sha256 or ""):
+                raise EpochActivationError("FALCON_PAPER_EPOCH_PREPARED_CONFIRMATION_REQUIRED")
             activation_attempted = True
             result = activate_falcon_paper_epoch(
                 data_root=args.data_root,
@@ -679,12 +805,14 @@ def main(argv: list[str] | None = None) -> int:
                 source_commit=args.source_commit,
                 confirm_epoch_id=args.confirm_epoch_id,
                 confirm_source_commit=args.confirm_source_commit,
+                confirm_prepared_sha256=args.confirm_prepared_sha256,
             )
         else:
             result = inspect_falcon_paper_epoch_activation(
                 data_root=args.data_root,
                 epoch_id=args.epoch_id,
                 source_commit=args.source_commit,
+                expected_prepared_sha256=args.confirm_prepared_sha256,
             )
         print(json.dumps(result, sort_keys=True))
         return 0 if result.get("ok") is True else 1

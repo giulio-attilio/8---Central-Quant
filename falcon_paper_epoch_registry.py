@@ -19,17 +19,18 @@ import re
 import sys
 import threading
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
 
 from paper_state_storage import paper_data_mount_verified, paper_file_exists, read_paper_text
-from paper_state_storage import resolve_paper_data_dir
+from paper_state_storage import resolve_paper_data_dir, verify_epoch_file_isolation
 
 
 MANIFEST_VERSION = "FALCON_PAPER_EPOCH_AUTHORITY_V2"
 ACTIVATION_RECEIPT_VERSION = "FALCON_PAPER_EPOCH_ACTIVATION_V2"
-REDIS_NAMESPACE_AUDIT_VERSION = "FALCON_PAPER_EPOCH_REDIS_NAMESPACE_AUDIT_V1"
+REDIS_NAMESPACE_AUDIT_VERSION = "FALCON_PAPER_EPOCH_REDIS_NAMESPACE_AUDIT_V2"
+REDIS_PROJECTION_READ_PROOF = "SIGNALS_EVENTS_EVAL_RO_ABSENT_V1"
 REDIS_NAMESPACE_SCAN_MAX_CALLS = 64
 PERSISTENCE_LATCH_VERSION = "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1"
 MANIFEST_FILENAME = "manifest.json"
@@ -86,6 +87,34 @@ _MODULE_CACHE: dict[tuple[str, str], ModuleType] = {}
 _MODULE_CACHE_LOCK = threading.RLock()
 
 
+def falcon_redis_route_allowed(key, bindings):
+    """Check a reserved key against the loaded epoch AND its exact runtime slot.
+
+    This is a namespace guard, not proof of on-disk authority or admission.
+    Non-epoch keys remain subject to the separate legacy and account rules.
+    """
+    if type(key) is not str:
+        return False
+    if not key.startswith("falcon:paper_epochs:"):
+        return key != "falcon:paper_epochs"
+    context = bindings.get("FALCON_PAPER_EPOCH_CONTEXT")
+    epoch_id = getattr(context, "epoch_id", None)
+    if (bindings.get("FALCON_PAPER_EPOCH_CONFIGURED") is not True
+            or type(epoch_id) is not str or not epoch_id or ":" in epoch_id):
+        return False
+    # A slot collision must not turn a funnel update into a history write.
+    # Positions are bound for integrity checks but live only in the disk ledger.
+    matches = [legacy for slot, legacy in EPOCH_REDIS_BINDINGS.items() if bindings.get(slot) == key]
+    if len(matches) != 1 or matches[0] == "falcon:positions":
+        return False
+    return key == f"falcon:paper_epochs:{epoch_id}:{EPOCH_REDIS_KEYS[matches[0]]}"
+
+
+def _has_render_metadata(env) -> bool:
+    """Even an empty service marker is not evidence of a local process."""
+    return any(key in env for key in ("RENDER_SERVICE_ID", "RENDER_INSTANCE_ID", "RENDER_GIT_COMMIT"))
+
+
 def falcon_paper_epoch_isolation_required(*, data_root=None, environ=None) -> bool:
     """A selector or any epoch footprint forbids fallback, never grants admission.
 
@@ -99,7 +128,15 @@ def falcon_paper_epoch_isolation_required(*, data_root=None, environ=None) -> bo
         root = Path(data_root) if data_root is not None else resolve_paper_data_dir(__file__)
         if root.is_symlink():
             return True
-        if env.get("RENDER", "").strip().lower() == "true" and not paper_data_mount_verified(root):
+        if env.get("RENDER", "").strip().lower() == "true":
+            # A subdirectory can pass the mount check while hiding /data/paper_epochs.
+            # Both the configured root and the caller's cached root must agree.
+            configured = env.get("CENTRAL_DATA_DIR") or env.get("DATA_DIR") or "/data"
+            if root != Path("/data") or Path(configured) != root or not paper_data_mount_verified(root):
+                return True
+        elif _has_render_metadata(env):
+            # A service that lost both selectors and its host flag must not
+            # start using the legacy ledger, even with an empty local root.
             return True
         try:
             (root / EPOCHS_DIRECTORY).lstat()
@@ -110,16 +147,114 @@ def falcon_paper_epoch_isolation_required(*, data_root=None, environ=None) -> bo
     return True
 
 
+def prepared_epoch_sha256(documents: dict[str, str]) -> str:
+    """Pin the nine original UTF-8 documents, including the PREPARED manifest."""
+    if set(documents) != {MANIFEST_FILENAME, REGISTRY_FILENAME, *EPOCH_STATE_FILES.values()}:
+        raise ValueError("FALCON_PAPER_EPOCH_INVENTORY_INVALID")
+    fingerprints = {
+        name: hashlib.sha256(text.encode("utf-8")).hexdigest()
+        for name, text in documents.items()
+    }
+    encoded = json.dumps(fingerprints, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("ascii")).hexdigest()
+
+
+def parse_epoch_admin_args(parser, argv):
+    """Require explicit, single-use long options before any epoch inspection or write."""
+    parser.allow_abbrev = False
+    parser.add_argument("--data-root", required=True)
+    parser.add_argument("--epoch-id", required=True)
+    parser.add_argument("--source-commit", required=True)
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    options = [token.partition("=")[0] for token in tokens if token.startswith("--")]
+    if len(options) != len(set(options)):
+        parser.error("each epoch option must be specified only once")
+    return parser.parse_args(tokens)
+
+
 def render_source_commit_matches(source_commit: str) -> bool:
     """Require Render epoch operations to name the commit actually deployed."""
     if os.environ.get("RENDER", "").strip().lower() != "true":
-        return True
+        # The hosted mount checks also depend on RENDER. A matching SHA
+        # alone is insufficient when that flag and the service disagree.
+        return not _has_render_metadata(os.environ)
     deployed_commit = os.environ.get("RENDER_GIT_COMMIT", "")
     return bool(
         _GIT_SHA.fullmatch(source_commit)
         and _GIT_SHA.fullmatch(deployed_commit)
         and deployed_commit == source_commit
     )
+
+
+def _unique_fields(pairs):
+    record = {}
+    for name, value in pairs:
+        if name in record:
+            raise ValueError("FALCON_PAPER_EPOCH_DUPLICATE_FIELD")
+        record[name] = value
+    return record
+
+
+def _reject_number(_):
+    raise ValueError("FALCON_PAPER_EPOCH_INVALID_NUMBER")
+
+
+def _finite_float(text):
+    value = float(text)
+    return value if math.isfinite(value) else _reject_number(text)
+
+
+def epoch_json_loads(text, *, integers_only=False):
+    """Reject ambiguous evidence at every depth, including escaped duplicate keys."""
+    return json.loads(text, object_pairs_hook=_unique_fields, parse_constant=_reject_number,
+                      parse_float=_reject_number if integers_only else _finite_float)
+
+
+def epoch_latch_matches(context, latch, *, authority_only=False):
+    """A clear latch must be exactly the document produced by staging."""
+    if not isinstance(latch, dict) or type(latch.get("reconciliation_required")) is not bool:
+        return False
+    authority = {
+        "version": PERSISTENCE_LATCH_VERSION,
+        "paper_epoch_id": context.epoch_id,
+        "legacy_history_status": context.legacy_history_status,
+        "legacy_latch_sha256": context.legacy_latch_sha256,
+        "source_commit": context.source_commit,
+    }
+    if any(latch.get(k) != v for k, v in authority.items()):
+        return False
+    # Only a raised latch may carry failure details (reason, timestamp, receipt).
+    return (authority_only or latch["reconciliation_required"]
+            or set(latch) == {*authority, "reconciliation_required"})
+
+
+_PREPARED_FIELDS = frozenset({
+    "version", "epoch_id", "source_commit", "status", "legacy_history_status",
+    "legacy_latch_sha256", "signal_candle_cutoff_ms", "prepared_at_utc",
+})
+_ACTIVATION_FIELDS = frozenset({
+    "version", "activated_at_utc", "pre_activation_manifest_sha256",
+    "signal_candle_cutoff_ms", "redis_namespace_audit", "epoch_id_confirmation",
+    "source_commit_confirmation",
+})
+
+
+def _epoch_utc(value: object, error: str) -> datetime:
+    """Accept only the UTC representation emitted by the epoch writers."""
+    if not isinstance(value, str):
+        raise ValueError(error)
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        raise ValueError(error) from None
+    if moment.tzinfo != timezone.utc or moment.isoformat() != value:
+        raise ValueError(error)
+    return moment
+
+
+def _epoch_cutoff_ms(moment: datetime) -> int:
+    elapsed = moment - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return (elapsed.days * 86400 + elapsed.seconds) * 1000 + elapsed.microseconds // 1000
 
 
 def _validate_manifest(
@@ -149,17 +284,19 @@ def _validate_manifest(
         or source_commit != expected_source_commit
     ):
         raise ValueError("FALCON_PAPER_EPOCH_SOURCE_COMMIT_MISMATCH")
+    fields = _PREPARED_FIELDS | {"activation"} if expected_status == "ACTIVE" else _PREPARED_FIELDS
+    if set(payload) != fields:
+        raise ValueError("FALCON_PAPER_EPOCH_MANIFEST_INVALID")
+    prepared_at = _epoch_utc(payload["prepared_at_utc"], "FALCON_PAPER_EPOCH_MANIFEST_INVALID")
     if expected_status == "ACTIVE":
         activation = payload.get("activation")
         activated_at = activation.get("activated_at_utc") if isinstance(activation, dict) else None
-        try:
-            parsed_activated_at = datetime.fromisoformat(
-                str(activated_at).replace("Z", "+00:00")
-            )
-        except (TypeError, ValueError):
-            parsed_activated_at = None
+        parsed_activated_at = _epoch_utc(
+            activated_at, "FALCON_PAPER_EPOCH_ACTIVATION_RECEIPT_INVALID"
+        )
         if (
             not isinstance(activation, dict)
+            or set(activation) != _ACTIVATION_FIELDS
             or activation.get("version") != ACTIVATION_RECEIPT_VERSION
             or activation.get("epoch_id_confirmation") != epoch_id
             or activation.get("source_commit_confirmation") != source_commit
@@ -170,26 +307,13 @@ def _validate_manifest(
             or activation.get("signal_candle_cutoff_ms") <= 0
             or activation.get("signal_candle_cutoff_ms")
             != payload.get("signal_candle_cutoff_ms")
-            or parsed_activated_at is None
-            or parsed_activated_at.tzinfo is None
-            or (
-                int(parsed_activated_at.timestamp()) * 1000
-                + parsed_activated_at.microsecond // 1000
-            )
-            != activation.get("signal_candle_cutoff_ms")
+            or _epoch_cutoff_ms(parsed_activated_at) != activation.get("signal_candle_cutoff_ms")
         ):
             raise ValueError("FALCON_PAPER_EPOCH_ACTIVATION_RECEIPT_INVALID")
-        redis_audit = _validate_redis_namespace_audit(
-            activation.get("redis_namespace_audit"), epoch_id
+        _validate_redis_namespace_audit(
+            activation.get("redis_namespace_audit"), epoch_id,
+            earliest=prepared_at, latest=parsed_activated_at,
         )
-        try:
-            redis_audit_at = datetime.fromisoformat(
-                str(redis_audit["completed_at_utc"]).replace("Z", "+00:00")
-            )
-        except (KeyError, TypeError, ValueError):
-            redis_audit_at = None
-        if redis_audit_at is None or redis_audit_at > parsed_activated_at:
-            raise ValueError("FALCON_PAPER_EPOCH_REDIS_NAMESPACE_AUDIT_INVALID")
     signal_candle_cutoff_ms = payload.get("signal_candle_cutoff_ms")
     if (
         isinstance(signal_candle_cutoff_ms, bool)
@@ -200,7 +324,10 @@ def _validate_manifest(
     return payload
 
 
-def _validate_redis_namespace_audit(audit: object, epoch_id: str) -> dict:
+def _validate_redis_namespace_audit(
+    audit: object, epoch_id: str, *,
+    earliest: datetime | None = None, latest: datetime | None = None,
+) -> dict:
     """Validate the versioned, empty-namespace proof bound into activation."""
     if not isinstance(audit, dict) or set(audit) != {
         "version",
@@ -209,19 +336,18 @@ def _validate_redis_namespace_audit(audit: object, epoch_id: str) -> dict:
         "status",
         "key_count",
         "scan_calls",
+        "projection_read",
         "completed_at_utc",
     }:
         raise ValueError("FALCON_PAPER_EPOCH_REDIS_NAMESPACE_AUDIT_INVALID")
-    try:
-        checked_at = datetime.fromisoformat(
-            str(audit.get("completed_at_utc", "")).replace("Z", "+00:00")
-        )
-    except (TypeError, ValueError):
-        checked_at = None
+    checked_at = _epoch_utc(
+        audit["completed_at_utc"], "FALCON_PAPER_EPOCH_REDIS_NAMESPACE_AUDIT_INVALID"
+    )
     key_count = audit.get("key_count")
     scan_calls = audit.get("scan_calls")
     if (
         audit.get("version") != REDIS_NAMESPACE_AUDIT_VERSION
+        or audit.get("projection_read") != REDIS_PROJECTION_READ_PROOF
         or audit.get("epoch_id") != epoch_id
         or audit.get("key_prefix") != f"falcon:paper_epochs:{epoch_id}:"
         or audit.get("status") != "EMPTY"
@@ -231,8 +357,8 @@ def _validate_redis_namespace_audit(audit: object, epoch_id: str) -> dict:
         or isinstance(scan_calls, bool)
         or not isinstance(scan_calls, int)
         or not 1 <= scan_calls <= REDIS_NAMESPACE_SCAN_MAX_CALLS
-        or checked_at is None
-        or checked_at.tzinfo is None
+        or (earliest is not None and checked_at < earliest)
+        or (latest is not None and checked_at > latest)
     ):
         raise ValueError("FALCON_PAPER_EPOCH_REDIS_NAMESPACE_AUDIT_INVALID")
     return audit
@@ -369,7 +495,7 @@ def _validate_legacy_latch(root: Path, manifest: dict) -> None:
         latch_text = read_paper_text(
             latch_path, encoding="utf-8", max_bytes=LEGACY_LATCH_MAX_BYTES
         )
-        latch = json.loads(latch_text)
+        latch = epoch_json_loads(latch_text)
     except Exception as exc:
         raise ValueError("FALCON_PAPER_EPOCH_LEGACY_LATCH_INVALID") from exc
     if (
@@ -390,6 +516,7 @@ def _assert_regular_path(path: Path, *, missing_error: str) -> None:
         raise OSError("PAPER_DATA_MOUNT_NOT_VERIFIED")
     if not paper_file_exists(path):
         raise FileNotFoundError(missing_error)
+    verify_epoch_file_isolation(path)
 
 
 def _verify_prepared_sibling(child: Path) -> None:
@@ -398,8 +525,8 @@ def _verify_prepared_sibling(child: Path) -> None:
     review = "FALCON_PAPER_EPOCH_DIRECTORY_REVIEW_REQUIRED"
     try:
         _assert_regular_path(path, missing_error=review)
-        manifest = json.loads(
-            read_paper_text(path, encoding="utf-8", max_bytes=MANIFEST_MAX_BYTES)
+        manifest = epoch_json_loads(
+            read_paper_text(path, encoding="utf-8", max_bytes=MANIFEST_MAX_BYTES), integers_only=True
         )
     except (OSError, ValueError, RecursionError) as exc:
         raise ValueError(review) from exc
@@ -545,12 +672,17 @@ def _load_falcon_paper_epoch_registry(
     _assert_regular_path(
         registry_path, missing_error="FALCON_PAPER_EPOCH_REGISTRY_MISSING"
     )
+    # The Registry module can be cached. Recheck the durable bindings on
+    # every reload, without creating missing ledgers or inspecting temp files.
+    if expected_status == "ACTIVE":
+        for name in (*EPOCH_STATE_FILES.values(), "paper_opening_receipt.json"):
+            verify_epoch_file_isolation(resolved_epoch / name)
 
     try:
         manifest_text = read_paper_text(
             manifest_path, encoding="utf-8", max_bytes=MANIFEST_MAX_BYTES
         )
-        manifest = json.loads(manifest_text)
+        manifest = epoch_json_loads(manifest_text, integers_only=True)
     except Exception as exc:
         raise ValueError("FALCON_PAPER_EPOCH_MANIFEST_INVALID") from exc
     _validate_manifest(
@@ -565,16 +697,18 @@ def _load_falcon_paper_epoch_registry(
             receipt_path, missing_error="FALCON_PAPER_EPOCH_ACTIVATION_RECEIPT_MISSING"
         )
         try:
-            receipt = json.loads(
+            receipt = epoch_json_loads(
                 read_paper_text(
                     receipt_path, encoding="utf-8", max_bytes=MANIFEST_MAX_BYTES
-                )
+                ), integers_only=True
             )
         except Exception as exc:
             raise ValueError("FALCON_PAPER_EPOCH_ACTIVATION_RECEIPT_INVALID") from exc
         activation = manifest["activation"]
         if (
             not isinstance(receipt, dict)
+            or set(receipt) != _ACTIVATION_FIELDS | {"epoch_id", "source_commit", "legacy_latch_sha256"}
+            or type(receipt.get("signal_candle_cutoff_ms")) is not int
             or receipt.get("version") != ACTIVATION_RECEIPT_VERSION
             or receipt.get("epoch_id") != epoch_id
             or receipt.get("source_commit") != expected_source_commit
@@ -608,10 +742,10 @@ def _load_falcon_paper_epoch_registry(
                 missing_error="FALCON_PAPER_EPOCH_ACTIVATION_GUARD_MISSING",
             )
             try:
-                guard = json.loads(
+                guard = epoch_json_loads(
                     read_paper_text(
                         global_guard, encoding="utf-8", max_bytes=MANIFEST_MAX_BYTES
-                    )
+                    ), integers_only=True
                 )
             except Exception as exc:
                 raise ValueError(
@@ -619,6 +753,7 @@ def _load_falcon_paper_epoch_registry(
                 ) from exc
             if (
                 not isinstance(guard, dict)
+                or set(guard) != {"version", "epoch_id", "source_commit", "status"}
                 or guard.get("version") != ACTIVATION_RECEIPT_VERSION
                 or guard.get("epoch_id") != epoch_id
                 or guard.get("source_commit") != expected_source_commit
@@ -631,10 +766,10 @@ def _load_falcon_paper_epoch_registry(
             missing_error="FALCON_PAPER_EPOCH_ACTIVATION_ATTEMPT_MISSING",
         )
         try:
-            attempt = json.loads(
+            attempt = epoch_json_loads(
                 read_paper_text(
                     attempt_path, encoding="utf-8", max_bytes=MANIFEST_MAX_BYTES
-                )
+                ), integers_only=True
             )
         except Exception as exc:
             raise ValueError(
@@ -642,6 +777,9 @@ def _load_falcon_paper_epoch_registry(
             ) from exc
         if (
             not isinstance(attempt, dict)
+            or set(attempt) != {
+                "version", "epoch_id", "source_commit", "status", "pre_activation_manifest_sha256"
+            }
             or attempt.get("version") != ACTIVATION_RECEIPT_VERSION
             or attempt.get("epoch_id") != epoch_id
             or attempt.get("source_commit") != expected_source_commit
@@ -673,17 +811,20 @@ def _load_falcon_paper_epoch_registry(
         # The ordinary loader normalizes missing fields and legacy collections.
         # Neither is evidence that the staged ledger was explicitly empty.
         try:
-            snapshot = json.loads(
+            snapshot = epoch_json_loads(
                 read_paper_text(registry_path, encoding="utf-8", max_bytes=MANIFEST_MAX_BYTES)
             )
         except Exception as exc:
             raise ValueError("FALCON_PAPER_EPOCH_REGISTRY_INVALID") from exc
         if (
             not isinstance(snapshot, dict)
+            or set(snapshot) != {"ok", "version", "updated_at", "open_trades", "closed_trades"}
             or snapshot.get("open_trades") != {}
             or snapshot.get("closed_trades") != []
-            or snapshot.get("ok", True) is not True
-            or snapshot.get("version", module.VERSION) != module.VERSION
+            or snapshot.get("ok") is not True
+            or snapshot.get("version") != module.VERSION
+            or _epoch_utc(snapshot["updated_at"], "FALCON_PAPER_EPOCH_REGISTRY_INVALID")
+            > _epoch_utc(manifest["prepared_at_utc"], "FALCON_PAPER_EPOCH_MANIFEST_INVALID")
         ):
             raise ValueError("FALCON_PAPER_EPOCH_REGISTRY_NOT_EMPTY")
     return module

@@ -81,7 +81,7 @@ def _namespace(*, epoch=False, registry=None, snapshot=None, state=None):
         "LOADED_BOTS": {"FALCON": SimpleNamespace(
             falcon_position_has_live_order_evidence=evidence[EVIDENCE.name]
         )},
-        "get_falcon_paper_epoch_state": lambda: copy.deepcopy(state),
+        "get_falcon_paper_epoch_state": lambda *, for_http=False: copy.deepcopy(state),
         "paper_integrated_health": lambda: {},
         "normalize_registry_symbol": lambda value: str(value or "").upper().strip(),
         "TRADE_REGISTRY_IMPORT_ERROR": None,
@@ -344,6 +344,39 @@ def test_epoch_position_does_not_disable_other_bots_empty_registry_fallback():
     rows, count = ns["get_open_positions_central"](include_epoch_open_count=True)
     assert count == 1
     assert rows == [active, other]
+
+
+@pytest.mark.parametrize("setup,side", [("TURTLE20", "LONG"), ("TURTLE55", "SHORT")])
+def test_epoch_exposure_reads_turtle_display_card_without_rewriting_it(setup, side):
+    active = _position(bot="FALCON", trade_id="active", epoch_id="paper-20261210-a")
+    row = dict(bot="Turtle Breakout PRO 2.0", setup=setup, side=side, symbol="BTCUSDT",
+               id=f"{setup}:BTCUSDT:{side}", status="OPEN")
+    original = copy.deepcopy(row)
+    ns = _namespace(epoch=True, registry=_Registry(), state=_epoch_state([active]))
+    ns["LOADED_BOTS"]["TURTLE"] = SimpleNamespace(get_positions=lambda: {row["id"]: row})
+    result = ns["central_positions_route"]()
+    assert result["by_bot"] == {"FALCON": 1, "TURTLE": 1}
+    assert result["positions"] == [active, dict(original, bot="TURTLE")]
+    assert row == original and ns["_falcon_paper_epoch_open_positions"]() == [active]
+
+
+@pytest.mark.parametrize("source,change", [
+    ("DONKEY", {}), ("TURTLE", {"bot": "Turtle Breakout PRO 2.0 copy"}),
+    ("TURTLE", {"setup": "FALCON15", "id": "FALCON15:BTCUSDT:LONG"}),
+    ("TURTLE", {"id": "unbound"}), ("TURTLE", {"symbol": "ETHUSDT"}),
+    ("TURTLE", {"side": "SHORT"}), ("TURTLE", {"status": "UNKNOWN"}),
+    ("TURTLE", {"symbol": None, "id": "TURTLE20:None:LONG"}),
+    ("TURTLE", {"side": "OTHER", "id": "TURTLE20:BTCUSDT:OTHER"}),
+    ("TURTLE", {"paper_epoch_id": "paper-20261210-a"}),
+])
+def test_epoch_turtle_display_card_requires_consistent_source_and_id(source, change):
+    row = dict(bot="Turtle Breakout PRO 2.0", setup="TURTLE20", side="LONG",
+               symbol="BTCUSDT", id="TURTLE20:BTCUSDT:LONG", status="OPEN")
+    row.update(change)
+    ns = _namespace(epoch=True, registry=_Registry(), state=_epoch_state([]))
+    ns["LOADED_BOTS"][source] = SimpleNamespace(get_positions=lambda: [row])
+    response, status = ns["central_positions_route"]()
+    assert status == 503 and response["count"] is None and response["positions"] is None
 
 
 @pytest.mark.parametrize("items", [
@@ -677,7 +710,7 @@ def test_dedicated_epoch_state_route_reads_isolated_ledger_without_registry_acce
 
 def test_dedicated_epoch_state_route_fails_closed_when_ledger_read_raises():
     namespace = _namespace(epoch=True)
-    namespace["get_falcon_paper_epoch_state"] = lambda: (_ for _ in ()).throw(OSError("fixture"))
+    namespace["get_falcon_paper_epoch_state"] = lambda *, for_http: (_ for _ in ()).throw(OSError("fixture"))
 
     response, status, headers = namespace["falcon_paper_epoch_state_route"]()
 
@@ -924,7 +957,9 @@ def test_final_risk_provider_preserves_epoch_gate_through_wrappers():
 def test_falcon_paper_epoch_http_routes_dispatch_and_fail_closed():
     names = {
         "paper_integrated_health_route",
+        "paper_integrated_health_alias_route",
         "paper_integrated_open_route",
+        "_paper_executor_http_response",
         "falcon_paper_epoch_state_route",
         "falcon_paper_epoch_events_route",
         "paper_integrated_log_route",
@@ -947,15 +982,15 @@ def test_falcon_paper_epoch_http_routes_dispatch_and_fail_closed():
     namespace = {
         "app": app,
         "request": request,
-        "paper_integrated_health": lambda: {"ok": True, "admission_ready": True},
-        "get_paper_integrated_open_positions": lambda: {"ok": True, "positions": []},
-        "get_falcon_paper_epoch_state": lambda: {
-            "ok": True,
+        "paper_integrated_health": lambda *, for_http: {"ok": for_http, "admission_ready": True},
+        "get_paper_integrated_open_positions": lambda *, for_http: {"ok": for_http, "positions": []},
+        "get_falcon_paper_epoch_state": lambda *, for_http: {
+            "ok": for_http,
             "falcon_paper_epoch_id": "paper-route-test",
             "positions": [],
         },
-        "read_paper_integrated_log": lambda *, limit: calls.append(limit)
-        or {"ok": True, "items": []},
+        "read_paper_integrated_log": lambda *, limit, for_http: calls.append(limit)
+        or {"ok": for_http, "items": []},
         "LOADED_BOTS": {},
         "data_hora_sp_str": lambda: "10/12/2026 18:00:00",
     }
@@ -963,10 +998,10 @@ def test_falcon_paper_epoch_http_routes_dispatch_and_fail_closed():
     exec(compile(ast.fix_missing_locations(module), str(SOURCE), "exec"), namespace)
 
     client = app.test_client()
-    assert client.get("/paper_integrated/health").get_json() == {
-        "ok": True,
-        "admission_ready": True,
-    }
+    for path in ("/paper_integrated/health", "/paper/integrated/health", "/paperintegratedhealth"):
+        health = client.get(path)
+        assert health.status_code == 200 and health.cache_control.no_store
+        assert health.get_json() == {"ok": True, "admission_ready": True}
     assert client.get("/paper/integrated/open").get_json() == {
         "ok": True,
         "positions": [],
@@ -981,7 +1016,9 @@ def test_falcon_paper_epoch_http_routes_dispatch_and_fail_closed():
         "read_scope": "PERSISTED_EPOCH_LEDGER_ONLY",
         "runtime_admission_evaluated": False,
     }
-    assert client.get("/paper_integrated/log?limit=3").get_json() == {
+    log = client.get("/paper_integrated/log?limit=3")
+    assert log.status_code == 200 and log.cache_control.no_store
+    assert log.get_json() == {
         "ok": True,
         "items": [],
     }
@@ -1016,7 +1053,7 @@ def test_falcon_paper_epoch_http_routes_dispatch_and_fail_closed():
     )
     assert failed_event_response.get_json()["events"] is None
 
-    namespace["get_falcon_paper_epoch_state"] = lambda: (_ for _ in ()).throw(
+    namespace["get_falcon_paper_epoch_state"] = lambda *, for_http: (_ for _ in ()).throw(
         RuntimeError("sensitive test detail")
     )
     failure = client.get("/paper_integrated/falcon_epoch/state")

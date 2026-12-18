@@ -224,6 +224,24 @@ def _open_parent_under_root(
         raise
 
 
+def verify_epoch_file_isolation(path: Path, *, info=None, parent_fd=None) -> None:
+    """An existing epoch file must have exactly one name, even after activation.
+
+    Missing files retain the caller's normal missing/creation policy. Use the
+    opened descriptor on reads and the pinned parent just before publication.
+    """
+    if path.parent.parent.name != "paper_epochs":
+        return
+    if info is None:
+        try:
+            info = (path.lstat() if parent_fd is None
+                    else os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False))
+        except FileNotFoundError:
+            return
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError("FALCON_PAPER_EPOCH_FILE_LINK_REJECTED")
+
+
 def _open_fd_under_root(
     path: Path,
     root: Path,
@@ -247,6 +265,7 @@ def _open_fd_under_root(
             file_stat = os.fstat(file_fd)
             if not stat.S_ISREG(file_stat.st_mode):
                 raise OSError("PAPER_FILE_NOT_REGULAR")
+            verify_epoch_file_isolation(Path(path), info=file_stat)
             if file_stat.st_dev != root_device:
                 raise OSError("PAPER_FILE_DEVICE_REJECTED")
             if _mount_id_for_fd(file_fd) != root_mount_id:
@@ -294,13 +313,26 @@ def falcon_epoch_admin_lock(root: Path, error_type: type[RuntimeError]):
             os.close(fd)
 
 
+def _open_local_paper(target, mode, **kwargs):
+    if target.parent.parent.name != "paper_epochs":
+        return target.open(mode, **kwargs)
+    verify_epoch_file_isolation(target)
+    handle = target.open(mode, **kwargs)
+    try:
+        verify_epoch_file_isolation(target, info=os.fstat(handle.fileno()))
+        return handle
+    except Exception:
+        handle.close()
+        raise
+
+
 def open_paper_text(path: Path, mode: str = "r", *, encoding: str = "utf-8") -> TextIO:
     """Open PAPER text safely; Render /data accesses are descriptor-anchored."""
     target = Path(path)
     if not paper_data_mount_verified(target):
         raise OSError("PAPER_DATA_MOUNT_NOT_VERIFIED")
     if os.name == "nt":
-        return target.open(mode, encoding=encoding)
+        return _open_local_paper(target, mode, encoding=encoding)
 
     absolute = Path(os.path.abspath(os.fspath(target)))
     data_root = Path("/data")
@@ -309,7 +341,7 @@ def open_paper_text(path: Path, mode: str = "r", *, encoding: str = "utf-8") -> 
     except ValueError:
         if os.environ.get("RENDER", "").strip().lower() == "true":
             raise OSError("PAPER_DATA_MOUNT_NOT_VERIFIED")
-        return target.open(mode, encoding=encoding)
+        return _open_local_paper(target, mode, encoding=encoding)
 
     if mode == "r":
         flags = os.O_RDONLY
@@ -337,7 +369,7 @@ def open_paper_binary(
     if require_mount and not paper_data_mount_verified(target, data_root=data_root):
         raise OSError("PAPER_DATA_MOUNT_NOT_VERIFIED")
     if os.name == "nt":
-        return target.open(mode)
+        return _open_local_paper(target, mode)
 
     absolute = Path(os.path.abspath(os.fspath(target)))
     data_root = Path(data_root)
@@ -346,7 +378,7 @@ def open_paper_binary(
     except ValueError:
         if os.environ.get("RENDER", "").strip().lower() == "true":
             raise OSError("PAPER_DATA_MOUNT_NOT_VERIFIED")
-        return target.open(mode)
+        return _open_local_paper(target, mode)
 
     if mode == "rb":
         flags = os.O_RDONLY
@@ -435,7 +467,35 @@ def read_paper_tail_lines(
     return [line.decode(encoding) for line in raw_lines[-requested:]]
 
 
-def append_paper_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+def append_paper_text(
+    path: Path, content: str, *, encoding: str = "utf-8",
+    before_publish: Callable[[bytes], None] | None = None,
+) -> None:
+    # The three isolated journals are bounded and have one worker. Publish
+    # whole records under the *same* RLock as entry, rejection and settlement.
+    # Never initialize absent files, truncate a tail, or replace legacy logs.
+    target = Path(path)
+    if target.parent.parent.name == "paper_epochs" and target.name in (
+        "paper_integrated_executor_log.jsonl", "paper_lifecycle_log.jsonl",
+        "outcome_evaluator_log.jsonl",
+    ):
+        with PAPER_STATE_LOCK:
+            limit = 16 * 1024 * 1024
+            previous = read_paper_text(target, encoding="utf-8", max_bytes=limit).encode("utf-8")
+            record = content.encode(encoding)
+            if ((previous and not previous.endswith(b"\n")) or not record.endswith(b"\n")
+                    or record.count(b"\n") != 1 or not record.strip()
+                    or len(previous) + len(record) > limit):
+                raise ValueError("FALCON_PAPER_EPOCH_LOG_BOUNDARY_INVALID")
+            if before_publish is None:
+                write_paper_bytes_atomically(target, previous + record)
+            else:
+                write_paper_bytes_atomically(
+                    target, previous + record, after_temp_fsync=lambda: before_publish(previous),
+                )
+        return
+    if before_publish is not None:
+        raise ValueError("FALCON_PAPER_EPOCH_LOG_PATH_INVALID")
     with open_paper_text(path, "a", encoding=encoding) as handle:
         handle.write(content)
         handle.flush()
@@ -574,10 +634,11 @@ def write_paper_bytes_atomically(
     content: bytes,
     *,
     after_temp_fsync: Callable[[], None] | None = None,
+    create_only: bool = False,
     data_root: Path = Path("/data"),
     require_mount: bool = True,
 ) -> None:
-    """Durably replace one PAPER file, anchoring Render /data operations by fd."""
+    """Publish a synced file. A create-only publication never replaces an existing name."""
     target = Path(path)
     if not isinstance(content, bytes):
         raise TypeError("PAPER_CONTENT_BYTES_REQUIRED")
@@ -590,7 +651,8 @@ def write_paper_bytes_atomically(
     except ValueError:
         if os.environ.get("RENDER", "").strip().lower() == "true":
             raise OSError("PAPER_DATA_MOUNT_NOT_VERIFIED")
-        target.parent.mkdir(parents=True, exist_ok=True)
+        if not create_only:
+            target.parent.mkdir(parents=True, exist_ok=True)
         temp_path = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -603,7 +665,12 @@ def write_paper_bytes_atomically(
                 os.fsync(handle.fileno())
             if after_temp_fsync is not None:
                 after_temp_fsync()
-            os.replace(str(temp_path), str(target))
+            if create_only:
+                os.link(temp_path, target)
+                temp_path.unlink()
+            else:
+                verify_epoch_file_isolation(target)
+                os.replace(str(temp_path), str(target))
             temp_path = None
             _fsync_directory(target.parent)
             return
@@ -621,7 +688,7 @@ def write_paper_bytes_atomically(
         parent_fd, target_name, root_fd, _device, _mount_id = _open_parent_under_root(
             absolute,
             data_root,
-            create_parent=True,
+            create_parent=not create_only,
             require_mount=require_mount,
         )
         for _attempt in range(5):
@@ -647,7 +714,14 @@ def write_paper_bytes_atomically(
             os.fsync(handle.fileno())
         if after_temp_fsync is not None:
             after_temp_fsync()
-        os.replace(temp_name, target_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        if create_only:
+            # link(2) fails if the destination appeared during fsync. No replace fallback.
+            os.link(temp_name, target_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd,
+                    follow_symlinks=False)
+            os.unlink(temp_name, dir_fd=parent_fd)
+        else:
+            verify_epoch_file_isolation(absolute, parent_fd=parent_fd)
+            os.replace(temp_name, target_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
         temp_name = None
         os.fsync(parent_fd)
     finally:
@@ -740,6 +814,7 @@ def _write_json_atomically_under_data(
             handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
+        verify_epoch_file_isolation(Path(path), parent_fd=parent_fd)
         os.replace(
             temp_name,
             target_name,
@@ -825,6 +900,7 @@ def write_json_atomically(path: Path, payload: Any) -> bool:
             handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
+        verify_epoch_file_isolation(target)
         os.replace(str(temp_path), str(target))
         temp_path = None
         _fsync_directory(target.parent)

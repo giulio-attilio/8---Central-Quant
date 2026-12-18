@@ -4,16 +4,22 @@ Run from an isolated checkout: python -I -B tests/run_falcon_epoch_cold_start_of
 The parent only starts copies of this file. Each child installs the standard
 offline guards before importing project code. Redis scan and heartbeat are fake
 by default. Add --runtime for WSGI hooks, Flask, real manager cycles and fake Redis GET/SET.
-Use --fail-signals or --fail-events to lose a Redis acknowledgement after fill.
+Use --fail-signals or --fail-events to reject the entire pair after fill.
+The --retry/--timeout-{signals,events} aliases now lose the only pair reply:
+no resubmission, exact readback on a fresh worker.
 Use --seen-conflict to corrupt only the synthetic marker between worker starts.
 Use --lost-selectors to restart without routing configuration while a trade is open.
 Use --scanner for synthetic OHLCV through the actual Falcon scanner and analyzer.
 Use --race for concurrent PAPER admission, management, authenticated HTTP and drain.
 Use --mounted only under Linux bwrap --unshare-all with --tmpfs /data and a
 read-only isolated export at /tmp/cq-rehearsal-mount/release. No host disk.
+It also checks the PREPARED worker across activation and rejects a changed
+release with either the old or a retargeted selector. In this mode compare
+the original PREPARED bytes to ACTIVE and pin the authority across restarts.
 """
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, nullcontext, redirect_stdout
 from datetime import datetime, timezone
+from io import StringIO
 from pathlib import Path
 import json
 import os
@@ -29,6 +35,14 @@ HERE = Path(__file__).resolve()
 PROJECT = HERE.parents[1]
 EPOCH = "synthetic-restart-v1"
 COMMIT = "a" * 40  # fixture, not an assertion of production release identity
+OTHER_COMMIT = "b" * 40
+BLOCKED_RESTARTS = {
+    "unbound": "FALCON_PAPER_EPOCH_SELECTORS_REQUIRED",
+    "redirected-unbound": "FALCON_PAPER_EPOCH_SELECTORS_REQUIRED",
+    "changed-release": "FALCON_PAPER_EPOCH_RUNTIME_SOURCE_COMMIT_MISMATCH",
+    "partial-host": "FALCON_PAPER_EPOCH_RUNTIME_SOURCE_COMMIT_MISMATCH",
+    "retargeted-release": "FALCON_PAPER_EPOCH_SOURCE_COMMIT_MISMATCH",
+}
 LATCH = b'{"version":"FALCON_PAPER_PERSISTENCE_LATCH_V1","reconciliation_required":true,"reason":"FALCON_ACCEPTED_SIGNAL_RECONCILIATION_REQUIRED"}'
 
 
@@ -69,9 +83,139 @@ def synthetic_registry():
     }, separators=(",", ":")).encode()
 
 
-def simulate(phase, root):
+def admin_cli(module, options, expected_exit=0):
+    """Exercise the same argument parsing, JSON and exit codes as the operator."""
+    output = StringIO()
+    with redirect_stdout(output):
+        code = module.main(options)
+    assert code == expected_exit, (module.__name__, code)
+    result = json.loads(output.getvalue())
+    assert result["ok"] is (expected_exit == 0)
+    if result["ok"]:
+        assert result["epoch_id"] == EPOCH and result["source_commit"] == COMMIT
+        assert result["legacy_history_status"] == "QUARANTINED_UNRECONCILED"
+    return result
+
+
+def activation_snapshot(root):
+    epochs = root / "paper_epochs"
+    folder = epochs / EPOCH
+    assert not epochs.is_symlink() and not folder.is_symlink()
+    assert list(epochs.iterdir()) == [folder]
+    result = {}
+    for path in folder.iterdir():
+        assert not path.is_symlink() and path.is_file() and path.stat().st_nlink == 1
+        assert path.stat().st_size <= 16384
+        result[path.name] = path.read_bytes()
+    return result
+
+
+def check_proof(audit, before, after):
+    """Reject malformed copies. Never replace the synthetic documents on disk."""
+    from hashlib import sha256
+
+    expected = dict(epoch_id=EPOCH, source_commit=COMMIT, legacy_latch_sha256=sha256(LATCH).hexdigest())
+    check = audit["audit_activation"]
+    report = check(before, after, **expected)
+    assert report["version"] == "FALCON_PAPER_ACTIVATION_EVIDENCE_V1"
+    m, a, r = audit["AUTHORITY"]
+    assert report["pre_activation_manifest_sha256"] == sha256(before[m]).hexdigest()
+    rejected = 0
+
+    def deny(reason, first=before, last=after, **bindings):
+        nonlocal rejected
+        try:
+            check(first, last, **dict(expected, **bindings))
+        except audit["EvidenceError"] as exc:
+            assert str(exc) == reason, (reason, str(exc))
+            rejected += 1
+        else:
+            raise AssertionError("accepted contradictory proof: " + reason)
+
+    for records in (before, after):
+        for name in records:
+            less = records.copy()
+            del less[name]
+            if records is before:
+                deny("UNEXPECTED_INVENTORY", first=less)
+            else:
+                deny("UNEXPECTED_INVENTORY", last=less)
+    deny("UNEXPECTED_INVENTORY", last=dict(after, unexpected=b""))
+    deny("INVALID_PREPARED", source_commit=OTHER_COMMIT)
+    deny("INVALID_PREPARED", epoch_id="different-epoch")
+    deny("INVALID_PREPARED", legacy_latch_sha256="0" * 64)
+    deny("INVALID_RECEIPT", first={**before, m: before[m] + b" "})
+    for field in audit["LOGS"] + audit["STATES"]:
+        deny("LEDGER_CHANGED", last={**after, field: after[field] + b" "})
+    # A repeated key escaped with a Unicode sequence must also be rejected.
+    for field in (m, a, r):
+        for data in (b'{"source_commit":"other",' + after[field].strip()[1:],
+                     after[field].strip()[:-1] + br',"source_\u0063ommit":"other"}'):
+            deny("DUPLICATE_FIELD", last={**after, field: data})
+        deny("INVALID_JSON", last={**after, field: after[field][:-3]})
+    proof = json.loads(after[r])
+    cut = proof["signal_candle_cutoff_ms"]
+    assert report["signal_candle_cutoff_ms"] == cut
+    for value in (float(cut), float("nan"), float("inf")):
+        altered = json.dumps(dict(proof, signal_candle_cutoff_ms=value)).encode()
+        deny("INVALID_NUMBER", last={**after, r: altered})
+    redis = proof["redis_namespace_audit"]
+    for key, value in (("key_count", False), ("scan_calls", True), ("key_prefix", "falcon:"),
+                       ("projection_read", "SCAN_ONLY"), ("version", "FALCON_PAPER_EPOCH_REDIS_NAMESPACE_AUDIT_V1"),
+                       ("scan_calls", 65), ("completed_at_utc", "2026-12-16T00:00:00+00:00")):
+        altered = dict(proof, redis_namespace_audit=dict(redis, **{key: value}))
+        deny("INVALID_REDIS_AUDIT", last={**after, r: json.dumps(altered).encode()})
+    hidden = json.dumps(proof).replace('"key_count": 0', '"key_count": 1, "key_count": 0')
+    deny("DUPLICATE_FIELD", last={**after, r: hidden.encode()})
+    for code, field, additions in (
+        ("INVALID_ATTEMPT", a, {"status": "IN_PROGRESS"}),
+        ("INVALID_ACTIVE", m, {"status": "PREPARED"}),
+        ("INVALID_RECEIPT", r, {"signal_candle_cutoff_ms": cut - 1}),
+    ):
+        changed = json.dumps(dict(json.loads(after[field]), **additions)).encode()
+        deny(code, last={**after, field: changed})
+    for name, code, additions in (
+        ("outcome_stats.json", "STATS_NOT_EMPTY", {"global": {"trades": 1}}),
+        ("trade_registry.json", "INVALID_REGISTRY", {"open_trades": {"previous": {}}}),
+        ("falcon_paper_epoch_reconciliation.json", "INVALID_NEW_LATCH", {"reconciliation_required": 0}),
+    ):
+        change = {name: json.dumps(dict(json.loads(before[name]), **additions)).encode()}
+        deny(code, first={**before, **change}, last={**after, **change})
+    assert check(before, after, **expected) == report
+    print("OFFLINE_PROOF", report["version"], "rejected", rejected,
+          "before", report["prepared_sha256"], "after", report["activated_sha256"],
+          "immutable", report["authority_sha256"], flush=True)
+    return report
+
+
+def pin_authority(output):
+    proof, = (line for line in output.splitlines() if line.startswith(b"OFFLINE_PROOF "))
+    keys = proof.split()
+    assert keys[1] == b"FALCON_PAPER_ACTIVATION_EVIDENCE_V1" and keys[-2] == b"immutable"
+    return keys[-1].decode("ascii")
+
+
+def check_authority(root, pinned, phase):
+    audit = runpy.run_path(str(PROJECT / "tools/falcon_epoch_activation_evidence.py"))
+    epochs = root / "paper_epochs"
+    directory = epochs / EPOCH
+    assert not epochs.is_symlink() and not directory.is_symlink() and list(epochs.iterdir()) == [directory]
+    authority = {}
+    for name in audit["AUTHORITY"]:
+        path = directory / name
+        assert not path.is_symlink() and path.is_file() and path.stat().st_nlink == 1
+        assert path.stat().st_size <= 16384
+        authority[name] = path.read_bytes()
+    assert audit["authority_digest"](authority) == pinned, phase
+    print(f"{phase}: activation evidence unchanged", flush=True)
+
+
+def simulate(phase, root, *, redis_call=None, redis_reader=None):
     assert os.environ.pop("CQ_OFFLINE_RESTART_ROOT", "") == str(root)
     runtime = os.environ.pop("CQ_OFFLINE_RUNTIME", "")
+    scanner_disabled = runtime == "--disabled-scanner" and phase == "close"
+    if runtime == "--disabled-scanner":
+        runtime = "--mounted"
     if runtime == "--mounted":
         require_disposable_mount(root)
     else:
@@ -95,10 +239,21 @@ def simulate(phase, root):
     if runtime == "--mounted":
         os.environ.update(RENDER="true", RENDER_SERVICE_ID="synthetic", RENDER_GIT_COMMIT=COMMIT,
                           TRADE_REGISTRY_FILE=str(root / "trade_registry.json"))
-    if phase == "unbound":
+    if phase in ("unbound", "redirected-unbound"):
         assert runtime in ("--lost-selectors", "--mounted")
         os.environ.pop("CENTRAL_FALCON_PAPER_EPOCH_ID")
         os.environ.pop("CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT")
+        if phase == "redirected-unbound":
+            assert runtime == "--mounted"
+            os.environ["CENTRAL_DATA_DIR"] = str(root / "wrong-root")
+    elif phase in BLOCKED_RESTARTS:
+        assert runtime == "--mounted"
+        os.environ["RENDER_GIT_COMMIT"] = OTHER_COMMIT
+        if phase == "partial-host":
+            # Gunicorn still recognizes the service. Do not switch to local mode.
+            os.environ.pop("RENDER")
+        if phase == "retargeted-release":
+            os.environ["CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT"] = OTHER_COMMIT
     import falcon_paper_epoch_registry as registry
     import falcon_paper_epoch_staging as staging
     import falcon_paper_epoch_activation as activation
@@ -108,7 +263,8 @@ def simulate(phase, root):
     from falcon_paper_epoch_sizing import build_falcon_paper_epoch_plan
     from falcon_signal_identity import attach_falcon_signal_identity
 
-    assert executor.DATA_DIR == lifecycle.DATA_DIR == evaluator.DATA_DIR == root
+    runtime_root = root / "wrong-root" if phase == "redirected-unbound" else root
+    assert executor.DATA_DIR == lifecycle.DATA_DIR == evaluator.DATA_DIR == runtime_root
     assert executor.REAL_EXECUTION_ENABLED is False
     args = dict(data_root=root, epoch_id=EPOCH, source_commit=COMMIT)
     ack_loss = runtime.removeprefix("--ack-loss-") if runtime in (
@@ -116,44 +272,128 @@ def simulate(phase, root):
     ) else None
     scanner = runtime in ("--scanner", "--mounted") or bool(ack_loss)
     latch = root / registry.LEGACY_LATCH_FILENAME
-    if phase == "open":
+    if phase == "prepare":
+        assert runtime == "--mounted"
+    if phase == ("prepare" if runtime == "--mounted" else "open"):
         if runtime == "--mounted":
             assert list(root.iterdir()) == [root / "trade_registry.json"]
         else:
             assert not list(root.iterdir())
         with latch.open("xb") as handle:
             handle.write(LATCH)
-        scan = SimpleNamespace(scan=lambda cursor, match, count: (0, []))
+        scan = SimpleNamespace(scan=lambda cursor, match, count: (0, []),
+                               eval_ro=lambda script, keys: ["", -2, "", -2])
         with ExitStack() as setup:
-            setup.enter_context(patch.object(activation, "_redis_client_from_env", return_value=scan))
+            reader = runpy.run_path(str(HERE.with_name("falcon_epoch_runtime_fixture.py")))["synthetic_reader"]
+            setup.enter_context(patch.object(
+                activation, "_redis_client_from_env",
+                side_effect=lambda: redis_reader(redis_call) if redis_call is not None else reader(scan),
+            ))
             if scanner:
                 # Fixed activation boundary: 09:45 NY on the preceding session.
                 for module in (staging, activation):
                     clock = setup.enter_context(patch.object(module, "datetime", wraps=datetime))
                     clock.now.return_value = datetime(2026, 12, 15, 14, 45, tzinfo=timezone.utc)
-            staging.prepare_falcon_paper_epoch(**args, signal_candle_cutoff_ms=1)
-            assert activation.activate_falcon_paper_epoch(
-                **args, confirm_epoch_id=EPOCH, confirm_source_commit=COMMIT,
-            )["ok"]
+            if phase == "prepare":
+                common = ["--data-root", str(root), "--epoch-id", EPOCH, "--source-commit", COMMIT]
+                options = [*common, "--signal-candle-cutoff-ms", "1"]
+                check = admin_cli(staging, options)
+                assert check["status"] == "FALCON_PAPER_EPOCH_STAGING_PREFLIGHT_OK"
+                assert check["target_is_new"] and not check["activation_performed"]
+                assert set(root.iterdir()) == {latch, root / "trade_registry.json"}
+                assert latch.read_bytes() == LATCH
+                staged = admin_cli(staging, [*options, "--apply"])
+                assert not staged["activation_performed"] and not staged["legacy_latch_modified"]
+            else:
+                staged = staging.prepare_falcon_paper_epoch(**args, signal_candle_cutoff_ms=1)
+            assert staged["status"] == "FALCON_PAPER_EPOCH_PREPARED_NOT_ACTIVE"
+            if phase == "prepare":
+                prepared_files = activation_snapshot(root)
+                fixture = runpy.run_path(str(HERE.with_name("falcon_epoch_runtime_fixture.py")))
+                shutdown = fixture["runtime_cycle"]("prepare", None, None, root, None)
+                check = admin_cli(activation, common)
+                assert check["status"] == "FALCON_PAPER_EPOCH_ACTIVATION_PREFLIGHT_OK"
+                assert check["prepared_sha256"] == staged["prepared_sha256"]
+                assert not check["activation_performed"] and not check["writes_performed"]
+                assert check["redis_namespace_audit"]["status"] == "EMPTY"
+                assert activation_snapshot(root) == prepared_files and latch.read_bytes() == LATCH
+                apply = [*common, "--apply", "--confirm-epoch-id", EPOCH, "--confirm-source-commit", COMMIT,
+                         "--confirm-prepared-sha256", staged["prepared_sha256"]]
+                result = admin_cli(activation, apply)
+                assert result["activation_performed"] and result["writes_performed"]
+                active_files = activation_snapshot(root)
+                repeat = admin_cli(activation, apply, expected_exit=2)
+                assert repeat["review_required"] and repeat["writes_performed"] is None
+                assert activation_snapshot(root) == active_files and latch.read_bytes() == LATCH
+                print("ADMIN_CLI preflights=2 prepared=1 activated=1 repeat=blocked evidence=unchanged")
+            else:
+                result = activation.activate_falcon_paper_epoch(
+                    **args, confirm_epoch_id=EPOCH, confirm_source_commit=COMMIT,
+                    confirm_prepared_sha256=staged["prepared_sha256"],
+                )
+            assert result["ok"] and result["status"] == "FALCON_PAPER_EPOCH_ACTIVE"
+            if phase == "prepare":
+                assert not result["runtime_configuration_changed"]
+                assert result["signal_candle_cutoff_ms"] == int(clock.now.return_value.timestamp() * 1000)
+                audit = runpy.run_path(str(PROJECT / "tools/falcon_epoch_activation_evidence.py"))
+                report = check_proof(audit, prepared_files, activation_snapshot(root))
+                assert report["prepared_sha256"] == staged["prepared_sha256"] == result["prepared_sha256"]
+                assert report["signal_candle_cutoff_ms"] == result["signal_candle_cutoff_ms"]
     assert latch.read_bytes() == LATCH
-    if phase == "unbound":
+    if phase in BLOCKED_RESTARTS:
+        if phase == "redirected-unbound":
+            assert registry.paper_data_mount_verified(runtime_root)
+            assert not (runtime_root / registry.EPOCHS_DIRECTORY).exists()
+
         def snapshot():
-            # WSGI records its own start and shutdown. Only these two top-level
+            # WSGI records its own start and shutdown. Only these two runtime
             # diagnostics may change; every epoch, Redis and legacy byte is pinned.
-            diagnostics = {root / "central_runtime_events.jsonl", root / "central_runtime_state.json"}
+            diagnostics = {runtime_root / "central_runtime_events.jsonl", runtime_root / "central_runtime_state.json"}
             return {p: p.read_bytes() for p in root.rglob("*") if p.is_file() and p not in diagnostics}
 
         previous = snapshot()
         assert root / "synthetic-redis.json" in previous
+        try:
+            registry.load_configured_active_falcon_paper_epoch_context(data_root=runtime_root)
+        except ValueError as exc:
+            assert str(exc) == BLOCKED_RESTARTS[phase], (phase, str(exc))
+        else:
+            raise AssertionError(f"{phase}: loader did not reject an invalid configuration")
         fixture = runpy.run_path(str(HERE.with_name("falcon_epoch_runtime_fixture.py")))
-        shutdown = fixture["runtime_cycle"](phase, None, None, root, None)
-        shutdown()
+        if phase == "redirected-unbound":
+            assert lifecycle._load_falcon_paper_epoch_context() == (None, "ValueError")
+            assert evaluator._falcon_paper_epoch_selection_present()
+            try:
+                executor._paper_state_paths_for_bot("FALCON")
+            except ValueError as exc:
+                assert str(exc) == BLOCKED_RESTARTS[phase]
+            else:
+                raise AssertionError("executor returned a ledger under a redirected root")
+            health = executor.paper_integrated_health()
+            assert not health["admission_ready"] and not health["falcon_paper_epoch_admission_ready"]
+            assert health["falcon_paper_epoch_open_positions"] is None
+            assert fixture["runtime_cycle"](phase, None, None, runtime_root, None) is None
+        else:
+            shutdown = fixture["runtime_cycle"]("unbound", None, None, runtime_root, None)
+            shutdown()
         current = snapshot()
+        if phase == "redirected-unbound":
+            # history_manager.ensure_history_files runs on WSGI import before
+            # startup admission. Only its six empty placeholders may appear.
+            empty = {
+                runtime_root / name: b"" for name in (
+                    "history_events.jsonl", "decision_log.jsonl", "timeline.jsonl", "closed_trades.jsonl"
+                )
+            }
+            empty.update({runtime_root / name: b"{}" for name in ("history_export.json", "history_seen.json")})
+            assert not previous.keys() & empty.keys()
+            previous = previous | empty
+            print(f"{phase}: registry=missing startup=blocked history_placeholders=6")
         assert previous == current, [
             str(p.relative_to(root)) for p in previous.keys() | current.keys()
             if previous.get(p) != current.get(p)
         ]
-        print("unbound: admission=blocked positions=unknown storage=unchanged")
+        print(f"{phase}: admission=blocked positions=unknown epoch_and_legacy=unchanged reason={BLOCKED_RESTARTS[phase]}")
         return
     ctx = registry.load_configured_active_falcon_paper_epoch_context(data_root=root)
     assert ctx.epoch_id == EPOCH
@@ -172,6 +412,9 @@ def simulate(phase, root):
     assert plan["capital_allocated"] == 10 and plan["requested_qty"] == 0.1
 
     failure = runtime.removeprefix("--fail-") if runtime.startswith("--fail-") else None
+    reply_loss = "signals" if redis_call is not None and os.environ.pop("CQ_OFFLINE_LOST_ACK", "") == "1" else None
+    if runtime.startswith(("--retry-", "--timeout-")):
+        reply_loss = runtime.rsplit("-", 1)[1]
     lost_projection = bool(ack_loss or (runtime == "--lost-projection" and phase != "open"))
     seen_conflict = runtime == "--seen-conflict" and phase != "open"
     if seen_conflict:
@@ -187,7 +430,7 @@ def simulate(phase, root):
         assert marker["trade_id"] == "synthetic-wrong-trade"
     before = executor.paper_integrated_health()
     assert before["falcon_paper_epoch_runtime_integration_ready"] is False
-    if failure and phase != "open":
+    if seen_conflict:
         assert before["falcon_paper_epoch_open_positions"] is None
         assert before["falcon_reconciliation_required"] is True
         assert before["falcon_reconciliation_status"] == (
@@ -196,7 +439,7 @@ def simulate(phase, root):
         )
     else:
         assert before["falcon_paper_epoch_open_positions"] == int(phase == "close")
-    if phase == "open":
+    if phase in ("prepare", "open"):
         def assert_denied(expected):
             def snapshot():
                 return {p.name: p.read_bytes() for p in ctx.epoch_dir.iterdir() if p.is_file()}
@@ -207,6 +450,19 @@ def simulate(phase, root):
             assert attempt["payload"]["exchange_executor_called"] is False
             assert snapshot() == previous
 
+        if phase == "prepare":
+            reason = "FALCON_PAPER_EPOCH_MANAGER_BINDING_MISMATCH"
+            assert not before["falcon_paper_epoch_manager_ready"]
+            assert before["falcon_paper_epoch_manager_status"] == reason
+            assert_denied(reason)
+            bot = sys.modules["main"].LOADED_BOTS["FALCON"]
+            assert bot.falcon_paper_persistence_reconciliation_required()
+            assert_denied("FALCON_PAPER_RECONCILIATION_REQUIRED_IN_MEMORY")
+            shutdown()
+            assert latch.read_bytes() == LATCH
+            assert not (root / "synthetic-redis.json").exists()
+            print("prepare: manifest=ACTIVE stale_worker=blocked restart=required")
+            return
         assert_denied("FALCON_PAPER_EPOCH_MANAGER_NOT_LOADED")
     manager = dict(
         falcon_paper_persistence_reconciliation_required=False,
@@ -220,23 +476,28 @@ def simulate(phase, root):
         fixture = runpy.run_path(str(HERE.with_name("falcon_epoch_runtime_fixture.py")))
         shutdown = fixture["runtime_cycle"](
             phase, ctx, signal, root, failure,
-            scanner=scanner,
+            scanner=scanner, scanner_disabled=scanner_disabled,
             race=runtime == "--race", lost_projection=lost_projection, ack_loss=ack_loss,
+            reply_loss=reply_loss, redis_call=redis_call,
         )
     else:
         sys.modules["main"] = SimpleNamespace(
             CENTRAL_RUNTIME_READY=True, LOADED_BOTS={"FALCON": SimpleNamespace(
-                HEALTH=manager, MAX_OPEN_POSITIONS=10, FALCON_MODE="PAPER", FALCON_PAPER_EPOCH_CONFIGURED=True,
+                HEALTH=manager, ENABLE_FALCON=True, MAX_OPEN_POSITIONS=10, TIMEFRAME="15m",
+                _falcon_epoch_watchlist=lambda: ("BTCUSDT",),
+                FALCON_MODE="PAPER", FALCON_PAPER_EPOCH_CONFIGURED=True,
                 FALCON_PAPER_EPOCH_CONTEXT=ctx, central_trade_registry=ctx.registry,
-                _falcon_epoch_entry_evidence=lambda _: tuple(
-                    row["trade_id"] for row in json.loads(positions.read_bytes())
-                ),
+                _falcon_epoch_entry_evidence=runpy.run_path(
+                    str(HERE.with_name("falcon_epoch_runtime_fixture.py"))
+                )["synthetic_entry_evidence"],
                 **{attr: ctx.redis_key(key) for attr, key in registry.EPOCH_REDIS_BINDINGS.items()},
             )}
         )
-        direct_cycle(phase, ctx, plan, manager, positions, assert_denied if phase == "open" else None)
+        direct_cycle(phase, ctx, plan, signal, manager, positions, assert_denied if phase == "open" else None)
 
-    check_persistence(phase, ctx, positions, latch, root, failure, lost_projection=lost_projection)
+    check_persistence(phase, ctx, positions, latch, root, failure, lost_projection=lost_projection,
+                      uncertain=bool(reply_loss and phase == "open"),
+                      scanner_disabled=scanner_disabled)
     if seen_conflict:
         assert seen_path.read_bytes() == evidence
         assert not executor.get_falcon_paper_epoch_state()["ok"]
@@ -246,7 +507,7 @@ def simulate(phase, root):
         assert latch.read_bytes() == LATCH
 
 
-def direct_cycle(phase, ctx, plan, manager, positions, assert_denied):
+def direct_cycle(phase, ctx, plan, signal, manager, positions, assert_denied):
     import paper_executor_integrated as executor
     import paper_lifecycle as lifecycle
     cutoff = ctx.signal_candle_cutoff_ms
@@ -274,8 +535,21 @@ def direct_cycle(phase, ctx, plan, manager, positions, assert_denied):
             assert_denied("FALCON_PAPER_EPOCH_PLAN_SIZE_INVALID")
         with patch.dict(plan["payload"], mode="LIVE"):
             assert_denied("FALCON_PAPER_EPOCH_PLAN_IDENTITY_MISMATCH")
-        opened = executor.execute_paper_from_engine(plan)
-        assert opened["ok"], opened.get("status")
+        import falcon_paper_epoch_sizing as sizing
+        ts = plan["payload"]["signal_ts"]
+        with patch.object(sizing, "time", wraps=time) as clock:
+            clock.time_ns.return_value = (ts + 1_800_000) * 1_000_000
+            assert_denied("FALCON_PAPER_ENTRY_CANDLE_NOT_CURRENT")
+            clock.time_ns.return_value = (ts + 900_000) * 1_000_000 - 1
+            assert_denied("FALCON_PAPER_ENTRY_CANDLE_NOT_CURRENT")
+            clock.time_ns.return_value += 1
+            assert_denied("FALCON_PAPER_EPOCH_PROJECTION_REQUIRED")
+            fixture = runpy.run_path(str(HERE.with_name("falcon_epoch_runtime_fixture.py")))
+            pair = fixture["synthetic_proposal"](ctx, plan, signal)
+            opened = executor.execute_paper_from_engine(plan, _epoch_projection=pair)
+        assert opened["ok"], opened["payload"]["status"]
+        fixture["confirm_synthetic_projection"](ctx, pair)
+        print("direct: expired, forming and unpaired denied unchanged, closed with evidence accepted")
         position, = json.loads(positions.read_bytes())
         assert position["simulated_fill"]["filled_quantity"] == 0.1
         assert position["simulated_fill"]["exchange_order_sent"] is False
@@ -285,7 +559,8 @@ def direct_cycle(phase, ctx, plan, manager, positions, assert_denied):
         pos, = json.loads(positions.read_bytes())
         assert pos["status"] == "OPEN" and pos["entry"] == 100
         closed = lifecycle.update_paper_position_price(
-            trade_id=pos["trade_id"], price=94, _falcon_manager_cycle=True, _be_trigger_r=1.5
+            trade_id=pos["trade_id"], price=94, _falcon_manager_cycle=True, _be_trigger_r=1.5,
+            _ticker_ms=time.time_ns() // 1_000_000,
         )
         assert closed["ok"], closed.get("status")
         assert closed["outcome_evaluation"]["evaluated_count"] == 1
@@ -301,7 +576,8 @@ def direct_cycle(phase, ctx, plan, manager, positions, assert_denied):
         assert initial == durable()
 
 
-def check_persistence(phase, ctx, positions, latch, root, failure, *, lost_projection=False):
+def check_persistence(phase, ctx, positions, latch, root, failure, *, lost_projection=False,
+                      uncertain=False, scanner_disabled=False):
     import paper_executor_integrated as executor
     h = executor.paper_integrated_health()
     assert h["falcon_legacy_history_quarantined"] is True
@@ -310,7 +586,7 @@ def check_persistence(phase, ctx, positions, latch, root, failure, *, lost_proje
     assert latch.read_bytes() == LATCH
     assert not executor.PAPER_POSITIONS_FILE.exists() and not executor.PAPER_SEEN_FILE.exists()
     assert not (root / "shared_registry.json").exists()
-    if failure:
+    if failure == "seen":
         assert h["falcon_reconciliation_required"] is True
         assert not h["falcon_paper_epoch_admission_ready"]
         assert not h["falcon_paper_epoch_runtime_integration_ready"]
@@ -333,7 +609,13 @@ def check_persistence(phase, ctx, positions, latch, root, failure, *, lost_proje
         assert h["falcon_reconciliation_required"] is True
         assert h["falcon_paper_epoch_admission_ready"] is False
         assert h["falcon_paper_epoch_admission_status"] == "FALCON_PAPER_EPOCH_REDIS_PROJECTION_CONFLICT"
-    assert h["falcon_paper_epoch_runtime_integration_ready"] is (not lost_projection)
+    if uncertain or failure:
+        assert not h["falcon_paper_epoch_admission_ready"]
+        receipt = json.loads((ctx.epoch_dir / "paper_opening_receipt.json").read_bytes())
+        assert receipt["status"] == "ATTEMPTED"
+    if scanner_disabled:
+        assert h["falcon_paper_epoch_runtime_integration_status"] == "FALCON_PAPER_EPOCH_SCANNER_DISABLED"
+    assert h["falcon_paper_epoch_runtime_integration_ready"] is (not (lost_projection or uncertain or failure or scanner_disabled))
     assert h["falcon_paper_epoch_open_positions"] == int(phase == "open")
     assert h["falcon_paper_epoch_simulated_disaster_closes"] == int(phase != "open")
     assert h["falcon_paper_epoch_pending_outcome"] == h["falcon_paper_epoch_lifecycle_outbox_pending"] == 0
@@ -346,19 +628,30 @@ def main():
         raise SystemExit("Use python -I -B without optimization")
     if os.environ.get("RENDER", "").strip().lower() == "true":
         raise SystemExit("Never run this test on Render")
-    if len(sys.argv) == 3 and sys.argv[1] in ("open", "unbound", "close", "replay"):
-        simulate(sys.argv[1], Path(sys.argv[2]))
+    if len(sys.argv) == 3 and sys.argv[1] in ("prepare", "open", *BLOCKED_RESTARTS, "close", "replay"):
+        if os.environ.pop("CQ_OFFLINE_REDIS_LUA", "") == "1":
+            assert os.environ.get("CQ_OFFLINE_RUNTIME") == "--mounted"
+            kit = runpy.run_path(str(HERE.with_name("run_falcon_epoch_redis_offline.py")))
+            with kit["worker_connection"]() as call:
+                simulate(sys.argv[1], Path(sys.argv[2]), redis_call=call, redis_reader=kit["reader"])
+        else:
+            simulate(sys.argv[1], Path(sys.argv[2]))
         return
     modes = ("--runtime", "--scanner", "--race", "--fail-signals", "--fail-events",
-             "--seen-conflict", "--lost-selectors", "--mounted", "--lost-projection",
-             "--ack-loss-signals", "--ack-loss-events")
+             "--retry-signals", "--retry-events", "--timeout-signals", "--timeout-events",
+             "--seen-conflict", "--lost-selectors", "--mounted", "--disabled-scanner", "--lost-projection",
+             "--ack-loss-signals", "--ack-loss-events", "--redis-mounted", "--redis-lost")
     if sys.argv[1:] and (len(sys.argv) != 2 or sys.argv[1] not in modes):
         raise SystemExit("Expected no flags or one of: " + ", ".join(modes))
     allowed = ("SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "PATH", "LANG", "LC_ALL")
     env = {key: os.environ[key] for key in allowed if key in os.environ}
     if sys.argv[1:]:
         env["CQ_OFFLINE_RUNTIME"] = sys.argv[1]
-    mounted = sys.argv[1:] == ["--mounted"]
+    if sys.argv[1:] in (["--redis-mounted"], ["--redis-lost"]):
+        env.update(CQ_OFFLINE_RUNTIME="--mounted", CQ_OFFLINE_REDIS_LUA="1")
+        if sys.argv[1:] == ["--redis-lost"]:
+            env["CQ_OFFLINE_LOST_ACK"] = "1"
+    mounted = env.get("CQ_OFFLINE_RUNTIME") in ("--mounted", "--disabled-scanner")
     if mounted:
         require_disposable_mount(Path("/data"))
         assert not list(Path("/data").iterdir())
@@ -371,14 +664,22 @@ def main():
     with store as data:
         env["CQ_OFFLINE_RESTART_ROOT"] = str(Path(data).resolve())
         phases = ("open", "close", "replay")
-        if mounted or sys.argv[1:] == ["--lost-selectors"]:
+        if mounted:
+            phases = ("prepare", "open", *BLOCKED_RESTARTS, "close", "replay")
+        elif sys.argv[1:] == ["--lost-selectors"]:
             phases = ("open", "unbound", "close", "replay")
         for phase in phases:
-            subprocess.run(
+            child = subprocess.run(
                 [sys.executable, "-I", "-B", str(HERE), phase, str(Path(data).resolve())],
                 env=env, check=True, timeout=75,
+                stdout=subprocess.PIPE if phase == "prepare" else None,
             )
             if mounted:
+                if phase == "prepare":
+                    sys.stdout.buffer.write(child.stdout)
+                    sys.stdout.flush()
+                    pinned = pin_authority(child.stdout)
+                check_authority(Path(data), pinned, phase)
                 current = shared.stat()
                 assert current.st_ino == initial.st_ino and current.st_mtime_ns == initial.st_mtime_ns
                 assert shared.read_bytes() == original

@@ -26,16 +26,20 @@ from falcon_paper_epoch_registry import (
     MANIFEST_VERSION,
     PERSISTENCE_LATCH_VERSION,
     REGISTRY_FILENAME,
+    epoch_json_loads,
+    parse_epoch_admin_args,
+    prepared_epoch_sha256,
+    _validate_legacy_latch,
     _verify_single_active_epoch,
     render_source_commit_matches,
 )
 from paper_state_storage import (
-    _open_fd_under_root,
     falcon_epoch_admin_lock,
+    fsync_paper_directory,
     paper_data_mount_verified,
     paper_file_exists,
     read_paper_text,
-    write_json_atomically,
+    write_paper_bytes_atomically,
 )
 from trade_registry import VERSION as TRADE_REGISTRY_VERSION
 
@@ -91,7 +95,7 @@ def _validate_inputs(
         latch_text = read_paper_text(
             latch_path, encoding="utf-8", max_bytes=_LATCH_MAX_BYTES
         )
-        latch = json.loads(latch_text)
+        latch = epoch_json_loads(latch_text)
     except EpochPreparationError:
         raise
     except Exception as exc:
@@ -149,36 +153,6 @@ def inspect_falcon_paper_epoch_staging(
     }
 
 
-def _create_empty_file_exclusively(path: Path, *, data_root: Path) -> None:
-    if os.name == "nt":
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-        fd = os.open(path, flags, 0o600)
-    else:
-        require_mount = data_root == Path("/data")
-        fd = _open_fd_under_root(
-            path,
-            data_root,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-            mode=0o600,
-            create_parent=False,
-            require_mount=require_mount,
-        )
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def _write_json(path: Path, payload: dict[str, Any] | list[Any]) -> None:
-    try:
-        if write_json_atomically(path, payload) is not True:
-            raise EpochPreparationError("FALCON_PAPER_EPOCH_STATE_WRITE_FAILED")
-    except EpochPreparationError:
-        raise
-    except Exception as exc:
-        raise EpochPreparationError("FALCON_PAPER_EPOCH_STATE_WRITE_FAILED") from exc
-
-
 def prepare_falcon_paper_epoch(
     *,
     data_root: Path | str,
@@ -188,9 +162,8 @@ def prepare_falcon_paper_epoch(
 ) -> dict[str, Any]:
     """Create a new empty, non-active epoch; never overwrite or remove data.
 
-    If interrupted after directory creation, the incomplete directory is left
-    untouched and lacks a final PREPARED manifest. Operator review is required;
-    this routine intentionally does not attempt cleanup or automatic resume.
+    Interrupted staging leaves evidence for review, including a possible manifest
+    if publication reached the filesystem before confirmation. Never auto-resume.
     """
     root, *_ = _validate_inputs(
         data_root, epoch_id, source_commit, signal_candle_cutoff_ms
@@ -238,26 +211,25 @@ def _prepare_locked(root: Path, epoch_id: str, source_commit: str, cutoff_ms: in
         }
         registry_path = epoch_dir_resolved / REGISTRY_FILENAME
         manifest_path = epoch_dir_resolved / MANIFEST_FILENAME
-        for path in (*paths.values(), registry_path):
-            if path.exists() or path.is_symlink():
-                raise EpochPreparationError("FALCON_PAPER_EPOCH_TARGET_FILE_EXISTS")
-            _create_empty_file_exclusively(path, data_root=root)
+        # A durable child entry needs its parent directory synced too.
+        storage = {} if os.name == "nt" else {
+            "data_root": root, "require_mount": root == Path("/data"),
+        }
+        fsync_paper_directory(root, **storage)
+        fsync_paper_directory(epochs_root, **storage)
 
-        _write_json(paths["paper_positions"], [])
-        _write_json(paths["paper_seen"], {})
-        _write_json(
-            paths["outcome_stats"],
-            {
+        updated_at = datetime.now(timezone.utc)
+        documents = {
+            paths["paper_positions"]: [],
+            paths["paper_seen"]: {},
+            paths["outcome_stats"]: {
                 "falcon_paper_epoch_id": normalized_id,
                 "by_bot": {},
                 "evaluated_trade_ids": [],
                 "evaluated_closed_execution_keys": [],
                 "evaluated_closed_executions": [],
             },
-        )
-        _write_json(
-            paths["reconciliation_latch"],
-            {
+            paths["reconciliation_latch"]: {
                 "version": PERSISTENCE_LATCH_VERSION,
                 "paper_epoch_id": normalized_id,
                 "reconciliation_required": False,
@@ -265,18 +237,29 @@ def _prepare_locked(root: Path, epoch_id: str, source_commit: str, cutoff_ms: in
                 "legacy_latch_sha256": latch_digest,
                 "source_commit": commit,
             },
-        )
-        _write_json(
-            registry_path,
-            {
+            registry_path: {
                 "ok": True,
                 "version": TRADE_REGISTRY_VERSION,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "updated_at": updated_at.isoformat(),
                 "open_trades": {},
                 "closed_trades": [],
             },
-        )
+        }
+        expected = {
+            path: json.dumps(documents[path], ensure_ascii=False, indent=2) if path in documents else ""
+            for path in (*paths.values(), registry_path)
+        }
+        try:
+            for path, content in expected.items():
+                write_paper_bytes_atomically(path, content.encode("utf-8"), create_only=True, **storage)
+        except FileExistsError as exc:
+            raise EpochPreparationError("FALCON_PAPER_EPOCH_TARGET_FILE_EXISTS") from exc
+        except OSError as exc:
+            raise EpochPreparationError("FALCON_PAPER_EPOCH_STATE_WRITE_FAILED") from exc
 
+        prepared_at = datetime.now(timezone.utc)
+        if prepared_at < updated_at:
+            raise EpochPreparationError("FALCON_PAPER_EPOCH_PREPARATION_CLOCK_INVALID")
         manifest = {
             "version": MANIFEST_VERSION,
             "epoch_id": normalized_id,
@@ -285,17 +268,39 @@ def _prepare_locked(root: Path, epoch_id: str, source_commit: str, cutoff_ms: in
             "legacy_latch_sha256": latch_digest,
             "source_commit": commit,
             "signal_candle_cutoff_ms": cutoff,
-            "prepared_at_utc": datetime.now(timezone.utc).isoformat(),
+            "prepared_at_utc": prepared_at.isoformat(),
         }
-        # Written last: its presence certifies a complete PREPARED directory.
-        _write_json(manifest_path, manifest)
-    except Exception:
+
+        def verify_snapshot() -> None:
+            _verify_single_active_epoch(root, normalized_id)
+            for path, content in expected.items():
+                if path.is_symlink() or read_paper_text(path, max_bytes=len(content.encode("utf-8"))) != content:
+                    raise EpochPreparationError("FALCON_PAPER_EPOCH_PREPARATION_CHANGED")
+            _validate_legacy_latch(root, manifest)
+            if not render_source_commit_matches(commit):
+                raise EpochPreparationError("FALCON_PAPER_EPOCH_RUNTIME_SOURCE_COMMIT_MISMATCH")
+
+        # Do not replace another writer's manifest between the check and publication.
+        encoded = json.dumps(manifest, ensure_ascii=False, indent=2)
+        try:
+            write_paper_bytes_atomically(
+                manifest_path, encoded.encode("utf-8"), create_only=True,
+                after_temp_fsync=verify_snapshot, **storage,
+            )
+            expected[manifest_path] = encoded
+            verify_snapshot()
+        except FileExistsError as exc:
+            raise EpochPreparationError("FALCON_PAPER_EPOCH_TARGET_FILE_EXISTS") from exc
+        except (OSError, ValueError) as exc:
+            raise EpochPreparationError("FALCON_PAPER_EPOCH_PREPARATION_UNVERIFIED") from exc
+    except OSError as exc:
         # Preserve partial evidence for explicit operator review; never delete.
-        raise
+        raise EpochPreparationError("FALCON_PAPER_EPOCH_STATE_WRITE_FAILED") from exc
 
     return {
         "ok": True,
         "status": "FALCON_PAPER_EPOCH_PREPARED_NOT_ACTIVE",
+        "prepared_sha256": prepared_epoch_sha256({p.name: text for p, text in expected.items()}),
         "epoch_id": normalized_id,
         "source_commit": commit,
         "signal_candle_cutoff_ms": cutoff,
@@ -311,16 +316,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Stage a fresh Falcon PAPER epoch; never activates or imports history."
     )
-    parser.add_argument("--data-root", required=True)
-    parser.add_argument("--epoch-id", required=True)
-    parser.add_argument("--source-commit", required=True)
     parser.add_argument("--signal-candle-cutoff-ms", type=int, required=True)
     parser.add_argument(
         "--apply",
         action="store_true",
         help="Create a new PREPARED epoch directory; default is read-only preflight.",
     )
-    args = parser.parse_args(argv)
+    args = parse_epoch_admin_args(parser, argv)
     try:
         if args.apply:
             result = prepare_falcon_paper_epoch(
@@ -343,7 +345,15 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(
                 {
                     "ok": False,
-                    "status": "FALCON_PAPER_EPOCH_STAGING_FAILED",
+                    # Even a failed write confirmation can leave a published
+                    # PREPARED manifest. Do not suggest an automatic retry.
+                    "status": (
+                        "FALCON_PAPER_EPOCH_STAGING_OUTCOME_UNKNOWN_REVIEW_REQUIRED"
+                        if args.apply else "FALCON_PAPER_EPOCH_STAGING_FAILED"
+                    ),
+                    "activation_performed": False,
+                    "writes_performed": None if args.apply else False,
+                    "review_required": args.apply,
                     "error_type": type(exc).__name__,
                     "error_code": getattr(exc, "args", [None])[0]
                     if isinstance(exc, EpochPreparationError)

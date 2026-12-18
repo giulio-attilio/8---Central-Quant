@@ -212,6 +212,41 @@ def test_digest_over_incomplete_or_ambiguous_birth_material_is_not_authority(cas
         )
 
 
+@pytest.mark.parametrize("conflict", [
+    {"execution_mode": "LIVE"}, {"mode": "REAL"}, {"registry_mode": ""},
+    {"paper_epoch_id": "epoch-two"}, {"epoch_id": None}, {"falcon_paper_epoch_id": False},
+    {"metadata": {"paper_epoch_id": "epoch-two"}}, {"context": {"execution_mode": "LIVE"}},
+    {"execution_decision": {"exchange_executor_called": True}}, {"metadata": []},
+    {"real_exchange_order_id": "order"}, {"epoch": "epoch-two"},
+    {"direction": "SELL"}, {"initial_stop": 48000.0}, {"status": "CLOSED"},
+    {"risk_pct": True}, {"risk_pct": "1"}, {"risk_pct": float("inf")}, {"risk_pct": 0},
+    {"context": {"bot": "OTHER"}}, {"metadata": {"real_execution_enabled": True}},
+    {"exchange_order_id": "order"}, {"execution_decision": {"allowed": False}},
+    {"position_persisted": False}, {"context": {"reconciliation_required": True}},
+])
+def test_plan_rejects_conflicting_observation_without_rebinding(conflict):
+    signal = dict(_signal(), **conflict)
+    with pytest.raises(ValueError, match="^FALCON_PAPER_EPOCH_SIGNAL_SCOPE_INVALID$"):
+        sizing.build_falcon_paper_epoch_plan(
+            signal, paper_epoch_id="epoch-one", signal_candle_cutoff_ms=1
+        )
+    assert conflict.items() <= signal.items()
+
+
+@pytest.mark.parametrize("field, value", [
+    ("owner_type", "MANUAL_EXTERNAL"), ("positionSide", "SHORT"), ("position_side", "SHORT"),
+])
+def test_conflicting_plan_provenance_is_not_erased_by_dropping_alias(field, value):
+    signal = _signal(**{field: value})
+    for original in (True, False):
+        if not original:
+            del signal[field]
+        with pytest.raises(ValueError, match="^FALCON_PAPER_EPOCH_SIGNAL_SCOPE_INVALID$"):
+            sizing.build_falcon_paper_epoch_plan(
+                signal, paper_epoch_id="epoch-one", signal_candle_cutoff_ms=1
+            )
+
+
 def test_same_signal_has_distinct_idempotency_identity_per_epoch():
     signal = _signal()
     first = sizing.build_falcon_paper_epoch_plan(

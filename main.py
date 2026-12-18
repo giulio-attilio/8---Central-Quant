@@ -104,6 +104,7 @@ CENTRAL_DATA_DIR = _resolve_central_data_dir()
 os.environ["CENTRAL_DATA_DIR"] = str(CENTRAL_DATA_DIR)
 
 from paper_state_storage import (
+    PAPER_STATE_LOCK as _paper_diagnostic_lock,
     append_paper_text as _append_guarded_paper_text,
     ensure_paper_data_dir as _ensure_guarded_paper_data_dir,
     fsync_paper_directory as _fsync_guarded_paper_directory,
@@ -2913,10 +2914,7 @@ def start_enabled_bots():
             continue
         try:
             memory_profile_step(f"before_load_bot_{key}")
-            print(
-                f"BOT STARTUP LOAD BEGIN: {key} module={cfg['module']}",
-                flush=True,
-            )
+            print(f"BOT STARTUP LOAD BEGIN: {key} module={cfg['module']}", flush=True)
             LOADED_BOTS[key] = load_bot(key, cfg)
             print(f"BOT STARTUP IMPORT COMPLETE: {key}")
             try:
@@ -2968,6 +2966,9 @@ def start_enabled_bots():
             LOADED_BOTS.pop(key, None)
             print(f"BOT STARTUP WORKERS BLOCKED: {key} missing start hook", flush=True)
             raise RuntimeError(f"CENTRAL_BOT_START_HOOK_MISSING:{key}")
+        if (key == "FALCON" and getattr(module, "FALCON_PAPER_EPOCH_CONFIGURED", False) is True
+                and getattr(module, "FALCON_MODE", None) == "PAPER" and RUNTIME_DRAIN.is_draining()):
+            return False
         try:
             print(f"BOT STARTUP WORKERS BEGIN: {key}", flush=True)
             starter()
@@ -3779,11 +3780,7 @@ def _falcon_paper_epoch_entry_gate_status(*, bot, mode, intended_live, reduce_on
 
 
 def get_open_positions_central(*, include_epoch_open_count=False):
-    """
-    Fonte oficial de posições abertas da Central Quant.
-    Prioridade: Trade Registry.
-    Fallback: posições lidas diretamente dos robôs.
-    """
+    """Exposição da Central: Registry, depois robôs; epoch Falcon independente."""
     # A epoch Falcon é uma autoridade independente. Nunca misture suas
     # posições com linhas Falcon históricas do Registry compartilhado.
     epoch_selected = _falcon_paper_epoch_selected()
@@ -3792,13 +3789,8 @@ def get_open_positions_central(*, include_epoch_open_count=False):
     def without_legacy_falcon(rows):
         rows = rows.values() if isinstance(rows, dict) else rows
         return [
-            row
-            for row in rows
-            if isinstance(row, dict)
-            and not (
-                epoch_selected
-                and _is_unbound_falcon_paper_trade(row)
-            )
+            row for row in rows if isinstance(row, dict)
+            and not (epoch_selected and _is_unbound_falcon_paper_trade(row))
         ]
 
     def scoped_result(rows):
@@ -3807,11 +3799,7 @@ def get_open_positions_central(*, include_epoch_open_count=False):
     if epoch_selected:
         # Same raw evidence as central_trade_registry_snapshot: no inferred
         # PAPER modes, mutating reads or flat exposure on read failure.
-        reader = (
-            getattr(central_trade_registry, "load_registry_raw_read_only", None)
-            if central_trade_registry is not None
-            else None
-        )
+        reader = getattr(central_trade_registry, "load_registry_raw_read_only", None)
         if not callable(reader):
             raise RuntimeError("CENTRAL_TRADE_REGISTRY_READ_ONLY_UNAVAILABLE")
         registry = reader()
@@ -3841,6 +3829,19 @@ def get_open_positions_central(*, include_epoch_open_count=False):
             for position in get_open_positions_from_module(
                 module, key=key, raise_on_error=True
             ):
+                # Turtle saves its display label in local cards. Scope this to
+                # its own loader and a matching position_id, never the Registry.
+                if key == "TURTLE" and position.get("bot") == "Turtle Breakout PRO 2.0":
+                    setup, side = position.get("setup"), position.get("side")
+                    symbol = position.get("symbol")
+                    if (
+                        setup not in ("TURTLE20", "TURTLE55") or side not in ("LONG", "SHORT")
+                        or not isinstance(symbol, str) or not symbol.strip()
+                        or position.get("status") != "OPEN" or position.get("paper_epoch_id") not in (None, "")
+                        or position.get("id") != f"{setup}:{symbol}:{side}"
+                    ):
+                        raise RuntimeError("CENTRAL_MODULE_POSITION_OWNERSHIP_INVALID")
+                    position = {**position, "bot": key}
                 if normalize_registry_bot(position.get("bot", key)) != normalize_registry_bot(key):
                     raise RuntimeError("CENTRAL_MODULE_POSITION_OWNERSHIP_INVALID")
                 positions.append({"bot": key, **position})
@@ -4890,10 +4891,84 @@ def adaptive_weights_log_route():
     return read_adaptive_weights_log(limit=limit)
 
 
+def _paper_diagnostic_version():
+    """Observe the active read set, never grant admission or reconcile a file."""
+    from falcon_paper_epoch_registry import EPOCH_STATE_FILES, load_configured_active_falcon_paper_epoch_context
+
+    context = load_configured_active_falcon_paper_epoch_context(data_root=CENTRAL_DATA_DIR)
+    if context is None:
+        raise ValueError("FALCON_PAPER_EPOCH_CONTEXT_UNAVAILABLE")
+    files = ("paper_positions", "outcome_stats", "outcome_log", "lifecycle_log")
+    version = [context.epoch_id, context.source_commit, context.signal_candle_cutoff_ms,
+               context.legacy_latch_sha256]
+    for root in (CENTRAL_DATA_DIR, context.epoch_dir):
+        names = ([*EPOCH_STATE_FILES.values(), "paper_opening_receipt.json"] if root == context.epoch_dir
+                 else [EPOCH_STATE_FILES[key] for key in files])
+        for name in names:
+            try:
+                stat = _paper_file_stat(root / name)
+            except FileNotFoundError:
+                if root == context.epoch_dir and name != "paper_opening_receipt.json":
+                    raise
+                version.append(None)  # No receipt before the first proposal. Never initialize on GET.
+            else:
+                version.append((stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    return version
+
+
+def _paper_diagnostic_response(read, **kwargs):
+    """Reject overlap with a local writer without holding up management for a GET."""
+    if not _falcon_paper_epoch_selected():
+        return read(**kwargs)
+    headers = {"Cache-Control": "no-store"}
+    busy = ({"ok": False, "status": "FALCON_PAPER_EPOCH_READ_BUSY"},
+            503, {**headers, "Retry-After": "1"})
+
+    def writer_active():
+        if not _paper_diagnostic_lock.acquire(blocking=False):
+            return True
+        _paper_diagnostic_lock.release()
+        return False
+
+    # A writer that finishes between probes replaces JSON files or appends
+    # to a log, changing the version. This is not cross-process coordination.
+    try:
+        if writer_active():
+            return busy
+        before = _paper_diagnostic_version()
+        if writer_active():
+            return busy
+        result = read(**kwargs)
+        if writer_active() or _paper_diagnostic_version() != before:
+            return busy
+        if read is read_outcome_log and result.get("ok") is True:
+            if (result.get("falcon_paper_epoch_id") != before[0]
+                    or result.get("falcon_paper_epoch_outcomes_confirmed") is not True):
+                raise ValueError("FALCON_PAPER_EPOCH_LOG_CONTEXT_MISMATCH")
+        if read is get_outcome_stats and result.get("ok") is True:
+            # The internal evaluator uses empty buckets when shared stats are
+            # absent. Those are not observed zeroes and do not include Falcon.
+            legacy = result.get("legacy_stats_status")
+            active = result["stats"]["falcon_paper_epoch"]
+            if active["falcon_paper_epoch_id"] != before[0]:
+                raise ValueError("FALCON_PAPER_EPOCH_STATS_CONTEXT_MISMATCH")
+            result = dict(result, falcon_paper_epoch_id=before[0], runtime_admission_evaluated=False)
+            if legacy == "OUTCOME_STATS_MISSING":
+                result["stats"] = {"falcon_paper_epoch": active}
+                result["read_scope"] = "FALCON_EPOCH_STATS_ONLY"
+            elif legacy == "OUTCOME_STATS_PRESENT":
+                result["read_scope"] = "SEPARATE_LEGACY_AND_FALCON_EPOCH_STATS"
+            else:
+                raise ValueError("FALCON_PAPER_EPOCH_STATS_SCOPE_UNKNOWN")
+    except Exception:
+        return {"ok": False, "status": "FALCON_PAPER_EPOCH_READ_UNAVAILABLE"}, 503, headers
+    return result, 200, headers
+
+
 @app.route("/outcome/health")
 @app.route("/outcome_evaluator/health")
 def outcome_evaluator_health_route():
-    return outcome_evaluator_health()
+    return _paper_diagnostic_response(outcome_evaluator_health, for_http=True)
 
 
 @app.route("/outcome/evaluate", methods=["POST"])
@@ -4909,30 +4984,26 @@ def outcome_evaluator_evaluate_route():
 @app.route("/outcome/stats")
 @app.route("/outcome_evaluator/stats")
 def outcome_evaluator_stats_route():
-    return get_outcome_stats()
+    return _paper_diagnostic_response(get_outcome_stats, for_http=True)
 
 
 @app.route("/outcome/log")
 @app.route("/outcome_evaluator/log")
 def outcome_evaluator_log_route():
-    try:
-        limit = int(request.args.get("limit", "20"))
-    except Exception:
-        limit = 20
-    return read_outcome_log(limit=limit)
+    return _paper_diagnostic_response(read_outcome_log, limit=request.args.get("limit", default=20, type=int), for_http=True)
 
 
 @app.route("/paper_lifecycle/health")
 @app.route("/paper/lifecycle/health")
 def paper_lifecycle_health_route():
-    return paper_lifecycle_health()
+    return _paper_diagnostic_response(paper_lifecycle_health, for_http=True)
 
 
 @app.route("/paper_lifecycle/positions")
 @app.route("/paper/lifecycle/positions")
 def paper_lifecycle_positions_route():
     status = request.args.get("status")
-    return get_paper_lifecycle_positions(status=status)
+    return _paper_diagnostic_response(get_paper_lifecycle_positions, status=status, for_http=True)
 
 
 @app.route("/paper_lifecycle/update", methods=["POST"])
@@ -4963,7 +5034,7 @@ def paper_lifecycle_log_route():
         limit = int(request.args.get("limit", "20"))
     except Exception:
         limit = 20
-    return read_paper_lifecycle_log(limit=limit)
+    return _paper_diagnostic_response(read_paper_lifecycle_log, limit=limit, for_http=True)
 
 
 @app.route("/paper_lifecycle/test_tp50", methods=["POST"])
@@ -14956,32 +15027,32 @@ def execution_routes_compat_route():
 @app.route("/paper_integrated/health")
 @app.route("/paper/integrated/health")
 def paper_integrated_health_route():
-    return paper_integrated_health()
+    return _paper_executor_http_response(paper_integrated_health(for_http=True))
+
+
+def _paper_executor_http_response(result):
+    if result.get("status") in ("FALCON_PAPER_EPOCH_READ_BUSY", "FALCON_PAPER_EPOCH_READ_UNAVAILABLE"):
+        return result, 503, {"Cache-Control": "no-store", "Retry-After": "1"}
+    return result, 200, {"Cache-Control": "no-store"}
 
 
 @app.route("/paper_integrated/open")
 @app.route("/paper/integrated/open")
 def paper_integrated_open_route():
-    return get_paper_integrated_open_positions()
+    return _paper_executor_http_response(get_paper_integrated_open_positions(for_http=True))
 
 
 @app.route("/paper_integrated/falcon_epoch/state")
 @app.route("/paper/integrated/falcon-epoch/state")
 def falcon_paper_epoch_state_route():
     """Read the isolated Falcon PAPER epoch ledger without Registry projection."""
-    headers = {
-        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-        "Pragma": "no-cache",
-        "Expires": "0",
-    }
+    headers = {"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+               "Pragma": "no-cache", "Expires": "0"}
     try:
-        state = get_falcon_paper_epoch_state()
-        if not isinstance(state, dict):
-            raise TypeError("epoch state must be a mapping")
-        response = dict(state)
-        response["read_scope"] = "PERSISTED_EPOCH_LEDGER_ONLY"
-        response["runtime_admission_evaluated"] = False
-        return response, 200, headers
+        state = get_falcon_paper_epoch_state(for_http=True)
+        if state.get("status") in ("FALCON_PAPER_EPOCH_READ_BUSY", "FALCON_PAPER_EPOCH_READ_UNAVAILABLE"):
+            return state, 503, {**headers, "Retry-After": "1"}
+        return dict(state, read_scope="PERSISTED_EPOCH_LEDGER_ONLY", runtime_admission_evaluated=False), 200, headers
     except Exception as exc:
         return {
             "ok": False,
@@ -15086,7 +15157,7 @@ def paper_integrated_log_route():
         limit = int(request.args.get("limit", "20"))
     except Exception:
         limit = 20
-    return read_paper_integrated_log(limit=limit)
+    return _paper_executor_http_response(read_paper_integrated_log(limit=limit, for_http=True))
 
 
 @app.route("/history/hooks/status")
@@ -35442,11 +35513,7 @@ def start_central_runtime_once():
             else "PERSISTENT_REGISTRY_STARTUP_BLOCKED"
         )
         raise RuntimeError(f"CENTRAL_RUNTIME_STARTUP_BLOCKED:{reason}")
-    print(
-        "CENTRAL RUNTIME PHASE: registry_admission_passed "
-        f"status={admission.get('status')}",
-        flush=True,
-    )
+    print(f"CENTRAL RUNTIME PHASE: registry_admission_passed status={admission.get('status')}", flush=True)
 
     with CENTRAL_RUNTIME_LOCK:
         if CENTRAL_RUNTIME_STARTED:
@@ -35469,15 +35536,15 @@ def start_central_runtime_once():
     memory_snapshot("before_start_bots", store=True, print_log=True)
     print("CENTRAL RUNTIME PHASE: after_startup_memory_snapshot", flush=True)
     print("CENTRAL RUNTIME PHASE: before_enabled_bot_loading", flush=True)
-    start_enabled_bots()
+    if start_enabled_bots() is False:  # Shutdown during Falcon PAPER epoch import.
+        return
     print("CENTRAL RUNTIME PHASE: after_enabled_bot_loading", flush=True)
     memory_snapshot("after_start_bots", store=True, print_log=True)
     force_gc_if_needed("after_start_bots", force=True)
 
     threading.Thread(target=central_watchdog_loop, daemon=True).start()
     threading.Thread(
-        target=memory_monitor_loop,
-        name="central-memory-monitor",
+        target=memory_monitor_loop, name="central-memory-monitor",
         daemon=True,
     ).start()
 
@@ -35554,6 +35621,10 @@ def start_central_runtime_once():
 
     start_central_command_routers()
     with CENTRAL_RUNTIME_LOCK:
+        falcon = LOADED_BOTS.get("FALCON")
+        if (getattr(falcon, "FALCON_PAPER_EPOCH_CONFIGURED", False) is True
+                and getattr(falcon, "FALCON_MODE", None) == "PAPER" and RUNTIME_DRAIN.is_draining()):
+            return
         CENTRAL_RUNTIME_READY = all(
             not env_bool(cfg["enabled_env"], default=False)
             or (key in LOADED_BOTS and key in BOT_THREADS_STARTED)
@@ -38711,7 +38782,7 @@ def trade_lifecycle_manager_v1_summary_route():
 @app.route("/paperhealth")
 def paper_lifecycle_health_alias_route():
     try:
-        return paper_lifecycle_health()
+        return _paper_diagnostic_response(paper_lifecycle_health, for_http=True)
     except Exception as exc:
         return {
             "ok": False,
@@ -38727,7 +38798,7 @@ def paper_lifecycle_health_alias_route():
 def paper_lifecycle_positions_alias_route():
     try:
         status = request.args.get("status")
-        return get_paper_lifecycle_positions(status=status)
+        return _paper_diagnostic_response(get_paper_lifecycle_positions, status=status, for_http=True)
     except Exception as exc:
         return {
             "ok": False,
@@ -38742,7 +38813,7 @@ def paper_lifecycle_positions_alias_route():
 def paper_lifecycle_log_alias_route():
     try:
         limit = _request_limit(default=50, max_value=300) if "_request_limit" in globals() else int(request.args.get("limit", "50"))
-        return read_paper_lifecycle_log(limit=limit)
+        return _paper_diagnostic_response(read_paper_lifecycle_log, limit=limit, for_http=True)
     except Exception as exc:
         return {
             "ok": False,
@@ -38812,41 +38883,41 @@ def paper_lifecycle_test_close_alias_route():
 @app.route("/paper/integrated/positions")
 def paper_integrated_positions_alias_route():
     try:
-        return get_paper_integrated_open_positions()
+        return paper_integrated_open_route()
     except Exception as exc:
         return {
             "ok": False,
             "route": "/paperintegratedpositions",
             "module": "paper_executor_integrated",
-            "error": str(exc),
-        }, 500
+            "error": type(exc).__name__,
+        }, 500, {"Cache-Control": "no-store"}
 
 
 @app.route("/paperintegratedhealth")
 def paper_integrated_health_alias_route():
     try:
-        return paper_integrated_health()
+        return paper_integrated_health_route()
     except Exception as exc:
         return {
             "ok": False,
             "route": "/paperintegratedhealth",
             "module": "paper_executor_integrated",
-            "error": str(exc),
-        }, 500
+            "error": type(exc).__name__,
+        }, 500, {"Cache-Control": "no-store"}
 
 
 @app.route("/paperintegratedlog")
 def paper_integrated_log_alias_route():
     try:
         limit = _request_limit(default=50, max_value=300) if "_request_limit" in globals() else int(request.args.get("limit", "50"))
-        return read_paper_integrated_log(limit=limit)
+        return _paper_executor_http_response(read_paper_integrated_log(limit=limit, for_http=True))
     except Exception as exc:
         return {
             "ok": False,
             "route": "/paperintegratedlog",
             "module": "paper_executor_integrated",
-            "error": str(exc),
-        }, 500
+            "error": type(exc).__name__,
+        }, 500, {"Cache-Control": "no-store"}
 
 
 @app.route("/paper/routes")

@@ -1,10 +1,12 @@
 import json
 import tempfile
 import threading
+import time
 import unittest
 import ast
 import importlib.util
 import math
+import runpy
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,7 +25,9 @@ import falcon_paper_epoch_registry as epoch_registry
 import falcon_paper_epoch_activation as epoch_activation
 import falcon_paper_epoch_staging as epoch_staging
 from falcon_signal_identity import attach_falcon_signal_identity
-from falcon_paper_epoch_sizing import build_falcon_paper_epoch_plan
+from falcon_paper_epoch_sizing import build_falcon_paper_epoch_plan, epoch_entry_candle_is_current
+
+_EPOCH_FIXTURE = runpy.run_path(str(Path(__file__).with_name("falcon_epoch_runtime_fixture.py")))
 
 _FALCON_PAPER_RECONCILIATION_GATE_IMPL = (
     paper_executor._falcon_paper_reconciliation_gate
@@ -33,6 +37,9 @@ _FALCON_PAPER_RECONCILIATION_GATE_IMPL = (
 class _EmptyEpochRedisScan:
     def scan(self, cursor, *, match, count):
         return 0, []
+
+    def eval_ro(self, script, *, keys):
+        return ["", -2, "", -2]
 
 
 class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
@@ -59,7 +66,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             mock.patch.object(
                 epoch_activation,
                 "_redis_client_from_env",
-                return_value=_EmptyEpochRedisScan(),
+                return_value=_EPOCH_FIXTURE["synthetic_reader"](_EmptyEpochRedisScan()),
             ),
             mock.patch.object(
                 paper_executor,
@@ -169,7 +176,6 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         if epoch_id is not None:
             position["source"] = "PAPER_EXECUTOR_INTEGRATED_V2"
             position["exchange_executor_called"] = False
-            position["trade_id"] = "PAPER-" + idem
             position["paper_epoch_id"] = epoch_id
             position["opened_at"] = "08/12/2026 12:00:00"
             plan = PaperExecutorIntegratedIdempotencyTest._epoch_plan(
@@ -179,7 +185,8 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             position.update({k: plan["payload"][k] for k in (
                 "symbol", "side", "setup", "entry", "ny_date", "tp50", "risk_pct",
             )})
-            position.update(raw_plan=plan, idempotency_key=plan["idempotency_key"],
+            position.update(raw_plan=plan, trade_id=paper_executor._build_trade_id(plan),
+                            idempotency_key=plan["idempotency_key"],
                             sl_initial=plan["payload"]["sl"], sl_current=plan["payload"]["sl"],
                             requested_qty=plan["requested_qty"], capital_allocated=plan["capital_allocated"])
             position["simulated_fill"] = {
@@ -471,8 +478,8 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
 
     @staticmethod
     def _epoch_plan(context, *, ny_date="2026-12-08", short=False, stop=95.0, symbol="BTCUSDT",
-                    setup="FALCON15", entry=100.0):
-        ts = context.signal_candle_cutoff_ms + 900_000
+                    setup="FALCON15", entry=100.0, capture=None):
+        ts = (context.signal_candle_cutoff_ms // 900_000 + 1) * 900_000
         signal = attach_falcon_signal_identity(
             dict(bot="FALCON", symbol=symbol, side="SHORT" if short else "LONG",
                  setup=setup, timeframe="15m", ny_date=ny_date, signal_ts=ts,
@@ -484,6 +491,8 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                              orb_range_low=101.0 if short else stop, orb_range_minutes=15,
                              orb_range_start_ny="09:30", orb_range_end_ny="09:45"),
         )
+        if capture is not None:
+            capture.update(signal)
         return build_falcon_paper_epoch_plan(
             signal, paper_epoch_id=context.epoch_id,
             signal_candle_cutoff_ms=context.signal_candle_cutoff_ms,
@@ -492,15 +501,21 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
     @staticmethod
     def _bound_manager(context, health):
         return SimpleNamespace(
-            HEALTH=health, MAX_OPEN_POSITIONS=10, FALCON_MODE="PAPER", FALCON_PAPER_EPOCH_CONFIGURED=True,
+            HEALTH=health, ENABLE_FALCON=True, MAX_OPEN_POSITIONS=10, TIMEFRAME="15m",
+            _falcon_epoch_watchlist=lambda: ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"),
+            FALCON_MODE="PAPER", FALCON_PAPER_EPOCH_CONFIGURED=True,
             FALCON_PAPER_EPOCH_CONTEXT=context, central_trade_registry=context.registry,
-            _falcon_epoch_entry_evidence=lambda ctx: tuple(
-                row["trade_id"] for row in json.loads(ctx.state_path("paper_positions").read_bytes())
-            ),
+            _falcon_epoch_entry_evidence=_EPOCH_FIXTURE["synthetic_entry_evidence"],
             **{attr: context.redis_key(key) for attr, key in epoch_registry.EPOCH_REDIS_BINDINGS.items()},
         )
 
+    def _entry_clock(self, ts):
+        clock = self.enterContext(mock.patch("falcon_paper_epoch_sizing.time", wraps=time))
+        clock.time_ns.return_value = (ts + 900_000) * 1_000_000
+        self.entry_clock = clock
+
     def _install_ready_manager(self, context):
+        self._entry_clock((context.signal_candle_cutoff_ms // 900_000 + 1) * 900_000)
         heartbeat = {
             "falcon_paper_epoch_manager_ready": True,
             "falcon_paper_epoch_runtime_integration_ready": True,
@@ -526,7 +541,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         )
         paths["paper_positions"].write_text("[]", encoding="utf-8")
         paths["paper_seen"].write_text("{}", encoding="utf-8")
-        plan = self._epoch_plan(context)
+        plan, pair = self._opening_proposal(context)
 
         with mock.patch.dict(
             paper_executor.os.environ,
@@ -543,7 +558,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             "_falcon_paper_reconciliation_gate",
             return_value={"blocked": False, "status": "TEST_ONLY_GATE_BYPASS"},
         ):
-            opened = paper_executor.execute_paper_from_engine(plan)
+            opened = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
             duplicate = paper_executor.execute_paper_from_engine(plan)
 
         self.assertTrue(opened["ok"])
@@ -599,13 +614,13 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        plan = self._epoch_plan(context, ny_date="2026-12-12")
+        plan, pair = self._opening_proposal(context, ny_date="2026-12-12")
         append_jsonl = paper_executor._append_jsonl
 
-        def fail_open_event(path, payload):
+        def fail_open_event(path, payload, **kwargs):
             if payload.get("event") == "PAPER_TRADE_OPENED":
                 return False
-            return append_jsonl(path, payload)
+            return append_jsonl(path, payload, **kwargs)
 
         with mock.patch.object(
             paper_executor,
@@ -614,7 +629,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         ), mock.patch.object(
             paper_executor, "_append_jsonl", side_effect=fail_open_event
         ):
-            failed = paper_executor.execute_paper_from_engine(plan)
+            failed = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
             retry = paper_executor.execute_paper_from_engine(plan)
             health = paper_executor.paper_integrated_health()
 
@@ -657,7 +672,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        plan = self._epoch_plan(context, ny_date="2026-12-12")
+        plan, pair = self._opening_proposal(context, ny_date="2026-12-12")
 
         with mock.patch.object(
             paper_executor,
@@ -668,7 +683,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             },
         ):
             health = paper_executor.paper_integrated_health()
-            opened = paper_executor.execute_paper_from_engine(plan)
+            opened = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
 
         self.assertFalse(health["admission_ready"])
         self.assertEqual(health["state_files_status"], "PAPER_STATE_FILES_MISSING")
@@ -710,14 +725,14 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         paths["reconciliation_latch"].write_text(
             json.dumps(self._epoch_latch_payload(context)), encoding="utf-8"
         )
-        plan = self._epoch_plan(context)
+        plan, pair = self._opening_proposal(context)
         append = paper_executor._append_jsonl
         observed = []
 
-        def shutdown_during_log(path, payload):
+        def shutdown_during_log(path, payload, **kwargs):
             state.begin_draining()
             observed.append((state.wait_for_shutdown_work(0), state.active_live_entries()))
-            return append(path, payload)
+            return append(path, payload, **kwargs)
 
         with mock.patch.object(paper_executor, "RUNTIME_DRAIN", state), mock.patch.object(
             paper_executor, "_falcon_paper_reconciliation_gate",
@@ -725,7 +740,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         ), mock.patch.object(
             paper_executor, "_append_jsonl", side_effect=shutdown_during_log
         ):
-            opened = paper_executor.execute_paper_from_engine(plan)
+            opened = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
             self.assertTrue(opened["ok"], opened["payload"]["status"])
             self.assertEqual(observed, [(False, 0)])
             self.assertTrue(state.wait_for_shutdown_work(0))
@@ -746,12 +761,12 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         )
         paths["paper_positions"].write_text("[]", encoding="utf-8")
         paths["paper_seen"].write_text("{}", encoding="utf-8")
-        plan = self._epoch_plan(context)
+        plan, pair = self._opening_proposal(context)
         barrier = threading.Barrier(8)
 
         def execute_concurrently(_index):
             barrier.wait(timeout=3)
-            return paper_executor.execute_paper_from_engine({"plan": plan})
+            return paper_executor.execute_paper_from_engine({"plan": plan}, _epoch_projection=pair)
 
         with mock.patch.dict(
             paper_executor.os.environ,
@@ -1256,8 +1271,8 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         self.assertFalse(self.positions_file.exists())
         self.assertFalse(self.seen_file.exists())
 
-    def _ready_epoch(self):
-        context, paths = self._configure_epoch_fixture()
+    def _ready_epoch(self, epoch_id="epoch-local-test"):
+        context, paths = self._configure_epoch_fixture(epoch_id)
         self.enterContext(mock.patch.object(
             paper_executor, "_falcon_paper_reconciliation_gate", _FALCON_PAPER_RECONCILIATION_GATE_IMPL
         ))
@@ -1271,7 +1286,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
 
     def test_epoch_fresh_heartbeat_does_not_authorize_another_storage_binding(self):
         context, paths = self._ready_epoch()
-        plan = self._epoch_plan(context)
+        plan, pair = self._opening_proposal(context)
         bot = sys.modules["main"].LOADED_BOTS["FALCON"]
         reason = "FALCON_PAPER_EPOCH_MANAGER_BINDING_MISMATCH"
         self.assertTrue(paper_executor.paper_integrated_health()["falcon_paper_epoch_manager_ready"])
@@ -1306,7 +1321,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                 self.assertEqual(denied["payload"]["status"], reason)
                 self.assertFalse(denied["payload"]["exchange_executor_called"])
                 self.assertEqual(pristine, {key: path.read_bytes() for key, path in paths.items()})
-        self.assertTrue(paper_executor.execute_paper_from_engine(plan)["ok"])
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
 
     def test_marked_epoch_plan_cannot_be_relabelled_or_fall_back_to_shared_state(self):
         context, paths = self._ready_epoch()
@@ -1337,7 +1352,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
 
     def test_epoch_binds_execution_and_recovery_to_original_signal(self):
         context, paths = self._ready_epoch()
-        plan = self._epoch_plan(context)
+        plan, pair = self._opening_proposal(context)
         def snapshot():
             return {name: path.read_bytes() for name, path in paths.items()}
 
@@ -1355,7 +1370,8 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                 self.assertFalse(denial["payload"]["exchange_executor_called"])
                 self.assertEqual(before, snapshot())
 
-        self.assertTrue(paper_executor.execute_paper_from_engine(plan)["ok"])
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+        _EPOCH_FIXTURE["confirm_synthetic_projection"](context, pair)
         with mock.patch.dict(paper_executor.os.environ, FALCON_PAPER_NOTIONAL_USDT="5"):
             self.assertTrue(paper_executor.get_falcon_paper_epoch_state()["ok"])
         pristine = snapshot()
@@ -1378,10 +1394,979 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                 self.assertFalse(paper_executor.paper_integrated_health()["falcon_paper_epoch_entry_log_ready"])
                 self.assertEqual(evidence, snapshot())
 
+    def _opening_proposal(self, ctx, **facts):
+        signal = {}
+        plan = self._epoch_plan(ctx, capture=signal, **facts)
+        return plan, _EPOCH_FIXTURE["synthetic_proposal"](ctx, plan, signal)
+
+    def test_epoch_projection_requires_consistent_execution_facts_even_with_fresh_digest(self):
+        from falcon_paper_epoch_sizing import epoch_entry_projections_match, epoch_projection_digest
+
+        ctx, _ = self._ready_epoch()
+        plan, (signal, event) = self._opening_proposal(ctx)
+        decision = event["execution_decision"]
+        trade = paper_executor._build_trade_id(plan)
+        row = dict(raw_plan=plan, trade_id=trade, capital_allocated=plan["capital_allocated"])
+
+        def matches(s, e):
+            bound = dict(row, epoch_projection_sha256=epoch_projection_digest(s, e))
+            return epoch_entry_projections_match(ctx, [bound], [s], [e])
+
+        self.assertTrue(matches(signal, event))
+        for name, change in (
+            ("event-bot", {"bot": "OTHER"}),
+            ("context-bot", {"context": {"bot": "OTHER"}}),
+            ("event-side", {"direction": "SELL"}),
+            ("entry-alias", {"initial_stop": 99.0}),
+            ("event-signal", {"signal_id": "another-signal"}),
+            ("event-idem", {"idempotency_key": "another-key"}),
+            ("result", {"result": "DENY"}),
+            ("risk-bool", {"risk_pct": True}),
+            ("event-order", {"exchange_order_id": "foreign"}),
+        ):
+            with self.subTest(event=name):
+                self.assertFalse(matches(signal, dict(event, **change)))
+        for name, change in (
+            ("unknown-fill", {"position_persisted": False}),
+            ("pending", {"reconciliation_required": True}),
+            ("owner", {"bot": "OTHER"}),
+            ("reason", {"reasons": ["RISK_DENIED"]}),
+            ("status", {"result": "DENY"}),
+        ):
+            with self.subTest(decision=name):
+                self.assertFalse(matches(signal, dict(event, execution_decision=dict(decision, **change))))
+        for name, change in (
+            ("decision", {"execution_decision": {"allowed": False, "decision": "DENY"}}),
+            ("context", {"context": {"bot": "OTHER"}}),
+            ("order", {"exchange_order_id": "foreign"}),
+            ("signal-side", {"direction": "SELL"}),
+            ("signal-stop", {"initial_stop": 99.0}),
+            ("bool-risk", {"risk_pct": True}),
+        ):
+            with self.subTest(signal=name):
+                self.assertFalse(matches(dict(signal, **change), event))
+
+    def test_epoch_conflicting_event_owner_rejected_before_first_write(self):
+        ctx, _ = self._ready_epoch()
+        plan, (signal, event) = self._opening_proposal(ctx)
+        before = {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()}
+        result = paper_executor.execute_paper_from_engine(
+            plan, _epoch_projection=(signal, dict(event, bot="OTHER")),
+        )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["payload"]["status"], "FALCON_PAPER_EPOCH_OPENING_NOT_PREPARED")
+        self.assertEqual(before, {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()})
+
+    def test_epoch_unpaired_direct_plan_cannot_open(self):
+        ctx, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(ctx)
+        for envelope in (plan, {"plan": plan}, {"payload": {"plan": plan}}):
+            before = {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()}
+            result = paper_executor.execute_paper_from_engine(envelope)
+            self.assertFalse(result["ok"] or result["payload"]["exchange_executor_called"])
+            self.assertEqual(result["payload"]["status"], "FALCON_PAPER_EPOCH_PROJECTION_REQUIRED")
+            self.assertEqual(before, {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()})
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+        self.assertFalse(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
+        _EPOCH_FIXTURE["confirm_synthetic_projection"](ctx, pair)
+        self.assertTrue(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
+
+    def test_epoch_opening_cannot_replace_receipt_changed_after_admission_sample(self):
+        ctx, paths = self._ready_epoch()
+        first, pair = self._opening_proposal(ctx)
+        self.assertTrue(paper_executor.execute_paper_from_engine(first, _epoch_projection=pair)["ok"])
+        _EPOCH_FIXTURE["confirm_synthetic_projection"](ctx, pair)
+        rows = json.loads(paths["paper_positions"].read_bytes())
+        next_plan, next_pair = self._opening_proposal(ctx, symbol="ETHUSDT")
+        bot = sys.modules["main"].LOADED_BOTS["FALCON"]
+        receipt = ctx.epoch_dir / "paper_opening_receipt.json"
+
+        def sample():
+            digest = json.loads(receipt.read_bytes())["sha256"]
+            return paper_executor.EpochAdmissionEvidence.capture(rows, [pair[1]], next_pair[1], digest)
+
+        stale = sample()
+        successor = paper_executor._read_receipt(ctx)
+        successor["before"] = "b" * 64
+        paper_executor._save_receipt(ctx, successor)
+        before = {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()}
+        with mock.patch.object(bot, "_falcon_epoch_entry_evidence", return_value=stale):
+            denied = paper_executor.execute_paper_from_engine(next_plan, _epoch_projection=next_pair)
+        self.assertEqual(denied["payload"]["status"], "FALCON_PAPER_EPOCH_OPENING_NOT_PREPARED")
+        self.assertFalse(denied["ok"] or denied["payload"]["exchange_executor_called"])
+        self.assertEqual(before, {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()})
+        with mock.patch.object(bot, "_falcon_epoch_entry_evidence", return_value=sample()):
+            self.assertTrue(paper_executor.execute_paper_from_engine(next_plan, _epoch_projection=next_pair)["ok"])
+        self.assertEqual(len(json.loads(paths["paper_positions"].read_bytes())), 2)
+
+    def test_epoch_proposal_never_creates_position_during_recovery(self):
+        ctx, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(ctx)
+        empty = paper_executor.get_falcon_paper_epoch_state(for_http=True)
+        self.assertIs(empty.get("outcome_confirmed"), True)
+        self.assertEqual(paper_executor.paper_integrated_health(for_http=True)[
+            "falcon_paper_epoch_pending_outcome"], 0)
+        before = {p: p.read_bytes() for p in paths.values()}
+        with mock.patch.object(paper_executor, "_write_json", return_value=False):
+            result = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
+        self.assertEqual(result["payload"]["status"], "PAPER_STATE_PERSISTENCE_FAILED")
+        self.assertIsNone(result["payload"]["position_persisted"])
+        self.assertIs(result["payload"]["reconciliation_required"], True)
+        self.assertTrue((ctx.epoch_dir / "paper_opening_receipt.json").is_file())
+        self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+        with self.assertRaises(ValueError):
+            paper_executor.falcon_paper_epoch_report_snapshot(ctx.epoch_id)
+        self.assertIsNotNone(paper_executor.epoch_snapshot_error(ctx, []))
+        http_state = paper_executor.get_falcon_paper_epoch_state(for_http=True)
+        self.assertTrue(http_state.get("ok"))
+        self.assertEqual(http_state["open_positions"], [])
+        self.assertIs(http_state.get("outcome_confirmed"), False)
+        self.assertIsNone(http_state.get("pending_outcome"))
+        health = paper_executor.paper_integrated_health(for_http=True)
+        self.assertIsNone(health["falcon_paper_epoch_pending_outcome"])
+        self.assertTrue(health["falcon_reconciliation_required"])
+        self.assertFalse(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
+        self.assertEqual(before, {p: p.read_bytes() for p in paths.values()})
+
+    def test_epoch_projection_publication_preserves_changed_authority(self):
+        import hashlib
+
+        ctx, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(ctx)
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+        rows = json.loads(paths["paper_positions"].read_bytes())
+        receipt = ctx.epoch_dir / "paper_opening_receipt.json"
+        latch = ctx.state_path("reconciliation_latch")
+        original = {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()}
+        save = paper_executor.write_paper_bytes_atomically
+        transition = paper_executor.epoch_pending_projection
+        pending = transition(ctx, rows)
+        for case in ("receipt", "latch", "latch_after", "successor"):
+            if case == "successor":
+                digest = transition(ctx, rows, finish="VERIFIED", expected=pending)
+                original[receipt] = receipt.read_bytes()
+            expected = original.copy()
+            touched = []
+
+            def publish(path, content, *, after_temp_fsync=None):
+                def interfere():
+                    touched.append(path)
+                    if case in ("receipt", "successor"):
+                        doc = paper_executor._read_receipt(ctx)
+                        if case == "successor":
+                            doc["before"] = "f" * 64
+                        else:
+                            doc["status"] = "CONFLICT"
+                        doc["sha256"] = hashlib.sha256(paper_executor._entry_bytes(doc)).hexdigest()
+                        expected[receipt] = paper_executor._entry_bytes(doc)
+                        save(receipt, expected[receipt])
+                    elif case == "latch":
+                        expected[latch] = json.dumps(dict(json.loads(original[latch]),
+                                                          reconciliation_required=True)).encode()
+                        save(latch, expected[latch])
+                    if after_temp_fsync:
+                        after_temp_fsync()
+
+                save(path, content, after_temp_fsync=interfere)
+                if case == "latch_after":
+                    expected[receipt] = content
+                    expected[latch] = json.dumps(dict(json.loads(original[latch]),
+                                                      reconciliation_required=True)).encode()
+                    save(latch, expected[latch])
+
+            with self.subTest(case=case), mock.patch.object(paper_executor, "write_paper_bytes_atomically", publish):
+                if case == "successor":
+                    with self.assertRaisesRegex(paper_executor.EpochProjectionConflict, "RECEIPT_CHANGED"):
+                        paper_executor.confirm_epoch_projection(ctx, rows, digest, pair_unchanged=False)
+                else:
+                    with self.assertRaises(ValueError):
+                        transition(ctx, rows, finish="ATTEMPTED", expected=pending)
+                self.assertEqual(touched, [receipt])
+                self.assertEqual(expected, {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()})
+            for path in (receipt, latch):
+                save(path, original[path])
+
+    def test_epoch_latch_memory_only_vetoes_repair_and_projection(self):
+        ctx, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(ctx)
+        bot = sys.modules["main"].LOADED_BOTS["FALCON"]
+        with mock.patch.object(paper_executor, "_append_jsonl", return_value=False):
+            attempt = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
+        self.assertEqual(attempt["payload"]["status"], "FALCON_PAPER_EPOCH_ENTRY_AUDIT_LOG_FAILED")
+        rows = json.loads(paths["paper_positions"].read_bytes())
+
+        def snapshot():
+            return {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()}
+
+        veto = {"falcon_paper_persistence_reconciliation_required": True}
+        before = snapshot()
+        with mock.patch.dict(bot.HEALTH, veto):
+            self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+            self.assertEqual(before, snapshot())
+        pending = {"falcon_paper_epoch_projection_status": "FALCON_PAPER_EPOCH_REDIS_PROJECTION_PENDING"}
+        with mock.patch.dict(bot.HEALTH, pending):
+            self.assertTrue(paper_executor.recover_falcon_epoch_opening(ctx))
+            token = paper_executor.epoch_pending_projection(ctx, rows)
+            self.assertEqual(token[0], "PENDING")
+        before = snapshot()
+        with mock.patch.dict(bot.HEALTH, veto):
+            self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+            self.assertEqual(paper_executor.get_falcon_paper_epoch_management_state()["positions"], rows)
+            with self.assertRaises(ValueError):
+                paper_executor.epoch_pending_projection(ctx, rows, finish="ATTEMPTED", expected=token)
+            self.assertEqual(before, snapshot())
+
+    def test_epoch_recovery_does_not_certify_a_different_selected_context(self):
+        current, paths = self._ready_epoch()
+        other, other_paths = self._epoch_context("previous-epoch")
+        wrong_commit = SimpleNamespace(**{**vars(current), "source_commit": "e" * 40})
+        before = {p: p.read_bytes() for p in [*paths.values(), *other_paths.values()] if p.is_file()}
+        for stale in (other, wrong_commit, None):
+            with self.subTest(stale=stale), mock.patch.object(paper_executor, "_opening_status",
+                                                              wraps=paper_executor._opening_status) as proof:
+                self.assertFalse(paper_executor.recover_falcon_epoch_opening(stale))
+                proof.assert_not_called()
+                self.assertEqual(before, {p: p.read_bytes() for p in before})
+        loader = paper_executor.load_configured_active_falcon_paper_epoch_context
+
+        def changed_after_read(*_):
+            loader.return_value = wrong_commit
+            return None
+
+        with mock.patch.object(paper_executor, "_opening_status", side_effect=changed_after_read) as proof:
+            self.assertFalse(paper_executor.recover_falcon_epoch_opening(current))
+            proof.assert_called_once()
+        loader.return_value = current
+        self.assertTrue(paper_executor.recover_falcon_epoch_opening(current))
+
+    def test_epoch_recovery_rechecks_before_replacing_seen_or_journal(self):
+        import stat
+
+        ctx, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(ctx)
+        seen, log = paths["paper_seen"], paths["paper_log"]
+        positions = paths["paper_positions"]
+        receipt = ctx.epoch_dir / "paper_opening_receipt.json"
+        latch = paths["reconciliation_latch"]
+        write = paper_executor._write_json
+
+        def skip_seen(path, data, **kwargs):
+            return path != seen and write(path, data, **kwargs)
+
+        with mock.patch.object(paper_executor, "_write_json", skip_seen):
+            result = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
+        self.assertEqual(result["payload"]["status"], "FALCON_PAPER_EPOCH_SEEN_WRITE_UNCONFIRMED")
+
+        def snapshot():
+            return {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()}
+
+        original = snapshot()
+        successor = self._advanced_opening_receipt(ctx)
+        raised = dict(json.loads(original[latch]), reconciliation_required=True)
+        bot = sys.modules["main"].LOADED_BOTS["FALCON"]
+        sync = paper_state_storage.os.fsync
+        for stage in ("marker", "journal"):
+            if stage == "journal":
+                with mock.patch.object(paper_executor, "_append_jsonl", return_value=False):
+                    self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+                self.assertEqual(json.loads(seen.read_bytes()), {
+                    plan["idempotency_key"]: json.loads(original[receipt])["marker"],
+                })
+            baseline = snapshot()
+            for target, change in (
+                (receipt, original[receipt][:-1]), (receipt, successor),
+                (latch, json.dumps(raised).encode()),
+                (paths["lifecycle_log"], b'{}\n'), (paths["outcome_stats"], b"{}"),
+                (positions, b"[]"), (seen, b'{"other":{}}'), (log, b'{}\n'), (None, None),
+            ):
+                expected = baseline.copy()
+                hits = []
+
+                def interfere(fd):
+                    sync(fd)
+                    if not hits and stat.S_ISREG(paper_state_storage.os.fstat(fd).st_mode):
+                        hits.append(stage)
+                        if target is None:
+                            bot.HEALTH["falcon_paper_persistence_reconciliation_required"] = True
+                        else:
+                            target.write_bytes(change)
+                            expected[target] = change
+
+                with self.subTest(stage=stage, target=target), mock.patch.dict(bot.HEALTH), \
+                        mock.patch.object(paper_state_storage.os, "fsync", interfere):
+                    self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+                    self.assertEqual(hits, [stage])
+                    self.assertEqual(expected, snapshot())
+                for path in baseline:
+                    if path.read_bytes() != baseline[path]:
+                        path.write_bytes(baseline[path])
+        for _ in range(2):
+            self.assertTrue(paper_executor.recover_falcon_epoch_opening(ctx))
+        self.assertEqual(json.loads(log.read_bytes()), json.loads(original[receipt])["opening"])
+        self.assertEqual(original[positions], positions.read_bytes())
+        self.assertFalse(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
+
+    @staticmethod
+    def _advanced_opening_receipt(ctx):
+        import hashlib
+
+        doc = paper_executor._read_receipt(ctx)
+        doc["status"] = "ATTEMPTED"
+        doc["sha256"] = hashlib.sha256(paper_executor._entry_bytes(doc)).hexdigest()
+        return paper_executor._entry_bytes(doc)
+
+    def test_epoch_recovery_rejects_transient_journal_or_superseded_receipt(self):
+        ctx, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(ctx)
+        with mock.patch.object(paper_executor, "_append_jsonl", return_value=False):
+            result = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
+        self.assertEqual(result["payload"]["status"], "FALCON_PAPER_EPOCH_ENTRY_AUDIT_LOG_FAILED")
+        receipt = ctx.epoch_dir / "paper_opening_receipt.json"
+        log = paths["paper_log"]
+        successor = self._advanced_opening_receipt(ctx)
+
+        def snapshot():
+            return {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()}
+
+        # A transient prefix used to stage the journal can differ even if
+        # the live file has already returned to its validated bytes at fsync.
+        read = paper_state_storage.read_paper_text
+        displaced = []
+
+        def staged_read(path, **kwargs):
+            if path == log:
+                displaced.append(path)
+                return '{}\n'
+            return read(path, **kwargs)
+
+        before = snapshot()
+        with self.subTest("staged"), mock.patch.object(paper_state_storage, "read_paper_text", staged_read):
+            self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+            self.assertEqual(displaced, [log])
+            self.assertEqual(before, snapshot())
+
+        log.write_bytes(before[log])
+        append = paper_executor._append_jsonl
+
+        def change_after_publish(*args, **kwargs):
+            ok = append(*args, **kwargs)
+            receipt.write_bytes(successor)
+            return ok
+
+        with mock.patch.object(paper_executor, "_append_jsonl", change_after_publish):
+            self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+        self.assertEqual(receipt.read_bytes(), successor)
+        self.assertEqual(json.loads(log.read_bytes()), json.loads(before[receipt])["opening"])
+
+    def test_epoch_recovery_cannot_complete_contradictory_rehashed_receipt(self):
+        ctx, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(ctx)
+        with mock.patch.object(paper_executor, "_append_jsonl", return_value=False):
+            result = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
+        self.assertEqual(result["payload"]["status"], "FALCON_PAPER_EPOCH_ENTRY_AUDIT_LOG_FAILED")
+        receipt = ctx.epoch_dir / "paper_opening_receipt.json"
+        positions = paths["paper_positions"]
+        valid_receipt, valid_rows = receipt.read_bytes(), positions.read_bytes()
+        doc = paper_executor._read_receipt(ctx)
+        self.assertEqual(doc["status"], "PENDING")
+        doc["event"]["execution_decision"]["reconciliation_required"] = True
+        digest = paper_executor.epoch_projection_digest(doc["signal"], doc["event"])
+        doc["projection"] = digest
+        doc["opening"]["result"]["position"]["epoch_projection_sha256"] = digest
+        doc["event_sha256"] = paper_executor.EpochAdmissionEvidence.capture(
+            [], [], doc["event"], None
+        ).event_sha256
+        row, = json.loads(valid_rows)
+        row["epoch_projection_sha256"] = digest
+        positions.write_bytes(paper_executor._entry_bytes([row]))
+        paper_executor._save_receipt(ctx, doc)
+        self.assertEqual(paper_executor._read_receipt(ctx), doc)
+        before = {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()}
+        with self.assertRaisesRegex(ValueError, "EPOCH_RECEIPT_MISMATCH"):
+            paper_executor._bound_receipt(ctx, [row])
+        self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+        self.assertEqual(before, {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()})
+
+        # Positive control: identical interruption with the original evidence.
+        positions.write_bytes(valid_rows)
+        receipt.write_bytes(valid_receipt)
+        self.assertTrue(paper_executor.recover_falcon_epoch_opening(ctx))
+        self.assertTrue(paper_executor.recover_falcon_epoch_opening(ctx))
+        self.assertEqual(json.loads(paths["paper_log"].read_bytes()), json.loads(valid_receipt)["opening"])
+
+    def test_epoch_recovery_requires_intact_pending_receipt_and_prefix(self):
+        ctx, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(ctx)
+        with mock.patch.object(paper_executor, "_append_jsonl", return_value=False):
+            result = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
+        self.assertEqual(result["payload"]["status"], "FALCON_PAPER_EPOCH_ENTRY_AUDIT_LOG_FAILED")
+        receipt = ctx.epoch_dir / "paper_opening_receipt.json"
+        valid = receipt.read_bytes()
+        log = paths["paper_log"]
+        for path, damaged in ((receipt, valid[:-1]), (receipt, b'{"status":"VERIFIED",' + valid[1:]),
+                              (log, b'{"event":'), (log, b'{}\n')):
+            with self.subTest(file=path.name):
+                prior = path.read_bytes()
+                path.write_bytes(damaged)
+                before = {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()}
+                self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+                self.assertEqual(before, {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()})
+                path.write_bytes(prior)
+        self.assertTrue(paper_executor.recover_falcon_epoch_opening(ctx))
+        rows = json.loads(paths["paper_positions"].read_bytes())
+        self.assertEqual(json.loads(log.read_bytes()), json.loads(valid)["opening"])
+        pending = paper_executor.epoch_pending_projection(ctx, rows)
+        self.assertEqual(pending[0], "PENDING")
+        with self.assertRaises(ValueError):
+            paper_executor.epoch_pending_projection(ctx, rows, finish="ACKNOWLEDGED", expected=pending)
+        attempted = paper_executor.epoch_pending_projection(ctx, rows, finish="ATTEMPTED", expected=pending)
+        ack = paper_executor.epoch_pending_projection(ctx, rows, finish="ACKNOWLEDGED", expected=attempted)
+        self.assertEqual(ack, ("ACKNOWLEDGED", *pending[1:3], json.loads(receipt.read_bytes())["sha256"]))
+        self.assertEqual(len({pending[-1], attempted[-1], ack[-1]}), 3)
+        acknowledged = receipt.read_bytes()
+        successor = paper_executor._read_receipt(ctx)
+        successor["before"] = "a" * 64
+        paper_executor._save_receipt(ctx, successor)
+        replaced = receipt.read_bytes()
+        for finish in ("VERIFIED", "CONFLICT"):
+            with self.assertRaises(paper_executor.EpochProjectionConflict):
+                paper_executor.epoch_pending_projection(ctx, rows, finish=finish, expected=ack)
+            self.assertEqual(receipt.read_bytes(), replaced)
+        receipt.write_bytes(acknowledged)
+        self.assertFalse(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
+        for stale in (None, pending, ("ACKNOWLEDGED", {}, ack[2])):
+            with self.assertRaises(paper_executor.EpochProjectionConflict):
+                paper_executor.epoch_pending_projection(ctx, rows, finish="VERIFIED", expected=stale)
+        with self.assertRaises(ValueError):
+            paper_executor.epoch_pending_projection(ctx, rows, finish="ACKNOWLEDGED", expected=ack)
+        self.assertEqual(paper_executor.epoch_pending_projection(ctx, rows), ack)
+        digest = paper_executor.epoch_pending_projection(ctx, rows, finish="VERIFIED", expected=ack)
+        verified = receipt.read_bytes()
+        self.assertEqual(json.loads(verified)["sha256"], digest)
+        confirm = paper_executor.confirm_epoch_projection
+        confirm(ctx, rows, digest, pair_unchanged=True)
+        with self.assertRaises(paper_executor.EpochProjectionConflict):
+            confirm(ctx, rows, "stale", pair_unchanged=False)
+        for ambiguous in (0, 1, None):
+            with self.assertRaises(ValueError):
+                confirm(ctx, rows, digest, pair_unchanged=ambiguous)
+        with self.assertRaisesRegex(ValueError, "LEDGER_CHANGED"):
+            confirm(ctx, [], digest, pair_unchanged=False)
+        seen = paths["paper_seen"]
+        saved = seen.read_bytes()
+        seen.write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, "SEEN_MISMATCH"):
+            confirm(ctx, rows, digest, pair_unchanged=False)
+        seen.write_bytes(saved)
+        self.assertEqual(receipt.read_bytes(), verified)
+        with self.assertRaises(paper_executor.EpochProjectionConflict):
+            paper_executor.epoch_pending_projection(ctx, rows, finish="CONFLICT", expected=ack)
+        log.write_bytes(b"")
+        self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+        self.assertEqual(log.read_bytes(), b"")
+
+    def test_epoch_receipt_without_prefix_cannot_certify_or_replace_history(self):
+        import hashlib
+
+        ctx, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(ctx)
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+        _EPOCH_FIXTURE["confirm_synthetic_projection"](ctx, pair)
+        receipt = ctx.epoch_dir / "paper_opening_receipt.json"
+        doc = json.loads(receipt.read_bytes())
+        self.assertEqual(doc.pop("version"), "FALCON_PAPER_OPENING_V2")
+        doc.pop("sha256")
+        count = doc.pop("event_count")
+        digest = doc.pop("event_sha256")
+        self.assertEqual(count, 1)
+        self.assertEqual(digest, hashlib.sha256(paper_executor._entry_bytes([pair[1]])).hexdigest())
+        for extra in (
+            dict(version="FALCON_PAPER_OPENING_V1"),
+            dict(version="FALCON_PAPER_OPENING_V2"),
+            dict(version="FALCON_PAPER_OPENING_V2", event_count=True, event_sha256=digest),
+            dict(version="FALCON_PAPER_OPENING_V2", event_count=count, event_sha256=digest[:-1]),
+        ):
+            with self.subTest(fields=tuple(extra)):
+                body = dict(doc, **extra)
+                body["sha256"] = hashlib.sha256(paper_executor._entry_bytes(body)).hexdigest()
+                receipt.write_bytes(paper_executor._entry_bytes(body))
+                before = {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()}
+                self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+                health = paper_executor.paper_integrated_health()
+                self.assertFalse(health["falcon_paper_epoch_admission_ready"])
+                self.assertFalse(health["falcon_paper_epoch_runtime_integration_ready"])
+                self.assertEqual(health["falcon_paper_epoch_admission_status"],
+                                 "FALCON_PAPER_EPOCH_OPENING_UNCONFIRMED")
+                self.assertEqual(len(paper_executor.get_falcon_paper_epoch_management_state()["positions"]), 1)
+                self.assertEqual(before, {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()})
+
+    def test_epoch_damaged_opening_never_makes_aggregate_snapshot_ready(self):
+        self._initialize_state()
+        ctx, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(ctx)
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+        _EPOCH_FIXTURE["confirm_synthetic_projection"](ctx, pair)
+        log = paths["paper_log"]
+        intact = log.read_bytes()
+        invalid = json.loads(intact)
+        invalid["result"]["position"]["requested_qty"] *= 2
+        for label, content in (("missing-event", b""), ("truncated", intact[:-1]),
+                               ("different-fill", paper_executor._entry_bytes(invalid) + b"\n")):
+            log.write_bytes(content)
+            before = {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()}
+            for http in (False, True):
+                with self.subTest(case=label, http=http):
+                    health = paper_executor.paper_integrated_health(for_http=http)
+                    opened = paper_executor.get_paper_integrated_open_positions(for_http=http)
+                    self.assertFalse(health["falcon_paper_epoch_admission_ready"])
+                    self.assertEqual((health["ok"], health["admission_ready"], opened["ok"]),
+                                     (False, False, False))
+                    self.assertIsNone(health["open_positions"])
+                    self.assertIsNone(opened["positions"])
+                    self.assertEqual(opened["status"], health["state_files_status"])
+                    self.assertIn("ENTRY_LOG_INVALID", health["falcon_paper_epoch_admission_status"])
+            self.assertEqual(before, {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()})
+
+    def test_epoch_log_uses_strict_json_and_lf_for_both_readers(self):
+        ctx, paths = self._ready_epoch()
+        log = paths["paper_log"]
+        row = dict(event="DENIED", bot="FALCON", mode="PAPER", paper_epoch_id=ctx.epoch_id)
+        plain = paper_executor._entry_bytes(row)
+        special = dict(row, detail="a\u2028b\u0085c")
+        for label, raw, expected in (
+            ("valid", plain + b"\n", [row]),
+            ("unicode", paper_executor._entry_bytes(special) + b"\n", [special]),
+            ("incomplete", plain, None),
+            ("duplicate", b'{"mode":"LIVE",' + plain[1:] + b"\n", None),
+            ("nested", b'{"info":{"a":0,"\\u0061":1},' + plain[1:] + b"\n", None),
+            ("nonfinite", b'{"value":1e999,' + plain[1:] + b"\n", None),
+        ):
+            log.write_bytes(raw)
+            for http in (False, True):
+                with self.subTest(case=label, http=http):
+                    result = paper_executor.read_paper_integrated_log(for_http=http)
+                    self.assertIs(result["ok"], expected is not None)
+                    self.assertEqual(result["items"], expected)
+                    if expected is None:
+                        self.assertIsNone(result["count"])
+                        self.assertEqual(result["status"], "FALCON_PAPER_EPOCH_LOG_INVALID")
+                    self.assertEqual(log.read_bytes(), raw)
+
+    def test_epoch_aggregate_never_grants_admission_on_unconfirmed_runtime(self):
+        self._initialize_state()
+        ctx, _ = self._ready_epoch()
+        plan, pair = self._opening_proposal(ctx)
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+        heartbeat = sys.modules["main"].LOADED_BOTS["FALCON"].HEALTH
+
+        def blocked(case, reason):
+            for http in (False, True):
+                with self.subTest(case=case, http=http):
+                    report = paper_executor.paper_integrated_health(for_http=http)
+                    self.assertTrue(report["state_files_valid"])
+                    self.assertFalse(report["falcon_paper_epoch_runtime_integration_ready"])
+                    self.assertEqual(report["falcon_paper_epoch_runtime_integration_status"], reason)
+                    self.assertFalse(report["falcon_paper_epoch_admission_ready"])
+                    self.assertEqual(report["falcon_paper_epoch_admission_status"], reason)
+                    opened = paper_executor.get_paper_integrated_open_positions(for_http=http)
+                    self.assertTrue(opened["ok"])
+                    self.assertEqual(opened["count"], 1)
+                    self.assertEqual(opened["positions"][0]["trade_id"], pair[0]["paper_executor_trade_id"])
+                    self.assertEqual((report["ok"], report["admission_ready"], report["admission_status"]),
+                                     (False, False, reason))
+
+        blocked("pending", "FALCON_PAPER_EPOCH_REDIS_PROJECTION_PENDING")
+        _EPOCH_FIXTURE["confirm_synthetic_projection"](ctx, pair)
+        with mock.patch.dict(heartbeat, falcon_paper_epoch_manager_ready=False):
+            blocked("cold", "FALCON_PAPER_EPOCH_MANAGER_NOT_READY")
+        with mock.patch.dict(heartbeat, falcon_paper_epoch_manager_cycle_completed_monotonic=time.monotonic() - 120.0):
+            blocked("stale", "FALCON_PAPER_EPOCH_MANAGER_STALE")
+        with mock.patch.object(paper_executor.RUNTIME_DRAIN, "is_draining", return_value=True):
+            blocked("drain", "ENTRY_BLOCKED_RUNTIME_DRAIN")
+        with mock.patch.object(paper_executor, "PAPER_EXECUTION_ENABLED", False):
+            blocked("disabled", "PAPER_EXECUTOR_DISABLED")
+        for http in (False, True):
+            report = paper_executor.paper_integrated_health(for_http=http)
+            self.assertTrue(report["ok"] and report["admission_ready"])
+            self.assertTrue(report["falcon_paper_epoch_runtime_integration_ready"])
+
+    def test_epoch_health_rechecks_runtime_after_opening_proof(self):
+        from runtime_drain_v1 import RuntimeDrainState
+
+        self._initialize_state()
+        ctx, _ = self._ready_epoch()
+        heartbeat = sys.modules["main"].LOADED_BOTS["FALCON"].HEALTH
+        check = paper_executor._opening_status
+        for opened in (False, True):
+            if opened:
+                plan, pair = self._opening_proposal(ctx)
+                result = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
+                self.assertTrue(result["ok"])
+                _EPOCH_FIXTURE["confirm_synthetic_projection"](ctx, pair)
+
+            for http in (False, True):
+                self.assertTrue(paper_executor.paper_integrated_health(for_http=http)["ok"])
+                for reason in ("ENTRY_BLOCKED_RUNTIME_DRAIN", "FALCON_PAPER_EPOCH_MANAGER_STALE"):
+                    with self.subTest(opened=opened, http=http, reason=reason), mock.patch.dict(heartbeat):
+                        drain = RuntimeDrainState()
+
+                        def finish(*args):
+                            error = check(*args)
+                            if reason == "ENTRY_BLOCKED_RUNTIME_DRAIN":
+                                drain.begin_draining()
+                            else:
+                                heartbeat["falcon_paper_epoch_manager_cycle_completed_monotonic"] = time.monotonic() - 120
+                            return error
+
+                        with mock.patch.object(paper_executor, "RUNTIME_DRAIN", drain), mock.patch.object(
+                            paper_executor, "_opening_status", side_effect=finish
+                        ) as proof:
+                            report = paper_executor.paper_integrated_health(for_http=http)
+                        self.assertTrue(proof.called)
+                        self.assertEqual(report["open_positions"], int(opened))
+                        self.assertFalse(report["ok"])
+                        self.assertFalse(report["admission_ready"])
+                        self.assertEqual(report["admission_status"], reason)
+                        self.assertFalse(report["falcon_paper_epoch_runtime_integration_ready"])
+                        self.assertEqual(report["falcon_paper_epoch_runtime_integration_status"], reason)
+                        if reason == "FALCON_PAPER_EPOCH_MANAGER_STALE":
+                            self.assertFalse(report["falcon_paper_epoch_manager_ready"])
+                        if opened or drain.is_draining():
+                            self.assertFalse(report["falcon_paper_epoch_admission_ready"])
+
+    def test_epoch_receipt_conflict_blocks_aggregate_and_epoch_health(self):
+        self._initialize_state()
+        ctx, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(ctx)
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+        _EPOCH_FIXTURE["confirm_synthetic_projection"](ctx, pair)
+        receipt = paper_executor._read_receipt(ctx)
+        for http in (False, True):
+            with self.subTest(http=http):
+                paper_executor._save_receipt(ctx, receipt)
+                ok = paper_executor.paper_integrated_health(for_http=http)
+                self.assertTrue(ok["ok"] and ok["admission_ready"])
+                self.assertTrue(ok["falcon_paper_epoch_admission_ready"])
+                altered = json.loads(json.dumps(receipt))
+                altered["opening"]["result"]["real_execution_enabled"] = True
+                paper_executor._save_receipt(ctx, altered)
+                failed = paper_executor.paper_integrated_health(for_http=http)
+                self.assertTrue(failed["falcon_reconciliation_required"])
+                self.assertFalse(failed["falcon_paper_epoch_admission_ready"])
+                self.assertEqual(failed["admission_status"], "FALCON_PAPER_EPOCH_OPENING_UNCONFIRMED")
+                self.assertEqual((failed["ok"], failed["admission_ready"]), (False, False))
+
+    def test_epoch_log_prefix_is_bound_after_opening_including_valid_denials(self):
+        self._initialize_state()
+        ctx, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(ctx)
+        rejected = paper_executor.execute_paper_from_engine(dict(plan, requested_qty=0))
+        self.assertEqual(rejected["payload"]["status"], "PAPER_INVALID_PLAN")
+        log = paths["paper_log"]
+        prefix = log.read_bytes()
+        self.assertTrue(prefix.endswith(b"\n"))
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+        pending = paper_executor._read_receipt(ctx)
+        _EPOCH_FIXTURE["confirm_synthetic_projection"](ctx, pair)
+        verified = paper_executor._read_receipt(ctx)
+        rows = json.loads(paths["paper_positions"].read_bytes())
+        opening = log.read_bytes()[len(prefix):]
+        duplicate = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
+        self.assertEqual(duplicate["payload"]["status"], "PAPER_DUPLICATE_BLOCKED")
+        self.assertTrue(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
+        self.assertTrue(paper_executor.recover_falcon_epoch_opening(ctx))
+        for receipt in (pending, verified):
+            paper_executor._save_receipt(ctx, receipt)
+            for case, raw in (("lost", opening), ("moved", opening + prefix),
+                              ("rewritten", b" " + prefix + opening), ("copied", prefix * 2 + opening)):
+                with self.subTest(status=receipt["status"], case=case):
+                    log.write_bytes(raw)
+                    before = {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()}
+                    self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+                    for http in (False, True):
+                        health = paper_executor.paper_integrated_health(for_http=http)
+                        self.assertFalse(health["falcon_paper_epoch_admission_ready"])
+                        self.assertTrue(health["falcon_reconciliation_required"])
+                    with self.assertRaises(ValueError):
+                        paper_executor.falcon_paper_epoch_report_snapshot(ctx.epoch_id)
+                    managed = paper_executor.get_falcon_paper_epoch_management_state()
+                    self.assertTrue(managed["falcon_paper_epoch_management_only"])
+                    self.assertEqual(managed["positions"], rows)
+                    self.assertEqual(before, {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()})
+
+    def test_epoch_log_prefix_must_follow_ledger_order_even_with_matching_digest(self):
+        import hashlib
+
+        ctx, paths = self._ready_epoch()
+        bot = sys.modules["main"].LOADED_BOTS["FALCON"]
+        history = []
+        for symbol in ("BTCUSDT", "ETHUSDT"):
+            plan, pair = self._opening_proposal(ctx, symbol=symbol)
+            rows = json.loads(paths["paper_positions"].read_bytes())
+            pending, version = paper_executor.epoch_projection_version(ctx, rows)
+            self.assertIsNone(pending)
+            sample = paper_executor.EpochAdmissionEvidence.capture(rows, history, pair[1], version)
+            with mock.patch.object(bot, "_falcon_epoch_entry_evidence", return_value=sample):
+                self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+            _EPOCH_FIXTURE["confirm_synthetic_projection"](ctx, pair)
+            history.append(pair[1])
+        log = paths["paper_log"]
+        first, second = log.read_bytes().splitlines(keepends=True)
+        self.assertTrue(paper_executor.recover_falcon_epoch_opening(ctx))
+        log.write_bytes(second + first)
+        receipt = paper_executor._read_receipt(ctx)
+        receipt["log_before"] = hashlib.sha256(b"").hexdigest()
+        paper_executor._save_receipt(ctx, receipt)
+        before = {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()}
+        self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+        health = paper_executor.paper_integrated_health()
+        self.assertEqual(health["falcon_paper_epoch_admission_status"],
+                         "FALCON_PAPER_EPOCH_OPENING_RECORD_CONFLICT")
+        self.assertTrue(paper_executor.get_falcon_paper_epoch_management_state()[
+            "falcon_paper_epoch_management_only"])
+        self.assertEqual(before, {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()})
+
+    def test_epoch_log_prefix_cannot_downgrade_when_projection_proof_is_lost(self):
+        ctx, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(ctx)
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+        _EPOCH_FIXTURE["confirm_synthetic_projection"](ctx, pair)
+        self.assertTrue(paper_executor.recover_falcon_epoch_opening(ctx))
+        rows = json.loads(paths["paper_positions"].read_bytes())
+        opening = json.loads(paths["paper_log"].read_bytes())
+        http_state = paper_executor.get_falcon_paper_epoch_state(for_http=True)
+        self.assertTrue(http_state.get("outcome_confirmed"), http_state.get("status"))
+        digest = rows[0].pop("epoch_projection_sha256")
+        self.assertEqual(opening["result"]["position"].pop("epoch_projection_sha256"), digest)
+        paths["paper_positions"].write_bytes(paper_executor._entry_bytes(rows))
+        paths["paper_log"].write_bytes(paper_executor._entry_bytes(opening) + b"\n")
+        receipt = ctx.epoch_dir / "paper_opening_receipt.json"
+        receipt.rename(ctx.epoch_dir / "lost-receipt.offline")
+        http_state = paper_executor.get_falcon_paper_epoch_state(for_http=True)
+        self.assertTrue(http_state.get("ok"))
+        self.assertEqual(http_state["open_positions"], rows)
+        self.assertIs(http_state.get("outcome_confirmed"), False)
+        self.assertIsNone(http_state.get("pending_outcome"))
+        health = paper_executor.paper_integrated_health(for_http=True)
+        self.assertIsNone(health["falcon_paper_epoch_pending_outcome"])
+        self.assertEqual(health["falcon_paper_epoch_open_positions"], 1)
+        before = {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()}
+        with self.assertRaises(ValueError):
+            paper_executor.falcon_paper_epoch_report_snapshot(ctx.epoch_id)
+        self.assertIsNotNone(paper_executor.epoch_snapshot_error(ctx, rows))
+        self.assertTrue(paper_executor.get_falcon_paper_epoch_management_state()[
+            "falcon_paper_epoch_management_only"])
+        self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+        for http in (False, True):
+            state = paper_executor.paper_integrated_health(for_http=http)
+            self.assertFalse(state["falcon_paper_epoch_admission_ready"])
+            self.assertTrue(state["falcon_reconciliation_required"])
+        self.assertEqual(before, {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()})
+
+    def test_epoch_receipt_mismatch_blocks_reports_and_writes_without_losing_protection(self):
+        self._initialize_state()
+        ctx, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(ctx)
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+        _EPOCH_FIXTURE["confirm_synthetic_projection"](ctx, pair)
+        rows = json.loads(paths["paper_positions"].read_bytes())
+        self.assertEqual(paper_executor.falcon_paper_epoch_report_snapshot(ctx.epoch_id)[0], rows)
+        self.assertIsNone(paper_executor.epoch_snapshot_error(ctx, rows))
+        good = paper_executor._read_receipt(ctx)
+        # A negative acknowledgement in Redis alone does not contradict the
+        # local execution, but can never authorize another opening.
+        paper_executor._save_receipt(ctx, dict(good, status="CONFLICT"))
+        self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+        self.assertIsNone(paper_executor.epoch_snapshot_error(ctx, rows))
+        self.assertFalse(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
+        for field in ("opening", "marker", "signal", "event", "projection"):
+            with self.subTest(field=field):
+                broken = json.loads(json.dumps(good))
+                if field == "opening":
+                    broken[field]["result"]["real_execution_enabled"] = True
+                elif field == "marker":
+                    broken[field]["symbol"] = "ETHUSDT"
+                elif field == "projection":
+                    broken[field] = "a" * 64
+                else:
+                    broken[field]["paper_executor_trade_id"] = "different"
+                paper_executor._save_receipt(ctx, broken)
+                before = {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()}
+                self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+                with self.assertRaises(ValueError):
+                    paper_executor.falcon_paper_epoch_report_snapshot(ctx.epoch_id)
+                self.assertIsNotNone(paper_executor.epoch_snapshot_error(ctx, rows))
+                managed = paper_executor.get_falcon_paper_epoch_management_state()
+                self.assertTrue(managed["falcon_paper_epoch_management_only"])
+                self.assertEqual(managed["positions"], rows)
+                self.assertFalse(managed["falcon_paper_epoch_admission_ready"])
+                self.assertEqual(before, {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()})
+
+    def test_epoch_refusal_log_cannot_hide_opening_or_execution(self):
+        self._initialize_state()
+        ctx, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(ctx)
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+        _EPOCH_FIXTURE["confirm_synthetic_projection"](ctx, pair)
+        log = paths["paper_log"]
+        original = log.read_bytes()
+        duplicate = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
+        self.assertEqual(duplicate["payload"]["status"], "PAPER_DUPLICATE_BLOCKED")
+        denied = json.loads(log.read_bytes()[len(original):])
+        rows = json.loads(paths["paper_positions"].read_bytes())
+        self.assertTrue(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
+        for field, altered in (("idempotency_key", "another"), ("trade_id", "other"),
+                               ("previous_seen_at", "wrong")):
+            with self.subTest(field=field):
+                changed = dict(denied, payload={**denied["payload"], field: altered})
+                raw = original + paper_executor._entry_bytes(changed) + b"\n"
+                log.write_bytes(raw)
+                self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+                self.assertFalse(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
+                self.assertEqual(log.read_bytes(), raw)
+        for case, event in (
+            ("renamed", dict(json.loads(original), event="PAPER_INVALID_PLAN")),
+            ("foreign", dict(denied, event="PAPER_TRADE_CLOSED")),
+            ("accepted", dict(denied, payload=dict(denied["payload"], ok=True))),
+            ("called", dict(denied, payload=dict(denied["payload"], exchange_executor_called=True))),
+            ("contradiction", dict(denied, payload=dict(denied["payload"], status="PAPER_OPENED"))),
+            ("position", dict(denied, payload=dict(denied["payload"], position=rows[0]))),
+        ):
+            with self.subTest(case=case):
+                log.write_bytes(original + paper_executor._entry_bytes(event) + b"\n")
+                before = {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()}
+                self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+                for http in (False, True):
+                    health = paper_executor.paper_integrated_health(for_http=http)
+                    self.assertFalse(health["falcon_paper_epoch_admission_ready"])
+                    self.assertTrue(health["falcon_reconciliation_required"])
+                    self.assertIsNone(paper_executor.read_paper_integrated_log(for_http=http)["items"])
+                managed = paper_executor.get_falcon_paper_epoch_management_state()
+                self.assertTrue(managed["falcon_paper_epoch_management_only"])
+                self.assertEqual(managed["positions"], rows)
+                self.assertEqual(before, {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()})
+
+    def test_epoch_proof_shape_required_for_health_and_recovery(self):
+        self._initialize_state()
+        ctx, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(ctx)
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+        rows = json.loads(paths["paper_positions"].read_bytes())
+        good = paper_executor._read_receipt(ctx)
+        for status in ("PENDING", "VERIFIED"):
+            for field, bad in (("before", None), ("log_before", None), ("before", True),
+                               ("log_before", "z" * 64), ("real_execution_enabled", True)):
+                with self.subTest(status=status, field=field, bad=bad):
+                    doc = dict(good, status=status)
+                    if bad is None:
+                        del doc[field]
+                    else:
+                        doc[field] = bad
+                    paper_executor._save_receipt(ctx, doc)
+                    before = {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()}
+                    self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+                    with self.assertRaises(ValueError):
+                        paper_executor.epoch_projection_version(ctx, rows)
+                    for http in (False, True):
+                        health = paper_executor.paper_integrated_health(for_http=http)
+                        self.assertFalse(health["falcon_paper_epoch_admission_ready"])
+                        self.assertTrue(health["falcon_reconciliation_required"])
+                    managed = paper_executor.get_falcon_paper_epoch_management_state()
+                    self.assertEqual(managed["positions"], rows)
+                    self.assertFalse(managed["falcon_paper_epoch_admission_ready"])
+                    self.assertEqual(before, {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()})
+
+    def test_epoch_latch_ambiguous_clear_preserves_only_bound_protection(self):
+        self._initialize_state()
+        ctx, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(ctx)
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+        rows = json.loads(paths["paper_positions"].read_bytes())
+        latch = dict(self._epoch_latch_payload(ctx), reason="FALCON_EPOCH_SIGNAL_HISTORY_WRITE_FAILED")
+        paths["reconciliation_latch"].write_text(json.dumps(latch), encoding="utf-8")
+        managed = paper_executor.get_falcon_paper_epoch_management_state()
+        self.assertTrue(managed["ok"] and managed["falcon_paper_epoch_management_only"])
+        self.assertFalse(managed["falcon_paper_epoch_admission_ready"])
+        self.assertEqual(managed["positions"], rows)
+        self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+        latch["source_commit"] = "0" * 40
+        paths["reconciliation_latch"].write_text(json.dumps(latch), encoding="utf-8")
+        self.assertFalse(paper_executor.get_falcon_paper_epoch_management_state()["ok"])
+
+    def test_epoch_latch_clear_cannot_contain_failure_fields(self):
+        ctx, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(ctx)
+        for field in ("reason", "created_at", "signal_identity_receipt"):
+            with self.subTest(field=field):
+                latch = self._epoch_latch_payload(ctx)
+                latch[field] = "unconfirmed"
+                paths["reconciliation_latch"].write_text(json.dumps(latch), encoding="utf-8")
+                before = {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()}
+                self.assertFalse(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
+                result = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
+                self.assertFalse(result["ok"])
+                self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+                self.assertEqual(before, {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()})
+
+    def test_epoch_opening_evidence_cannot_contradict_the_fill(self):
+        ctx, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(ctx)
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+        _EPOCH_FIXTURE["confirm_synthetic_projection"](ctx, pair)
+        rows = json.loads(paths["paper_positions"].read_bytes())
+        log = paths["paper_log"]
+        receipt = ctx.epoch_dir / "paper_opening_receipt.json"
+        intact = {p: p.read_bytes() for p in (receipt, log)}
+        for source in (receipt, log):
+            for defect in ("quantity", "time", "outcome", "mode", "trade", "stop"):
+                with self.subTest(source=source.name, defect=defect):
+                    for p, original in intact.items():
+                        p.write_bytes(original)
+                    doc = json.loads(intact[source])
+                    event = doc["opening"] if source == receipt else doc
+                    result = event["result"]
+                    opened = result["position"]
+                    if defect == "quantity":
+                        opened["requested_qty"] *= 2
+                    elif defect == "time":
+                        event["epoch"] += 1
+                    elif defect == "outcome":
+                        opened["outcome_evaluated"] = True
+                    elif defect == "mode":
+                        result["real_execution_enabled"] = True
+                    elif defect == "trade":
+                        result["trade_id"] = "other"
+                    else:
+                        opened["simulated_disaster_stop"]["quantity"] *= 2
+                    if source == receipt:
+                        del doc["sha256"]
+                        paper_executor._save_receipt(ctx, doc)
+                    else:
+                        log.write_bytes(paper_executor._entry_bytes(doc) + b"\n")
+                    before = {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()}
+                    health = paper_executor.paper_integrated_health()
+                    self.assertFalse(health["falcon_paper_epoch_admission_ready"])
+                    self.assertFalse(health["falcon_paper_epoch_runtime_integration_ready"])
+                    self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+                    if source == receipt:
+                        self.assertTrue(health["falcon_reconciliation_required"])
+                        self.assertEqual(paper_executor.get_falcon_paper_epoch_management_state()["positions"], rows)
+                        with self.assertRaises(ValueError):
+                            paper_executor.epoch_projection_version(ctx, rows)
+                    elif defect in ("time", "outcome", "mode"):
+                        self.assertTrue(health["falcon_reconciliation_required"])
+                        managed = paper_executor.get_falcon_paper_epoch_management_state()
+                        self.assertTrue(managed["ok"] and managed["falcon_paper_epoch_management_only"])
+                        self.assertEqual(managed["positions"], rows)
+                    else:
+                        self.assertFalse(paper_executor.get_falcon_paper_epoch_management_state()["ok"])
+                    self.assertEqual(before, {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()})
+
     def test_epoch_rejects_changed_admission_fields_in_opening_history(self):
         context, paths = self._ready_epoch()
-        plan = self._epoch_plan(context)
-        self.assertTrue(paper_executor.execute_paper_from_engine(plan)["ok"])
+        plan, pair = self._opening_proposal(context)
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+        _EPOCH_FIXTURE["confirm_synthetic_projection"](context, pair)
         position, = json.loads(paths["paper_positions"].read_bytes())
         for field, value in (("ny_date", "2026-12-07"), ("setup", "FALCON30"),
                              ("opened_epoch", 1), ("risk_pct", True)):
@@ -1396,10 +2381,11 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
 
     def test_epoch_direct_executor_respects_symbol_limits_after_idempotency_check(self):
         context, paths = self._ready_epoch()
-        long = self._epoch_plan(context)
+        long, pair = self._opening_proposal(context)
         short = self._epoch_plan(context, short=True)
         self.assertNotEqual(short["idempotency_key"], long["idempotency_key"])
-        self.assertTrue(paper_executor.execute_paper_from_engine(long)["ok"])
+        self.assertTrue(paper_executor.execute_paper_from_engine(long, _epoch_projection=pair)["ok"])
+        _EPOCH_FIXTURE["confirm_synthetic_projection"](context, pair)
         self.assertEqual(paper_executor.execute_paper_from_engine(long)["payload"]["status"],
                          "PAPER_DUPLICATE_BLOCKED")
         before = {name: path.read_bytes() for name, path in paths.items()}
@@ -1407,6 +2393,493 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         self.assertFalse(denial["ok"])
         self.assertEqual(denial["payload"]["status"], "FALCON_POSITION_ALREADY_OPEN")
         self.assertEqual(before, {name: path.read_bytes() for name, path in paths.items()})
+
+    def test_epoch_direct_plan_must_be_current_on_both_sides_of_lock_wait(self):
+        context, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(context)
+        pristine = {k: path.read_bytes() for k, path in paths.items()}
+        first_ns = self.entry_clock.time_ns.return_value
+        lock = paper_executor._PAPER_EXECUTION_LOCK
+        waiting = threading.Event()
+
+        class ObservedLock:
+            def __enter__(self):
+                waiting.set()
+                lock.acquire()
+
+            def __exit__(self, *_):
+                lock.release()
+
+        with (
+            mock.patch.object(paper_executor, "_PAPER_EXECUTION_LOCK", ObservedLock()),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            for boundary in (first_ns + 900_000_000_000, first_ns):
+                waiting.clear()
+                with lock:
+                    self.entry_clock.time_ns.return_value = boundary - 1
+                    job = pool.submit(paper_executor.execute_paper_from_engine, {"plan": plan})
+                    self.assertTrue(waiting.wait(5))
+                    self.assertFalse(job.done())
+                    self.entry_clock.time_ns.return_value = boundary
+                denied = job.result(timeout=5)
+                self.assertEqual(denied["payload"]["status"], "FALCON_PAPER_ENTRY_CANDLE_NOT_CURRENT", boundary)
+                self.assertFalse(denied["ok"] or denied["payload"]["exchange_executor_called"])
+                self.assertEqual(pristine, {k: path.read_bytes() for k, path in paths.items()})
+
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+        _EPOCH_FIXTURE["confirm_synthetic_projection"](context, pair)
+        self.entry_clock.time_ns.return_value += 900_000_000_000
+        self.assertEqual(paper_executor.execute_paper_from_engine(plan)["payload"]["status"],
+                         "PAPER_DUPLICATE_BLOCKED")
+        self.assertTrue(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
+
+    def test_epoch_manager_timeframe_required_for_runtime_and_engine_envelope(self):
+        context, paths = self._ready_epoch()
+        bot = sys.modules["main"].LOADED_BOTS["FALCON"]
+        plan, pair = self._opening_proposal(context)
+        envelope = {"payload": {"plan": plan}}
+        pristine = {k: path.read_bytes() for k, path in paths.items()}
+        for invalid in (None, True, "", "0m", "15M", "1" * 5000 + "m"):
+            with self.subTest(period=str(invalid)[:10]), mock.patch.object(bot, "TIMEFRAME", invalid):
+                health = paper_executor.paper_integrated_health()
+                self.assertFalse(health["falcon_paper_epoch_runtime_integration_ready"])
+                expected = "FALCON_PAPER_EPOCH_MANAGER_TIMEFRAME_INVALID"
+                self.assertEqual(health["falcon_paper_epoch_runtime_integration_status"], expected)
+                attempt = paper_executor.execute_paper_from_engine(envelope)
+                self.assertFalse(attempt["ok"] or attempt["payload"]["exchange_executor_called"])
+                self.assertEqual(attempt["payload"]["status"], expected)
+                self.assertEqual(pristine, {k: path.read_bytes() for k, path in paths.items()})
+        with mock.patch.object(bot, "TIMEFRAME", "1h"):
+            mismatch = paper_executor.execute_paper_from_engine(envelope)
+            self.assertFalse(mismatch["ok"] or mismatch["payload"]["exchange_executor_called"])
+            self.assertEqual(mismatch["payload"]["status"], "FALCON_PAPER_ENTRY_CANDLE_NOT_CURRENT")
+            self.assertEqual(pristine, {k: path.read_bytes() for k, path in paths.items()})
+        self.entry_clock.time_ns.return_value += 900_000_000_000 - 1
+        self.assertTrue(paper_executor.execute_paper_from_engine(envelope, _epoch_projection=pair)["ok"])
+
+    def test_epoch_fill_rejects_quote_sampled_during_preflight(self):
+        context, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(context)
+        before = 1_790_000_000.0
+        filled = before + 5.0
+        guard = paper_executor._paper_persistence_guard
+        with mock.patch.object(paper_executor, "time", wraps=time) as clock:
+            clock.time.return_value = before
+
+            def storage_check():
+                if guard.call_count == 2:
+                    clock.time.return_value = filled
+                return guard.return_value
+
+            with mock.patch.object(guard, "side_effect", storage_check):
+                opened = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
+        self.assertTrue(opened["ok"], opened)
+        # Two preflight checks, two around the receipt, then position, marker and journal.
+        self.assertEqual(guard.call_count, 7)
+        position, = json.loads(paths["paper_positions"].read_bytes())
+        initial = {k: path.read_bytes() for k, path in paths.items()}
+        with (
+            mock.patch.object(paper_lifecycle, "_load_falcon_paper_epoch_context", return_value=(context, None)),
+            mock.patch.object(paper_lifecycle, "PAPER_LIFECYCLE_ENABLED", True),
+            mock.patch.object(paper_lifecycle, "paper_data_mount_verified", return_value=True),
+            mock.patch.object(paper_lifecycle.time, "time_ns", return_value=int(filled + 1) * 10**9),
+        ):
+            result = paper_lifecycle.update_paper_position_price(
+                trade_id=position["trade_id"], price=94., _ticker_ms=int(filled * 1000) - 1,
+                _falcon_manager_cycle=True, _be_trigger_r=1.5,
+            )
+        self.assertEqual(result["status"], "FALCON_PAPER_EPOCH_TICKER_SEQUENCE_INVALID")
+        self.assertFalse(result["ok"])
+        self.assertEqual(initial, {k: path.read_bytes() for k, path in paths.items()})
+        self.assertEqual(position["opened_epoch"], filled)
+        timestamp = paper_executor.datetime.fromtimestamp(filled).strftime("%d/%m/%Y %H:%M:%S")
+        self.assertEqual(position["opened_at"], timestamp)
+        self.assertEqual(position["simulated_fill"]["filled_at"], timestamp)
+        self.assertEqual(position["simulated_disaster_stop"]["armed_at"], timestamp)
+        self.assertTrue(paper_executor.paper_integrated_health()["falcon_paper_epoch_entry_log_ready"])
+
+    def test_epoch_receipt_fsync_preserves_prior_verified_opening(self):
+        import hashlib
+
+        ctx, paths = self._ready_epoch()
+        first, pair = self._opening_proposal(ctx)
+        self.assertTrue(paper_executor.execute_paper_from_engine(first, _epoch_projection=pair)["ok"])
+        _EPOCH_FIXTURE["confirm_synthetic_projection"](ctx, pair)
+        rows = json.loads(paths["paper_positions"].read_bytes())
+        plan, proposal = self._opening_proposal(ctx, symbol="ETHUSDT")
+        bot = sys.modules["main"].LOADED_BOTS["FALCON"]
+        receipt = ctx.epoch_dir / "paper_opening_receipt.json"
+        prior = json.loads(receipt.read_bytes())
+        self.assertEqual(prior["status"], "VERIFIED")
+        sample = paper_executor.EpochAdmissionEvidence.capture(rows, [pair[1]], proposal[1], prior["sha256"])
+        save = paper_executor.write_paper_bytes_atomically
+
+        for case in ("lower-limit", "replaced"):
+            before = {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()}
+            observed = []
+
+            def publish(path, content, *, after_temp_fsync):
+                def interfere():
+                    observed.append(receipt.read_bytes())
+                    if case == "lower-limit":
+                        bot.MAX_OPEN_POSITIONS = 1
+                    else:
+                        successor = json.loads(before[receipt])
+                        successor.pop("sha256")
+                        successor["status"] = "CONFLICT"
+                        encoded = paper_executor._entry_bytes(successor)
+                        successor["sha256"] = hashlib.sha256(encoded).hexdigest()
+                        before[receipt] = paper_executor._entry_bytes(successor)
+                        save(receipt, before[receipt])
+                    after_temp_fsync()
+
+                save(path, content, after_temp_fsync=interfere)
+
+            with self.subTest(case=case), mock.patch.object(bot, "MAX_OPEN_POSITIONS", 10), mock.patch.object(
+                bot, "_falcon_epoch_entry_evidence", return_value=sample
+            ), mock.patch.object(paper_executor, "write_paper_bytes_atomically", publish):
+                original = receipt.read_bytes()
+                denied = paper_executor.execute_paper_from_engine(plan, _epoch_projection=proposal)
+                self.assertEqual(observed, [original])
+                self.assertEqual(denied["payload"]["status"], "FALCON_PAPER_EPOCH_OPENING_NOT_PREPARED")
+                self.assertFalse(denied["ok"] or denied["payload"]["exchange_executor_called"])
+                self.assertEqual(before, {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()})
+
+    def test_epoch_new_opening_respects_each_durable_prefix(self):
+        import stat
+
+        ctx, paths = self._ready_epoch()
+        first, pair = self._opening_proposal(ctx)
+        self.assertTrue(paper_executor.execute_paper_from_engine(first, _epoch_projection=pair)["ok"])
+        _EPOCH_FIXTURE["confirm_synthetic_projection"](ctx, pair)
+        plan, proposal = self._opening_proposal(ctx, symbol="ETHUSDT")
+        bot = sys.modules["main"].LOADED_BOTS["FALCON"]
+        positions, seen, log = (paths[k] for k in ("paper_positions", "paper_seen", "paper_log"))
+        receipt = ctx.epoch_dir / "paper_opening_receipt.json"
+        latch = paths["reconciliation_latch"]
+        files = tuple(ctx.epoch_dir.iterdir())
+
+        def snapshot():
+            return {p: p.read_bytes() for p in files}
+
+        base = snapshot()
+        sample = paper_executor.EpochAdmissionEvidence.capture(
+            json.loads(base[positions]), [pair[1]], proposal[1], json.loads(base[receipt])["sha256"],
+        )
+        sync = paper_state_storage.os.fsync
+        for stage in (receipt, positions, seen, log):
+            targets = (receipt, positions, seen, log, latch, paths["lifecycle_log"], paths["outcome_stats"])
+            if stage in (receipt, positions):
+                targets += (None,)
+            for target in targets:
+                frozen = {}
+
+                def displace(fd):
+                    sync(fd)
+                    if (frozen or not stat.S_ISREG(paper_state_storage.os.fstat(fd).st_mode)
+                            or not any(ctx.epoch_dir.glob("." + stage.name + ".*.tmp"))):
+                        return
+                    if target is None:
+                        bot.MAX_OPEN_POSITIONS = 1
+                    elif target == latch:
+                        target.write_text(json.dumps(dict(json.loads(base[latch]), reconciliation_required=True)),
+                                          encoding="utf-8")
+                    elif target == receipt:
+                        target.write_bytes(self._advanced_opening_receipt(ctx))
+                    else:
+                        target.write_bytes(b"{}" if target != positions else b"[]")
+                    frozen.update(snapshot())
+
+                with self.subTest(stage=stage.name, target=target), mock.patch.object(
+                    bot, "_falcon_epoch_entry_evidence", return_value=sample
+                ), mock.patch.object(bot, "MAX_OPEN_POSITIONS", 10), mock.patch.object(
+                    paper_state_storage.os, "fsync", displace
+                ):
+                    result = paper_executor.execute_paper_from_engine(plan, _epoch_projection=proposal)
+                    self.assertTrue(frozen)
+                    self.assertEqual([p.name for p, body in snapshot().items() if body != frozen[p]], [])
+                    self.assertFalse(result["ok"] or result["payload"]["exchange_executor_called"])
+                for path, content in base.items():
+                    if path.read_bytes() != content:
+                        path.write_bytes(content)
+        self.assertTrue(paper_executor.recover_falcon_epoch_opening(ctx))
+        self.assertEqual(snapshot(), base)
+
+    def test_epoch_receipt_fsync_cannot_spend_withdrawn_central_limit(self):
+        self._assert_receipt_barrier("limit", published=False)
+
+    def test_epoch_receipt_publish_cannot_spend_withdrawn_central_limit(self):
+        self._assert_receipt_barrier("limit", published=True)
+
+    def test_epoch_receipt_fsync_cannot_publish_a_stale_candle(self):
+        self._assert_receipt_barrier("stale", published=False)
+
+    def test_epoch_receipt_fsync_rechecks_manager_heartbeat(self):
+        self._assert_receipt_barrier("manager", published=False)
+
+    def test_epoch_receipt_fsync_rechecks_manager_timeframe(self):
+        self._assert_receipt_barrier("timeframe", published=False)
+
+    def test_epoch_receipt_fsync_rechecks_in_memory_reconciliation(self):
+        self._assert_receipt_barrier("memory", published=False)
+
+    def test_epoch_receipt_fsync_rechecks_current_epoch_latch(self):
+        self._assert_receipt_barrier("latch", published=False)
+
+    def test_epoch_receipt_publish_rechecks_current_epoch_latch(self):
+        self._assert_receipt_barrier("latch", published=True)
+
+    def test_epoch_receipt_changed_after_publication_prevents_fill(self):
+        self._assert_receipt_barrier("replaced", published=True)
+
+    def _assert_receipt_barrier(self, case, *, published):
+        ctx, paths = self._ready_epoch()
+        bot = sys.modules["main"].LOADED_BOTS["FALCON"]
+        latch = paths["reconciliation_latch"]
+        plan, pair = self._opening_proposal(ctx)
+        receipt = ctx.epoch_dir / "paper_opening_receipt.json"
+        before = {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()}
+        save = paper_executor.write_paper_bytes_atomically
+        observations = []
+
+        def publish(path, content, **kwargs):
+            self.assertEqual(path, receipt)
+            check = kwargs.get("after_temp_fsync")
+
+            def withdraw():
+                observations.append(receipt.exists())
+                if case == "limit":
+                    paper_executor.os.environ["CENTRAL_PAPER_MAX_OPEN_POSITIONS"] = "0"
+                elif case == "replaced":
+                    # A valid, resealed successor is still not this admission.
+                    import hashlib
+                    other = json.loads(receipt.read_bytes())
+                    other.pop("sha256")
+                    other["before"] = "a" * 64
+                    other["sha256"] = hashlib.sha256(paper_executor._entry_bytes(other)).hexdigest()
+                    save(receipt, paper_executor._entry_bytes(other))
+                elif case == "memory":
+                    bot.HEALTH["falcon_paper_persistence_reconciliation_required"] = True
+                elif case == "latch":
+                    changed = dict(json.loads(latch.read_bytes()), reconciliation_required=True)
+                    latch.write_text(json.dumps(changed), encoding="utf-8")
+                    before[latch] = latch.read_bytes()
+                elif case == "timeframe":
+                    bot.TIMEFRAME = "1h"
+                elif case == "manager":
+                    bot.HEALTH["falcon_paper_epoch_manager_cycle_completed_monotonic"] -= 61
+                else:
+                    self.entry_clock.time_ns.return_value += 900_000_000_000
+
+            def synced():
+                if not published:
+                    withdraw()
+                if check is not None:
+                    check()
+
+            save(path, content, **dict(kwargs, after_temp_fsync=synced))
+            if published:
+                withdraw()
+
+        with mock.patch.object(paper_executor, "write_paper_bytes_atomically", publish), mock.patch.dict(
+            paper_executor.os.environ, CENTRAL_PAPER_MAX_OPEN_POSITIONS="10"
+        ):
+            result = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
+        self.assertEqual(observations, [published])
+        self.assertFalse(result["ok"], result["payload"]["status"])
+        self.assertEqual(result["payload"]["status"], "FALCON_PAPER_EPOCH_OPENING_NOT_PREPARED")
+        self.assertFalse(result["payload"]["exchange_executor_called"])
+        self.assertIs(result["payload"].get("reconciliation_required", False), published)
+        self.assertEqual(receipt.exists(), published)
+        self.assertEqual(before, {p: p.read_bytes() for p in ctx.epoch_dir.iterdir() if p != receipt})
+        if published:
+            raw = receipt.read_bytes()
+            self.assertEqual(json.loads(raw)["status"], "PENDING")
+            if case == "replaced":
+                self.assertEqual(json.loads(raw)["before"], "a" * 64)
+            self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+            self.assertFalse(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
+            self.assertEqual(raw, receipt.read_bytes())
+        elif case == "limit":
+            self.assertTrue(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
+
+    def test_epoch_manager_expires_during_last_disk_check(self):
+        self._verify_late_refusal("stale", "FALCON_PAPER_EPOCH_MANAGER_STALE")
+
+    def test_epoch_manager_disabled_during_last_disk_check(self):
+        self._verify_late_refusal("limit", "FALCON_MAX_OPEN_POSITIONS_REACHED")
+
+    def test_epoch_scanner_disabled_during_last_disk_check(self):
+        self._verify_late_refusal("scanner", "FALCON_PAPER_EPOCH_SCANNER_DISABLED")
+
+    def test_epoch_watchlist_revoked_during_last_disk_check(self):
+        self._verify_late_refusal("watchlist", "FALCON_PAPER_EPOCH_SYMBOL_NOT_WATCHED")
+
+    def test_epoch_watchlist_required_for_health_and_direct_opening(self):
+        context, paths = self._ready_epoch()
+        bot = sys.modules["main"].LOADED_BOTS["FALCON"]
+        plan, pair = self._opening_proposal(context)
+        pristine = {k: path.read_bytes() for k, path in paths.items()}
+        invalid = "FALCON_PAPER_EPOCH_WATCHLIST_INVALID"
+        for reader in (None, lambda: (), lambda: "BTCUSDT", lambda: (None,),
+                       mock.Mock(side_effect=OSError("synthetic"))):
+            with self.subTest(reader=reader), mock.patch.object(bot, "_falcon_epoch_watchlist", reader):
+                health = paper_executor.paper_integrated_health()
+                self.assertFalse(health["falcon_paper_epoch_runtime_integration_ready"])
+                self.assertEqual(health["falcon_paper_epoch_runtime_integration_status"], invalid)
+                result = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
+                self.assertFalse(result["ok"] or result["payload"]["exchange_executor_called"])
+                self.assertEqual(result["payload"]["status"], invalid)
+                self.assertEqual(pristine, {k: path.read_bytes() for k, path in paths.items()})
+        with mock.patch.object(bot, "_falcon_epoch_watchlist", lambda: ("ETHUSDT",)):
+            result = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
+            self.assertFalse(result["ok"] or result["payload"]["exchange_executor_called"])
+            self.assertEqual(result["payload"]["status"], "FALCON_PAPER_EPOCH_SYMBOL_NOT_WATCHED")
+            self.assertEqual(pristine, {k: path.read_bytes() for k, path in paths.items()})
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+
+    def test_epoch_central_disabled_during_last_disk_check(self):
+        self._verify_late_refusal("central", "PAPER_MAX_OPEN_POSITIONS_REACHED")
+
+    def test_epoch_shutdown_during_last_disk_check(self):
+        self._verify_late_refusal("drain", "ENTRY_BLOCKED_RUNTIME_DRAIN")
+
+    def _verify_late_refusal(self, case, expected):
+        from runtime_drain_v1 import RuntimeDrainState
+
+        context, paths = self._ready_epoch()
+        plan = self._epoch_plan(context)
+        bot = sys.modules["main"].LOADED_BOTS["FALCON"]
+        pristine = {k: path.read_bytes() for k, path in paths.items()}
+        drain = RuntimeDrainState()
+        checks = []
+
+        def storage_check():
+            checks.append(True)
+            if len(checks) == 2:
+                if case == "stale":
+                    bot.HEALTH["falcon_paper_epoch_manager_cycle_completed_monotonic"] -= 61
+                elif case == "limit":
+                    bot.MAX_OPEN_POSITIONS = 0
+                elif case == "scanner":
+                    bot.ENABLE_FALCON = False
+                elif case == "watchlist":
+                    bot._falcon_epoch_watchlist = lambda: ("ETHUSDT",)
+                elif case == "central":
+                    paper_executor.os.environ["CENTRAL_PAPER_MAX_OPEN_POSITIONS"] = "0"
+                else:
+                    drain.begin_draining()
+            return {"allowed": True}
+
+        with (
+            mock.patch.object(paper_executor, "RUNTIME_DRAIN", drain),
+            mock.patch.object(paper_executor, "_paper_persistence_guard", side_effect=storage_check),
+            mock.patch.dict(paper_executor.os.environ, CENTRAL_PAPER_MAX_OPEN_POSITIONS="10"),
+        ):
+            result = paper_executor.execute_paper_from_engine(plan)
+        self.assertEqual(len(checks), 2)
+        self.assertEqual(result["payload"]["status"], expected)
+        self.assertFalse(result["ok"] or result["payload"]["exchange_executor_called"])
+        self.assertTrue(drain.wait_for_shutdown_work(0))
+        self.assertEqual(pristine, {k: path.read_bytes() for k, path in paths.items()})
+
+    def test_epoch_disabled_or_unknown_scanner_denies_even_a_valid_direct_proposal(self):
+        context, paths = self._ready_epoch()
+        bot = sys.modules["main"].LOADED_BOTS["FALCON"]
+        plan, pair = self._opening_proposal(context)
+        pristine = {key: path.read_bytes() for key, path in paths.items()}
+        reason = "FALCON_PAPER_EPOCH_SCANNER_DISABLED"
+        for value in (False, None, 1, "true", "missing"):
+            with self.subTest(value=value), mock.patch.object(bot, "ENABLE_FALCON", value):
+                if value == "missing":
+                    del bot.ENABLE_FALCON
+                health = paper_executor.paper_integrated_health()
+                self.assertFalse(health["falcon_paper_epoch_runtime_integration_ready"])
+                self.assertEqual(health["falcon_paper_epoch_runtime_integration_status"], reason)
+                result = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
+                self.assertFalse(result["ok"] or result["payload"]["exchange_executor_called"])
+                self.assertEqual(result["payload"]["status"], reason)
+                self.assertEqual(pristine, {key: path.read_bytes() for key, path in paths.items()})
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+
+    def test_epoch_linked_ledger_blocks_cached_context_health_and_entry(self):
+        self._initialize_state()
+        context, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(context)
+        self.assertTrue(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
+        alias = self.root / "other-positions.json"
+        alias.hardlink_to(paths["paper_positions"])
+        pristine = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        health = paper_executor.paper_integrated_health()
+        denied = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
+        self.assertFalse(health["falcon_paper_epoch_admission_ready"])
+        self.assertFalse(health["falcon_paper_epoch_runtime_integration_ready"])
+        self.assertIsNone(health["falcon_paper_epoch_open_positions"])
+        self.assertFalse(denied["ok"] or denied["payload"]["exchange_executor_called"])
+        self.assertTrue(alias.samefile(paths["paper_positions"]))
+        self.assertEqual(pristine, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+
+    def test_epoch_rechecks_file_links_after_temp_sync(self):
+        import stat
+
+        _, paths = self._ready_epoch()
+        for writer in ("bytes", "json"):
+            for descriptor_root in (False, True):
+                if descriptor_root and paper_state_storage.os.name == "nt":
+                    continue
+                name = writer + str(descriptor_root)
+                path = paths["paper_seen"].with_name(name + ".json")
+                path.write_bytes(b"{}")
+                alias = self.root / path.name
+                real_sync = paper_state_storage.os.fsync
+
+                def link_after_sync(fd):
+                    real_sync(fd)
+                    if stat.S_ISREG(paper_state_storage.os.fstat(fd).st_mode) and not alias.exists():
+                        alias.hardlink_to(path)
+
+                with self.subTest(name=name), mock.patch.object(paper_state_storage.os, "fsync", link_after_sync):
+                    options = {"data_root": self.root, "require_mount": False} if descriptor_root else {}
+                    if writer == "bytes":
+                        with self.assertRaisesRegex(OSError, "FALCON_PAPER_EPOCH_.*LINK"):
+                            paper_state_storage.write_paper_bytes_atomically(path, b"[]", **options)
+                    else:
+                        publish = (paper_state_storage._write_json_atomically_under_data
+                                   if descriptor_root else paper_state_storage.write_json_atomically)
+                        self.assertFalse(publish(path, [], **options))
+                    self.assertTrue(path.samefile(alias))
+                    self.assertEqual(alias.read_bytes(), b"{}")
+
+    def test_epoch_paused_health_blocks_empty_and_retains_manager_failure(self):
+        self._initialize_state()
+        context, paths = self._ready_epoch()
+        bot = sys.modules["main"].LOADED_BOTS["FALCON"]
+        reason = "FALCON_MAX_OPEN_POSITIONS_REACHED"
+        failure = "FALCON_PAPER_EPOCH_MANAGER_CYCLE_INCOMPLETE:PAPER_PRICE_UNAVAILABLE"
+        for opened in (False, True):
+            if opened:
+                plan, pair = self._opening_proposal(context)
+                self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+                _EPOCH_FIXTURE["confirm_synthetic_projection"](context, pair)
+            pristine = {name: path.read_bytes() for name, path in paths.items()}
+            for http in (False, True):
+                with self.subTest(opened=opened, http=http), mock.patch.object(
+                    bot, "MAX_OPEN_POSITIONS", 0
+                ), mock.patch.dict(paper_executor.os.environ, CENTRAL_PAPER_MAX_OPEN_POSITIONS="10"):
+                    with mock.patch.dict(bot.HEALTH, falcon_paper_epoch_manager_ready=not opened,
+                                         falcon_paper_epoch_manager_status=failure if opened else "MANAGEMENT_CYCLE_COMPLETE"):
+                        health = paper_executor.paper_integrated_health(for_http=http)
+                    self.assertFalse(health["admission_ready"])
+                    self.assertFalse(health["falcon_paper_epoch_runtime_integration_ready"])
+                    self.assertFalse(health["falcon_paper_epoch_admission_ready"])
+                    self.assertEqual(health["falcon_paper_epoch_admission_status"], reason)
+                    self.assertEqual(health["falcon_paper_epoch_manager_status"], failure if opened else reason)
+                    self.assertEqual(health["falcon_paper_epoch_max_open_positions"], 0)
+                    self.assertEqual(health["max_open_positions"], 10)
+                    self.assertEqual(health["falcon_paper_epoch_open_positions"], int(opened))
+                    self.assertEqual(pristine, {name: path.read_bytes() for name, path in paths.items()})
+                self.assertTrue(paper_executor.paper_integrated_health(for_http=http)["falcon_paper_epoch_admission_ready"])
 
     def test_epoch_direct_entry_cannot_override_manager_kill_switch(self):
         context, paths = self._ready_epoch()
@@ -1435,12 +2908,13 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
     def _assert_epoch_parallel_cap(self, *, central, falcon):
         context, paths = self._ready_epoch()
         bot = sys.modules["main"].LOADED_BOTS["FALCON"]
-        plans = [self._epoch_plan(context, symbol=s) for s in ("BTCUSDT", "ETHUSDT")]
+        plans = [self._opening_proposal(context, symbol=s) for s in ("BTCUSDT", "ETHUSDT")]
         barrier = threading.Barrier(2)
 
-        def admit(plan):
+        def admit(proposal):
+            plan, pair = proposal
             barrier.wait(timeout=5)
-            return paper_executor.execute_paper_from_engine(plan)["payload"]["status"]
+            return paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["payload"]["status"]
 
         with mock.patch.dict(
             paper_executor.os.environ, CENTRAL_PAPER_MAX_OPEN_POSITIONS=str(central)
@@ -1458,12 +2932,13 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
 
     def test_epoch_concurrent_distinct_signals_share_the_symbol_limit(self):
         context, paths = self._ready_epoch()
-        plans = [self._epoch_plan(context, short=short) for short in (False, True)]
+        plans = [self._opening_proposal(context, short=short) for short in (False, True)]
         barrier = threading.Barrier(2)
 
-        def admit(plan):
+        def admit(proposal):
+            plan, pair = proposal
             barrier.wait(timeout=5)
-            return paper_executor.execute_paper_from_engine(plan)["payload"]["status"]
+            return paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["payload"]["status"]
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             self.assertCountEqual(list(pool.map(admit, plans)),
@@ -1475,8 +2950,9 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
 
     def test_epoch_conflicting_seen_blocks_admission_without_rewriting_evidence(self):
         context, paths = self._ready_epoch()
-        plan = self._epoch_plan(context)
-        self.assertTrue(paper_executor.execute_paper_from_engine(plan)["ok"])
+        plan, pair = self._opening_proposal(context)
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+        _EPOCH_FIXTURE["confirm_synthetic_projection"](context, pair)
         seen = json.loads(paths["paper_seen"].read_bytes())
         (key, marker), = seen.items()
         other = self._epoch_plan(context, symbol="ETHUSDT")
@@ -1511,30 +2987,91 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         paths["paper_log"].write_bytes(b"")
         self.assertFalse(paper_executor.get_falcon_paper_epoch_management_state()["ok"])
 
+    def test_epoch_previous_markers_cannot_disappear_behind_latest_receipt(self):
+        ctx, paths = self._ready_epoch()
+        bot = sys.modules["main"].LOADED_BOTS["FALCON"]
+        history = []
+        for symbol in ("BTCUSDT", "ETHUSDT"):
+            plan, pair = self._opening_proposal(ctx, symbol=symbol)
+            rows = json.loads(paths["paper_positions"].read_bytes())
+            pending, version = paper_executor.epoch_projection_version(ctx, rows)
+            self.assertIsNone(pending)
+            sample = paper_executor.EpochAdmissionEvidence.capture(rows, history, pair[1], version)
+            with mock.patch.object(bot, "_falcon_epoch_entry_evidence", return_value=sample):
+                self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+            _EPOCH_FIXTURE["confirm_synthetic_projection"](ctx, pair)
+            history.append(pair[1])
+        rows = json.loads(paths["paper_positions"].read_bytes())
+        key = rows[0]["idempotency_key"]
+        seen = json.loads(paths["paper_seen"].read_bytes())
+        self.assertTrue(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
+        conflict = "FALCON_PAPER_EPOCH_SEEN_IDENTITY_CONFLICT"
+        for defect, variant in (
+            ("missing", {k: m for k, m in seen.items() if k != key}),
+            ("time", {**seen, key: dict(seen[key], seen_at="different")}),
+            ("fallback", {**seen, key: dict(seen[key], recovered_from_position_ledger=True)}),
+        ):
+            with self.subTest(defect=defect):
+                paths["paper_seen"].write_bytes(paper_executor._entry_bytes(variant))
+                before = {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()}
+                state = paper_executor.paper_integrated_health()
+                self.assertEqual(state["falcon_paper_epoch_admission_status"], conflict)
+                self.assertFalse(state["falcon_paper_epoch_runtime_integration_ready"])
+                self.assertFalse(paper_executor.recover_falcon_epoch_opening(ctx))
+                managed = paper_executor.get_falcon_paper_epoch_management_state()
+                self.assertTrue(managed["ok"] and managed["falcon_paper_epoch_management_only"])
+                self.assertEqual(managed["positions"], rows)
+                rejected = paper_executor.execute_paper_from_engine(self._epoch_plan(ctx, symbol="SOLUSDT"))
+                self.assertEqual(rejected["payload"]["status"], conflict)
+                self.assertEqual(before, {p: p.read_bytes() for p in ctx.epoch_dir.iterdir()})
+
     def test_epoch_lost_seen_write_keeps_audited_position_authoritative(self):
+        self._seen_write_uncertain(replaced=False)
+
+    def test_epoch_seen_write_lost_confirmation_never_replaces_marker(self):
+        self._seen_write_uncertain(replaced=True)
+
+    def _seen_write_uncertain(self, *, replaced):
         context, paths = self._ready_epoch()
-        plan = self._epoch_plan(context)
+        plan, pair = self._opening_proposal(context)
         write = paper_executor._write_json
 
-        def lose_marker(path, data):
-            return False if path == paths["paper_seen"] else write(path, data)
+        def lose_marker(path, data, **kwargs):
+            if path != paths["paper_seen"]:
+                return write(path, data, **kwargs)
+            if replaced:
+                self.assertTrue(write(path, data, **kwargs))
+            return False
 
         with mock.patch.object(paper_executor, "_write_json", side_effect=lose_marker):
-            opened = paper_executor.execute_paper_from_engine(plan)
-        self.assertTrue(opened["ok"] and opened["payload"]["warnings"])
-        self.assertEqual(json.loads(paths["paper_seen"].read_bytes()), {})
-        original = paths["paper_positions"].read_bytes()
+            result = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
+        self.assertFalse(result["ok"])
+        failure = result["payload"]
+        self.assertEqual(failure["status"], "FALCON_PAPER_EPOCH_SEEN_WRITE_UNCONFIRMED")
+        self.assertTrue(failure["position_persisted"])
+        self.assertFalse(failure["entry_audit_log_persisted"] or failure["exchange_executor_called"])
+        receipt = json.loads((context.epoch_dir / "paper_opening_receipt.json").read_bytes())
+        self.assertEqual(receipt["status"], "PENDING")
+        expected = {plan["idempotency_key"]: receipt["marker"]}
+        self.assertEqual(json.loads(paths["paper_seen"].read_bytes()), expected if replaced else {})
+        self.assertEqual(paths["paper_log"].read_bytes(), b"")
+        before = {p: p.read_bytes() for p in context.epoch_dir.iterdir()}
         retry = paper_executor.execute_paper_from_engine(plan)
-        self.assertEqual(retry["payload"]["status"], "PAPER_DUPLICATE_BLOCKED")
-        self.assertEqual(paths["paper_positions"].read_bytes(), original)
-        seen = json.loads(paths["paper_seen"].read_bytes())
-        marker = seen[plan["idempotency_key"]]
-        self.assertTrue(marker["recovered_from_position_ledger"])
-        self.assertEqual(marker["trade_id"], opened["payload"]["trade_id"])
-        self.assertEqual(marker["setup"], opened["payload"]["position"]["setup"])
-        self.assertTrue(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
-        del marker["setup"]  # Previously recovered cache entries did not include setup.
-        paths["paper_seen"].write_text(json.dumps(seen), encoding="utf-8")
+        self.assertIn("FALCON_PAPER_EPOCH_ENTRY_LOG_INVALID", retry["payload"]["status"])
+        self.assertFalse(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
+        self.assertEqual(before, {p: p.read_bytes() for p in context.epoch_dir.iterdir()})
+        with mock.patch.object(paper_executor, "_write_json", wraps=write) as writes:
+            for _ in range(2):
+                self.assertTrue(paper_executor.recover_falcon_epoch_opening(context))
+            self.assertEqual(writes.call_count, 0 if replaced else 1)
+        self.assertEqual(json.loads(paths["paper_seen"].read_bytes()), expected)
+        self.assertEqual(json.loads(paths["paper_log"].read_bytes()), receipt["opening"])
+        self.assertEqual(before[paths["paper_positions"]], paths["paper_positions"].read_bytes())
+        self.assertFalse(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
+        _EPOCH_FIXTURE["confirm_synthetic_projection"](context, pair)
+        duplicate = paper_executor.execute_paper_from_engine(plan)["payload"]
+        self.assertEqual(duplicate["status"], "PAPER_DUPLICATE_BLOCKED")
+        self.assertEqual(duplicate["trade_id"], failure["trade_id"])
         self.assertTrue(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
 
     def test_epoch_rechecks_durable_results_even_with_fresh_manager(self):
@@ -1563,29 +3100,11 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                 paths[name].write_bytes(original)
 
     def test_epoch_health_blocks_pending_or_invalid_lifecycle_storage(self):
-        context, paths = self._configure_epoch_fixture("epoch-lifecycle-health-test")
-        position = self._position("FALCON", "epoch-lifecycle-health", epoch_id=context.epoch_id)
-        position["trade_id"] = "PAPER-EPOCH-LIFECYCLE-HEALTH"
-        position["simulated_disaster_stop"] = paper_executor.build_epoch_disaster_stop(position)
-        self._write_openings(paths["paper_log"], [position])
-        paths["paper_positions"].write_text(json.dumps([position]), encoding="utf-8")
-        paths["paper_seen"].write_text(
-            json.dumps({
-                position["idempotency_key"]: self._epoch_marker(position)
-            }),
-            encoding="utf-8",
-        )
-        paths["reconciliation_latch"].write_text(
-            json.dumps({
-                "version": "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1",
-                "paper_epoch_id": context.epoch_id,
-                "reconciliation_required": False,
-                "legacy_history_status": context.legacy_history_status,
-                "legacy_latch_sha256": context.legacy_latch_sha256,
-                "source_commit": context.source_commit,
-            }),
-            encoding="utf-8",
-        )
+        context, paths = self._ready_epoch()
+        plan, pair = self._opening_proposal(context)
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+        _EPOCH_FIXTURE["confirm_synthetic_projection"](context, pair)
+        position, = json.loads(paths["paper_positions"].read_bytes())
         closed_position = {
             **position,
             "status": "CLOSED",
@@ -1600,36 +3119,10 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             "breakeven": False,
             "trailing_active": False,
         }
-        event = {
-            "event": "TRADE_CLOSED",
-            "event_type": "TRADE_CLOSED",
-            "paper_event": "PAPER_TRADE_CLOSED",
-            "raw_event": "PAPER_TRADE_CLOSED",
-            "event_id": "epoch-lifecycle-event-1",
-            "trade_id": closed_position["trade_id"],
-            "bot": "FALCON",
-            "mode": "PAPER",
-            "paper_epoch_id": context.epoch_id,
-            "status": "CLOSED",
-            "symbol": closed_position["symbol"],
-            "side": closed_position["side"],
-            "entry": closed_position["entry"],
-            "quantity": closed_position["requested_qty"],
-            "qty": closed_position["requested_qty"],
-            "sl_current": closed_position["sl_current"],
-            "tp50": closed_position.get("tp50"),
-            "last_price": closed_position["last_price"],
-            "price": closed_position["last_price"],
-            "tp50_hit": False,
-            "breakeven": False,
-            "closed_at": closed_position["closed_at"],
-            "closed_epoch": closed_position["closed_epoch"],
-            "exit_price": closed_position["exit_price"],
-            "close_reason": closed_position["close_reason"],
-            "pnl_pct": closed_position["pnl_pct"],
-            "r_result": closed_position["r_result"],
-            "after": closed_position,
-        }
+        event = paper_lifecycle._build_lifecycle_event(
+            "PAPER_TRADE_CLOSED", closed_position, position, 99.0
+        )
+        event["event_id"] = "epoch-lifecycle-event-1"
 
         with mock.patch.object(
             paper_executor,
@@ -2291,13 +3784,14 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             mock.patch.object(epoch_activation, "datetime", frozen_clock),
             mock.patch.object(epoch_staging, "datetime", frozen_clock),
         ):
-            epoch_staging.prepare_falcon_paper_epoch(
+            staged = epoch_staging.prepare_falcon_paper_epoch(
                 data_root=self.root, epoch_id=epoch_id, source_commit=source_commit,
                 signal_candle_cutoff_ms=1_796_773_500_000,
             )
             activated = epoch_activation.activate_falcon_paper_epoch(
                 data_root=self.root, epoch_id=epoch_id, source_commit=source_commit,
                 confirm_epoch_id=epoch_id, confirm_source_commit=source_commit,
+                confirm_prepared_sha256=staged["prepared_sha256"],
             )
         self.assertTrue(activated["ok"], activated)
 
@@ -2403,6 +3897,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             "falcon_paper_epoch_manager_cycle_max_age_seconds"
         ] = 60.0
         falcon_runtime = self._bound_manager(context, runtime_health)
+        self._entry_clock(1_796_775_300_000)
         fake_main = SimpleNamespace(CENTRAL_RUNTIME_READY=True, LOADED_BOTS={"FALCON": falcon_runtime})
         main_patch = mock.patch.dict(sys.modules, {"main": fake_main})
         main_patch.start()
@@ -2443,6 +3938,10 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             "_falcon_process_paper_entry_serialized",
             "_falcon_runtime_drain_denial",
             "_falcon_process_paper_epoch_entry",
+            "_epoch_projection_sample",
+            "_epoch_pair_args",
+            "_append_epoch_denial",
+            "_recover_epoch_redis_suffix",
             "_falcon_epoch_entry_evidence",
             "_falcon_manage_paper_epoch_cycle",
             "scanner_loop",
@@ -2499,9 +3998,17 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             return parsed if math.isfinite(parsed) else default
 
         epoch_redis_values = {}
+        # Recreate an independent scanner observation before the scanner annotates its input.
+        fresh_replay = json.loads(json.dumps(signal))
         epoch_signal_key = f"falcon:paper_epochs:{epoch_id}:signals"
 
         epoch_event_key = context.redis_key("falcon:events")
+
+        def sample_redis(script, *, keys):
+            self.assertEqual(keys, [epoch_signal_key, epoch_event_key])
+            self.assertIn("PTTL", script)
+            return [field for key in keys for field in
+                    (epoch_redis_values.get(key, ""), -1 if key in epoch_redis_values else -2)]
 
         def redis_read(_client, key, *, caller, no_cache=False):
             self.assertIn(key, {epoch_signal_key, epoch_event_key})
@@ -2523,12 +4030,17 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             "FALCON_MODE": "PAPER",
             "MAX_OPEN_POSITIONS": 10,
             "HEALTH": runtime_health,
+            "TIMEFRAME": "15m",
+            "epoch_entry_candle_is_current": epoch_entry_candle_is_current,
             "paper_integrated_health": paper_executor.paper_integrated_health,
             "get_falcon_paper_epoch_positions": paper_executor.get_falcon_paper_epoch_positions,
             "execute_paper_from_engine": paper_executor.execute_paper_from_engine,
             "build_falcon_paper_epoch_plan": build_falcon_paper_epoch_plan,
             "safe_float": safe_float,
-            "safe_fetch_price": lambda _symbol: next(prices),
+            "safe_fetch_price": lambda _symbol, *, epoch_position: (
+                (next(prices), time.time_ns() // 1_000_000)
+                if epoch_position.get("opened_epoch", 0) > 0 else None
+            ),
             "r_for_side": lambda side, entry, stop, price: (
                 (price - entry) / abs(entry - stop)
                 if side == "LONG"
@@ -2554,7 +4066,8 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             "MONTHLY_SUMMARY_KEY": "falcon:monthly_summary_sent",
             "FALCON_EVENTS_MAX_COUNT": 5000,
             "FALCON_EVENTS_MAX_SERIALIZED_BYTES": 4 * 1024 * 1024,
-            "redis": object(),
+            "redis": _EPOCH_FIXTURE["synthetic_reader"](SimpleNamespace(eval_ro=sample_redis)),
+            "PAPER_STATE_LOCK": paper_executor._PAPER_EXECUTION_LOCK,
             "redis_lock": threading.Lock(),
             "events_redis_lock": threading.Lock(),
             "manual_close_outcome_projection_lock": threading.RLock(),
@@ -2580,7 +4093,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             "get_positions": lambda: {},
             "load_watchlist": lambda: ["BTCUSDT"],
             "get_last_candles_by_symbol": lambda: {},
-            "safe_fetch_ohlcv": lambda _symbol: ClosedCandleFixture(),
+            "safe_fetch_ohlcv": lambda _symbol, *, for_entry: ClosedCandleFixture() if for_entry else None,
             "closed_candles": lambda candles: candles,
             "analyze_symbol_setup": lambda *_args: signal,
             "save_last_candles_by_symbol": lambda _value: None,
@@ -2610,7 +4123,18 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         self.assertEqual(legacy_latch.read_bytes(), legacy_latch_text.encode("utf-8"))
 
         positions = {}
-        namespace["scanner_loop"]()
+
+        def submit(_client, *, epoch_id, keys, args):
+            self.assertEqual(epoch_id, context.epoch_id)
+            self.assertEqual(keys, [epoch_signal_key, epoch_event_key])
+            self.assertEqual(args[:2] + args[4:], ["", "", "0", "0"])
+            self.assertFalse(epoch_redis_values)
+            epoch_redis_values.update(zip(keys, args[2:4]))
+            return 1
+
+        with mock.patch("redis_bandwidth.submit_falcon_epoch_recovery_once", side_effect=submit) as cas:
+            namespace["scanner_loop"]()
+        cas.assert_called_once()
         decision = signal.get("execution_decision")
         self.assertEqual(drain_checks["count"], 2)
         self.assertEqual(namespace["HEALTH"].get("last_signals_sent"), 1)
@@ -2662,13 +4186,13 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                 self.assertFalse(paper_executor.paper_integrated_health()["falcon_paper_epoch_admission_ready"])
                 epoch_redis_values.update(saved)
         self.assertEqual(sample(context), (trade_id,))
-        with mock.patch.dict(namespace, bandwidth_redis_get=mock.Mock(side_effect=OSError("private"))):
+        with mock.patch.object(namespace["redis"], "eval_ro", side_effect=OSError("private")):
             self.assertTrue(sample(context, manager_count=1))
             self.assertIsNone(sample(context, manager_count=2))
             self.assertNotIn("private", runtime_health.get("last_warning", ""))
         self.assertEqual(sample(context), (trade_id,))
         runtime_health["falcon_paper_epoch_projection_checked_monotonic"] -= 301
-        with mock.patch.dict(namespace, bandwidth_redis_get=mock.Mock(side_effect=OSError("private"))):
+        with mock.patch.object(namespace["redis"], "eval_ro", side_effect=OSError("private")):
             self.assertIsNone(sample(context, manager_count=1))
             self.assertNotIn("private", runtime_health.get("last_warning", ""))
         self.assertEqual(epoch_redis_values, saved)
@@ -2714,9 +4238,16 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         )
         epoch_positions_before_replay = paths["paper_positions"].read_bytes()
         epoch_seen_before_replay = paths["paper_seen"].read_bytes()
+        # A previously decided object is not a fresh observation. Independently
+        # verify that the original, undecided signal still hits duplicate protection.
+        decided_allowed, decided = namespace["_falcon_process_paper_epoch_entry"](dict(signal), {})
+        self.assertFalse(decided_allowed)
+        self.assertEqual(decided["status"], "FALCON_PAPER_EPOCH_SIGNAL_SCOPE_INVALID")
+        self.assertEqual(paths["paper_positions"].read_bytes(), epoch_positions_before_replay)
+        self.assertEqual(paths["paper_seen"].read_bytes(), epoch_seen_before_replay)
         replay_allowed, replay_decision = namespace[
             "_falcon_process_paper_epoch_entry"
-        ](signal, {})
+        ](fresh_replay, {})
         self.assertFalse(replay_allowed)
         self.assertIn(
             replay_decision["status"],
@@ -2966,33 +4497,16 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             "tp50": 110.0,
             "tp50_hit": False,
         }
-        epoch_position = {
-            **self._position("FALCON", "route-epoch", epoch_id="falcon-epoch-test"),
-            "trade_id": "FALCON-EPOCH-1",
-            "bot": "FALCON",
-            "mode": "PAPER",
-            "paper_epoch_id": "falcon-epoch-test",
-            "status": "OPEN",
-            "symbol": "BTCUSDT",
-            "side": "LONG",
-            "entry": 100.0,
-            "sl_initial": 95.0,
-            "sl_current": 95.0,
-            "tp50": 110.0,
-            "tp50_hit": False,
-        }
-        epoch_position["simulated_disaster_stop"] = paper_executor.build_epoch_disaster_stop(epoch_position)
+        context, paths = self._ready_epoch("falcon-epoch-test")
+        plan, pair = self._opening_proposal(context)
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+        _EPOCH_FIXTURE["confirm_synthetic_projection"](context, pair)
+        epoch_position, = json.loads(paths["paper_positions"].read_bytes())
         legacy_original = json.dumps([falcon_legacy, other_legacy], indent=2) + "\n"
         self.positions_file.write_text(legacy_original, encoding="utf-8")
         epoch_positions_file = self.root / "epoch_positions.json"
         epoch_log_file = self.root / "epoch_lifecycle.jsonl"
-        context, paths = self._configure_epoch_fixture("falcon-epoch-test")
         paths.update(paper_positions=epoch_positions_file, lifecycle_log=epoch_log_file)
-        self._write_openings(paths["paper_log"], [epoch_position])
-        paths["paper_seen"].write_text("{}", encoding="utf-8")
-        paths["reconciliation_latch"].write_text(
-            json.dumps(self._epoch_latch_payload(context)), encoding="utf-8"
-        )
         epoch_positions_file.write_text(
             json.dumps([epoch_position], indent=2) + "\n", encoding="utf-8"
         )
@@ -3024,13 +4538,24 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             mock.patch.object(paper_lifecycle, "PAPER_LIFECYCLE_ENABLED", True),
             mock.patch.object(paper_lifecycle, "paper_data_mount_verified", return_value=True),
         ):
+            receipt = paper_executor._read_receipt(context)
+            altered = dict(receipt, marker=dict(receipt["marker"], symbol="OTHER"))
+            paper_executor._save_receipt(context, altered)
+            before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+            denied = paper_lifecycle.update_paper_position_price(
+                trade_id=epoch_position["trade_id"], price=111.0,
+            )
+            self.assertFalse(denied["ok"])
+            self.assertEqual(denied["status"], "FALCON_PAPER_EPOCH_OPENING_UNCONFIRMED")
+            self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+            paper_executor._save_receipt(context, receipt)
             result = paper_lifecycle.update_paper_position_price(
-                trade_id="FALCON-EPOCH-1",
+                trade_id=epoch_position["trade_id"],
                 price=111.0,
             )
 
         self.assertTrue(result["ok"], result)
-        self.assertEqual(result["updated_trade_ids"], ["FALCON-EPOCH-1"])
+        self.assertEqual(result["updated_trade_ids"], [epoch_position["trade_id"]])
         self.assertEqual(self.positions_file.read_text(encoding="utf-8"), legacy_original)
         epoch_after = json.loads(epoch_positions_file.read_text(encoding="utf-8"))
         self.assertTrue(epoch_after[0]["tp50_hit"])
@@ -3040,7 +4565,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             json.loads(line) for line in epoch_log_file.read_text(encoding="utf-8").splitlines()
         ]
         self.assertEqual(
-            {event["trade_id"] for event in epoch_events}, {"FALCON-EPOCH-1"}
+            {event["trade_id"] for event in epoch_events}, {epoch_position["trade_id"]}
         )
 
         persisted_epoch_position = json.loads(
@@ -3070,7 +4595,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             mock.patch.object(paper_lifecycle, "paper_data_mount_verified", return_value=True),
         ):
             denied = paper_lifecycle.update_paper_position_price(
-                trade_id="FALCON-EPOCH-1",
+                trade_id=epoch_position["trade_id"],
                 price=112.0,
             )
         self.assertFalse(denied["ok"])
@@ -3414,29 +4939,19 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             closed_position("FALCON", "FALCON-LEGACY-CLOSED"),
             closed_position("DONKEY", "DONKEY-CLOSED-1"),
         ]
-        epoch_positions = [
-            {
-                **self._position("FALCON", "outcome", epoch_id="falcon-epoch-test",
-                                 entry=1.0, stop=0.98, symbol="XRPUSDT", setup="OFFLINE_TEST"),
-                **closed_position("FALCON", "FALCON-EPOCH-CLOSED-1"),
-                "paper_epoch_id": "falcon-epoch-test",
-                "requested_qty": 10.0, "sl_initial": 0.98, "sl_current": 0.98,
-                "last_price": 1.01, "closed_epoch": 1796691660.0,
-                "close_reason": "MANUAL_CLOSE", "tp50_hit": False, "breakeven": False,
-            },
-        ]
-        position = epoch_positions[0]
-        position["simulated_fill"].update(
-            price=1.0, filled_at=position["opened_at"], requested_quantity=10.0,
-            filled_quantity=10.0,
-        )
-        position["simulated_disaster_stop"] = paper_executor.build_epoch_disaster_stop(position)
-        context, paths = self._configure_epoch_fixture("falcon-epoch-test")
-        paths["paper_seen"].write_text("{}", encoding="utf-8")
-        paths["reconciliation_latch"].write_text(
-            json.dumps(self._epoch_latch_payload(context)), encoding="utf-8"
-        )
-        event = paper_lifecycle._build_lifecycle_event("PAPER_TRADE_CLOSED", position, {}, 1.01)
+        context, paths = self._ready_epoch("falcon-epoch-test")
+        plan, pair = self._opening_proposal(context, entry=1.0, stop=0.98, symbol="XRPUSDT", setup="OFFLINE_TEST")
+        self.assertTrue(paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)["ok"])
+        _EPOCH_FIXTURE["confirm_synthetic_projection"](context, pair)
+        opening = paths["paper_log"].read_bytes()
+        paths["paper_log"].write_bytes(b"")
+        epoch_positions = json.loads(paths["paper_positions"].read_bytes())
+        position, = epoch_positions
+        before_close = dict(position)
+        position.update(status="CLOSED", exit_price=1.01, last_price=1.01, pnl_pct=1.0,
+                        r_result=0.5, closed_at="08/12/2026 01:01:00",
+                        closed_epoch=1796691660.0, close_reason="MANUAL_CLOSE")
+        event = paper_lifecycle._build_lifecycle_event("PAPER_TRADE_CLOSED", position, before_close, 1.01)
         event["event_id"] = "outcome-routing-test"
         paths["lifecycle_log"].write_text(json.dumps(event) + "\n", encoding="utf-8")
         legacy_original = json.dumps(legacy_positions, indent=2) + "\n"
@@ -3490,7 +5005,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             for defect in ("missing-opening", "altered-exit", "altered-receipt"):
                 with self.subTest(defect=defect):
                     if defect == "altered-exit":
-                        self._write_openings(paths["paper_log"], epoch_positions)
+                        paths["paper_log"].write_bytes(opening)
                         paths["lifecycle_log"].write_text(
                             json.dumps(dict(event, exit_price=123.0)) + "\n", encoding="utf-8"
                         )
@@ -3504,13 +5019,22 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                     self.assertFalse(denied["ok"], denied)
                     self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
             epoch_positions_file.write_text(json.dumps(epoch_positions), encoding="utf-8")
+            receipt = paper_executor._read_receipt(context)
+            altered = dict(receipt, signal=dict(receipt["signal"], paper_executor_trade_id="other"))
+            paper_executor._save_receipt(context, altered)
+            before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+            denied = outcome_evaluator.evaluate_closed_paper_trades()
+            self.assertFalse(denied["ok"])
+            self.assertEqual(denied["epoch_result"]["status"], "FALCON_PAPER_EPOCH_OPENING_UNCONFIRMED")
+            self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+            paper_executor._save_receipt(context, receipt)
             result = outcome_evaluator.evaluate_closed_paper_trades()
 
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["evaluated_count"], 2)
         self.assertEqual(
             {item["trade_id"] for item in result["evaluated"]},
-            {"FALCON-EPOCH-CLOSED-1", "DONKEY-CLOSED-1"},
+            {position["trade_id"], "DONKEY-CLOSED-1"},
         )
         legacy_after = json.loads(self.positions_file.read_text(encoding="utf-8"))
         self.assertFalse(legacy_after[0].get("outcome_evaluated", False))
@@ -3527,7 +5051,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         ]
         self.assertEqual(
             {event["outcome"]["trade_id"] for event in epoch_events},
-            {"FALCON-EPOCH-CLOSED-1"},
+            {position["trade_id"]},
         )
         self.assertEqual(
             {event["outcome"]["trade_id"] for event in legacy_events},
@@ -3569,7 +5093,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         self.assertTrue(log_result["ok"], log_result)
         self.assertEqual(
             {event["outcome"]["trade_id"] for event in log_result["items"]},
-            {"DONKEY-CLOSED-1", "FALCON-EPOCH-CLOSED-1"},
+            {"DONKEY-CLOSED-1", position["trade_id"]},
         )
 
     def test_outcome_evaluator_blocks_mixed_mode_epoch_without_any_writes(self):
@@ -4441,7 +5965,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             separators=(",", ":"),
         ).encode("utf-8")
         legacy_latch_path.write_bytes(legacy_latch_original)
-        epoch_staging.prepare_falcon_paper_epoch(
+        staged = epoch_staging.prepare_falcon_paper_epoch(
             data_root=self.root,
             epoch_id=epoch_id,
             source_commit=source_commit,
@@ -4453,6 +5977,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             source_commit=source_commit,
             confirm_epoch_id=epoch_id,
             confirm_source_commit=source_commit,
+            confirm_prepared_sha256=staged["prepared_sha256"],
         )
         self.assertTrue(activation["ok"], activation)
         context = epoch_registry.load_configured_active_falcon_paper_epoch_context(
@@ -4470,7 +5995,8 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                 "outcome_log",
             )
         }
-        plan = self._epoch_plan(context, short=short)
+        plan, pair = self._opening_proposal(context, short=short)
+        self._entry_clock(plan["payload"]["signal_ts"])
         initial = 105.0 if short else 95.0
         test_runtime_main = SimpleNamespace(
             CENTRAL_RUNTIME_READY=True,
@@ -4507,7 +6033,8 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                 side_effect=run_actual_reconciliation_gate,
             ) as reconciliation_gate,
         ):
-            opened = paper_executor.execute_paper_from_engine(plan)
+            opened = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
+            _EPOCH_FIXTURE["confirm_synthetic_projection"](context, pair)
 
         self.assertEqual(reconciliation_gate.call_count, 1)
         self.assertEqual(
@@ -4641,6 +6168,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             if trailing_gap:
                 protected = paper_lifecycle.update_paper_position_price(
                     trade_id=trade_id, price=112.0,
+                    _ticker_ms=time.time_ns() // 1_000_000,
                     _falcon_manager_cycle=True, _be_trigger_r=1.5,
                 )
                 self.assertTrue(protected["ok"], protected)
@@ -4650,6 +6178,7 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
                 trade_id=trade_id,
                 price=exit_price,
                 _falcon_manager_cycle=not legacy_files_present,
+                _ticker_ms=time.time_ns() // 1_000_000 if not legacy_files_present else None,
                 _be_trigger_r=1.5 if not legacy_files_present else None,
                 _trailing_stop=110.0 if trailing_gap else None,
             )
@@ -4850,6 +6379,62 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             },
         )
 
+    def test_epoch_manager_retries_uncommitted_tick_once_across_competing_calls(self):
+        context, paths = self._configure_epoch_fixture("falcon-ticker-race")
+        self._install_ready_manager(context)
+        paths["paper_positions"].write_bytes(b"[]")
+        paths["paper_seen"].write_bytes(b"{}")
+        paths["reconciliation_latch"].write_text(
+            json.dumps(self._epoch_latch_payload(context)), encoding="utf-8"
+        )
+        with mock.patch.object(paper_executor, "_falcon_paper_reconciliation_gate",
+                               return_value={"blocked": False, "status": "TEST_ONLY_GATE_BYPASS"}):
+            plan, pair = self._opening_proposal(context)
+            opened = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
+        self.assertTrue(opened["ok"], opened)
+        row = opened["payload"]["position"]
+        stamp = int(row["opened_epoch"] * 1000) + 10
+        snapshot = {name: path.read_bytes() for name, path in paths.items()}
+
+        def mark():
+            return paper_lifecycle.update_paper_position_price(
+                trade_id=row["trade_id"], price=102., _ticker_ms=stamp,
+                _falcon_manager_cycle=True, _be_trigger_r=1.5,
+            )
+
+        start = threading.Barrier(2, timeout=5)
+
+        def compete():
+            start.wait()
+            return mark()
+
+        with (
+            mock.patch.object(paper_lifecycle, "_load_falcon_paper_epoch_context", return_value=(context, None)),
+            mock.patch.object(paper_lifecycle, "PAPER_LIFECYCLE_ENABLED", True),
+            mock.patch.object(paper_lifecycle, "paper_data_mount_verified", return_value=True),
+            mock.patch.object(paper_lifecycle.time, "time_ns", return_value=(stamp + 1) * 1_000_000),
+        ):
+            with mock.patch.object(paper_lifecycle, "_write_json", return_value=False) as write:
+                failed = mark()
+            self.assertFalse(failed["ok"])
+            self.assertEqual(failed["error"], "FALCON_PAPER_EPOCH_POSITIONS_ATOMIC_WRITE_FAILED")
+            write.assert_called_once()
+            self.assertEqual(snapshot, {k: p.read_bytes() for k, p in paths.items()})
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                jobs = [pool.submit(compete) for _ in range(2)]
+                results = [job.result(timeout=10) for job in jobs]
+        self.assertCountEqual([r["status"] for r in results], [
+            "PAPER_LIFECYCLE_UPDATED", "FALCON_PAPER_EPOCH_TICKER_SEQUENCE_INVALID",
+        ])
+        self.assertEqual(sum(r["updated_count"] for r in results), 1)
+        position, = json.loads(paths["paper_positions"].read_bytes())
+        self.assertEqual(position["last_ticker_ms"], stamp)
+        self.assertEqual(position["management_cycles"], 1)
+        self.assertEqual(position["last_price"], 102.)
+        for name, contents in snapshot.items():
+            if name != "paper_positions":
+                self.assertEqual(paths[name].read_bytes(), contents, name)
+
     def test_falcon_epoch_manager_delays_breakeven_until_configured_r_trigger(self):
         self.positions_file.write_bytes(b"[]\n")
         self.seen_file.write_text("{}\n", encoding="utf-8")
@@ -4872,14 +6457,14 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        plan = self._epoch_plan(context, stop=90.0)
+        plan, pair = self._opening_proposal(context, stop=90.0)
 
         with mock.patch.object(
             paper_executor,
             "_falcon_paper_reconciliation_gate",
             return_value={"blocked": False, "status": "TEST_ONLY_GATE_BYPASS"},
         ):
-            opened = paper_executor.execute_paper_from_engine(plan)
+            opened = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
         self.assertTrue(opened["ok"], opened)
         trade_id = opened["payload"]["position"]["trade_id"]
         self.positions_file.unlink()
@@ -4904,9 +6489,11 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             mock.patch.object(paper_lifecycle, "PAPER_LIFECYCLE_HISTORY_ENABLED", False),
             mock.patch.object(paper_lifecycle, "paper_data_mount_verified", return_value=True),
         ):
+            tick = time.time_ns() // 1_000_000
             tp50 = paper_lifecycle.update_paper_position_price(
                 trade_id=trade_id,
                 price=110.0,
+                _ticker_ms=tick,
                 _falcon_manager_cycle=True,
                 _be_trigger_r=1.5,
             )
@@ -4917,10 +6504,23 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
             self.assertTrue(after_tp50["tp50_hit"])
             self.assertFalse(after_tp50["breakeven"])
             self.assertEqual(after_tp50["sl_current"], 90.0)
+            self.assertEqual(after_tp50["last_ticker_ms"], tick)
+            before = {key: p.read_bytes() for key, p in paths.items() if p.is_file()}
+            for stamp in (None, True, str(tick), float(tick), tick, tick - 1, tick + 600_000):
+                with self.subTest(stamp=stamp):
+                    rejected = paper_lifecycle.update_paper_position_price(
+                        trade_id=trade_id, price=85., _ticker_ms=stamp,
+                        _falcon_manager_cycle=True, _be_trigger_r=1.5,
+                    )
+                    self.assertFalse(rejected["ok"])
+                    self.assertEqual(rejected["status"], "FALCON_PAPER_EPOCH_TICKER_SEQUENCE_INVALID")
+                    self.assertEqual(rejected["updated_count"], 0)
+                    self.assertEqual(before, {key: p.read_bytes() for key, p in paths.items() if p.is_file()})
 
             be = paper_lifecycle.update_paper_position_price(
                 trade_id=trade_id,
                 price=115.0,
+                _ticker_ms=time.time_ns() // 1_000_000,
                 _falcon_manager_cycle=True,
                 _be_trigger_r=1.5,
             )
@@ -4940,85 +6540,45 @@ class PaperExecutorIntegratedIdempotencyTest(unittest.TestCase):
         self.positions_file.write_text("[]", encoding="utf-8")
         self.seen_file.write_text("{}", encoding="utf-8")
 
-        for side, price, trailing_stop, tp50 in (
-            ("LONG", 108.0, 110.0, 120.0),
-            ("SHORT", 92.0, 90.0, 80.0),
+        for side, price, trailing_stop, first_price in (
+            ("LONG", 108.0, 110.0, 112.0),
+            ("SHORT", 92.0, 90.0, 88.0),
         ):
             with self.subTest(side=side):
-                context, paths = self._configure_epoch_fixture(
-                    f"falcon-epoch-trailing-cross-{side.lower()}"
-                )
-                position = {
-                    **self._position("FALCON", "trailing-cross", epoch_id=context.epoch_id),
-                    "trade_id": f"trailing-cross-{side.lower()}",
-                    "bot": "FALCON",
-                    "mode": "PAPER",
-                    "paper_epoch_id": context.epoch_id,
-                    "status": "OPEN",
-                    "symbol": "BTCUSDT",
-                    "side": side,
-                    "entry": 100.0,
-                    "sl_initial": 90.0 if side == "LONG" else 110.0,
-                    "sl_current": 100.0,
-                    "tp50": tp50,
-                    "breakeven": True,
-                }
-                position["simulated_disaster_stop"] = paper_executor.build_epoch_disaster_stop(position)
-                paths["paper_positions"].write_text(
-                    json.dumps([position]), encoding="utf-8"
-                )
-                paths["reconciliation_latch"].write_text(
-                    json.dumps(self._epoch_latch_payload(context)),
-                    encoding="utf-8",
-                )
-
+                context, paths = self._ready_epoch(f"falcon-epoch-trailing-cross-{side.lower()}")
+                plan, pair = self._opening_proposal(context, short=side == "SHORT")
+                opened = paper_executor.execute_paper_from_engine(plan, _epoch_projection=pair)
+                self.assertTrue(opened["ok"], opened)
+                _EPOCH_FIXTURE["confirm_synthetic_projection"](context, pair)
+                position, = json.loads(paths["paper_positions"].read_bytes())
+                tick = int(position["opened_epoch"] * 1000) + 1
                 with (
-                    mock.patch.dict(
-                        paper_lifecycle.os.environ,
-                        {
-                            "CENTRAL_FALCON_PAPER_EPOCH_ID": context.epoch_id,
-                            "CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT": "a" * 40,
-                        },
-                        clear=False,
-                    ),
-                    mock.patch.object(
-                        paper_lifecycle,
-                        "_load_falcon_paper_epoch_context",
-                        return_value=(context, None),
-                    ),
-                    mock.patch.object(
-                        paper_lifecycle, "PAPER_POSITIONS_FILE", self.positions_file
-                    ),
+                    mock.patch.object(paper_lifecycle, "_load_falcon_paper_epoch_context",
+                                      return_value=(context, None)),
+                    mock.patch.object(paper_lifecycle, "PAPER_POSITIONS_FILE", self.positions_file),
                     mock.patch.object(paper_lifecycle, "DATA_DIR", self.root),
                     mock.patch.object(paper_lifecycle, "PAPER_LIFECYCLE_ENABLED", True),
-                    mock.patch.object(
-                        paper_lifecycle, "PAPER_LIFECYCLE_HISTORY_ENABLED", False
-                    ),
-                    mock.patch.object(
-                        paper_lifecycle, "paper_data_mount_verified", return_value=True
-                    ),
-                    mock.patch.object(
-                        paper_executor,
-                        "_falcon_paper_epoch_runtime_state",
-                        return_value={"ready": True, "epoch_id": context.epoch_id,
-                                      "positions": [position], "lifecycle_log_ready": True,
-                                      "lifecycle_outbox_pending_count": 0},
-                    ),
-                    mock.patch.object(
-                        outcome_evaluator,
-                        "evaluate_closed_paper_trades",
-                        return_value={"ok": True, "evaluated_count": 1},
-                    ),
+                    mock.patch.object(paper_lifecycle, "PAPER_LIFECYCLE_HISTORY_ENABLED", False),
+                    mock.patch.object(paper_lifecycle, "time", wraps=time) as clock,
+                    mock.patch.object(outcome_evaluator, "evaluate_closed_paper_trades",
+                                      return_value={"ok": True, "evaluated_count": 1}),
                 ):
+                    clock.time_ns.return_value = (tick + 2) * 1_000_000
+                    protected = paper_lifecycle.update_paper_position_price(
+                        trade_id=position["trade_id"], price=first_price,
+                        _falcon_manager_cycle=True, _ticker_ms=tick, _be_trigger_r=1.5,
+                    )
+                    self.assertTrue(protected["ok"], protected)
+                    self.assertEqual([e["paper_event"] for e in protected["events"]],
+                                     ["PAPER_TP50_HIT", "PAPER_BREAKEVEN_SET"])
                     result = paper_lifecycle.update_paper_position_price(
-                        trade_id=position["trade_id"],
-                        price=price,
-                        _falcon_manager_cycle=True,
-                        _be_trigger_r=1.5,
-                        _trailing_stop=trailing_stop,
+                        trade_id=position["trade_id"], price=price,
+                        _falcon_manager_cycle=True, _ticker_ms=tick + 1,
+                        _be_trigger_r=1.5, _trailing_stop=trailing_stop,
                     )
 
                 self.assertTrue(result["ok"], result)
+                self.assertTrue(paper_executor._falcon_paper_epoch_runtime_state()["lifecycle_log_ready"])
                 persisted = json.loads(
                     paths["paper_positions"].read_text(encoding="utf-8")
                 )[0]

@@ -6,6 +6,8 @@ import threading
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -189,3 +191,145 @@ def test_startup_gate_mismatch_fails_closed(monkeypatch):
         assert str(exc) == "CENTRAL_GUNICORN_RUNTIME_AUTOSTART_NOT_DISABLED"
     else:
         raise AssertionError("unexpectedly accepted duplicate runtime startup")
+
+
+def test_live_scale_out_is_refused_without_blocking_reload_or_shutdown():
+    config = _load_config()
+
+    class Arbiter:
+        cfg = config
+        count = None
+
+        @property
+        def num_workers(self):
+            return self.count
+
+        @num_workers.setter
+        def num_workers(self, value):
+            old, self.count = self.count, value
+            config.nworkers_changed(self, value, old)
+
+    arbiter = Arbiter()
+    arbiter.num_workers = 1
+    arbiter.num_workers += 1
+    assert arbiter.num_workers == 1
+    arbiter.num_workers = 1
+    assert arbiter.num_workers == 1
+    arbiter.num_workers = 0
+    assert arbiter.num_workers == 0
+
+
+def test_render_cannot_start_without_post_fork_owner(monkeypatch):
+    config = _load_config()
+    monkeypatch.delenv("RENDER", raising=False)
+    monkeypatch.setenv("RENDER_SERVICE_ID", "offline")
+    for worker in (SimpleNamespace(), SimpleNamespace(central_runtime_owner=SimpleNamespace(closed=True))):
+        with pytest.raises(RuntimeError, match="CENTRAL_WORKER_OWNER_REQUIRED"):
+            config.post_worker_init(worker)
+
+
+def test_shutdown_during_wsgi_load_never_starts_runtime(monkeypatch):
+    config = _load_config()
+    started = threading.Event()
+    drained = threading.Event()
+    main = SimpleNamespace(
+        start_central_runtime_once=started.set,
+        RUNTIME_DRAIN=SimpleNamespace(begin_draining=drained.set, wait_for_shutdown_work=lambda _: True),
+    )
+    monkeypatch.setitem(sys.modules, "central_wsgi", SimpleNamespace(central_main=main))
+    monkeypatch.setenv("CENTRAL_AUTO_START_RUNTIME", "false")
+    monkeypatch.setattr(config, "signal", SimpleNamespace())
+    worker = SimpleNamespace(alive=False, central_runtime_owner=SimpleNamespace(closed=False))
+    config.post_worker_init(worker)
+    assert config._RUNTIME_START_THREAD is None
+    assert drained.wait(1) and config._DRAIN_COMPLETE.wait(1)
+    config._start_central_runtime(main)
+    assert not started.is_set()
+
+
+@pytest.fixture
+def fork_signals(monkeypatch):
+    # Never install service handlers in the test process.
+    monkeypatch.setattr(signal, "signal", lambda number, handler: None)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Gunicorn requires fcntl")
+def test_render_invalid_mount_prevents_wsgi_load(monkeypatch, fork_signals):
+    import paper_state_storage as storage
+
+    config = _load_config()
+    worker = SimpleNamespace()
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.setattr(storage, "paper_data_mount_verified", lambda *a, **kw: False)
+    with pytest.raises(OSError, match="PAPER_DATA_MOUNT_NOT_VERIFIED"):
+        config.post_fork(SimpleNamespace(cfg=config), worker)
+    assert not hasattr(worker, "central_runtime_owner")
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux flock semantics")
+def test_render_worker_handoff_rejects_timeout_then_acquires_after_exit(monkeypatch, tmp_path, fork_signals):
+    import paper_state_storage as storage
+
+    config = _load_config()
+    server = SimpleNamespace(cfg=config)
+    first, second = SimpleNamespace(), SimpleNamespace()
+    target = tmp_path / ".central-gunicorn-worker.lock"
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.setattr(config, "Path", lambda path: tmp_path / Path(path).name)
+    original = storage.open_paper_binary
+    handles = []
+
+    def isolated(path, mode):
+        assert path == target
+        handle = original(path, mode, data_root=tmp_path, require_mount=False)
+        handles.append(handle)
+        return handle
+
+    monkeypatch.setattr(storage, "open_paper_binary", isolated)
+    clock = [0.0]
+    monkeypatch.setattr(config, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda n: clock.__setitem__(0, clock[0] + n)
+    ))
+    try:
+        config.post_fork(server, first)
+        config.worker_exit(server, first)
+        assert not first.central_runtime_owner.closed
+        with pytest.raises(RuntimeError, match="CENTRAL_WORKER_HANDOFF_TIMEOUT"):
+            config.post_fork(server, second)
+        assert handles[-1].closed and not hasattr(second, "central_runtime_owner")
+        assert clock[0] == config.graceful_timeout
+        monkeypatch.setattr(config.time, "sleep", lambda n: first.central_runtime_owner.close())
+        config.post_fork(server, second)
+        assert not second.central_runtime_owner.closed
+        assert target.read_bytes() == b""
+    finally:
+        for handle in handles:
+            handle.close()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux flock semantics")
+@pytest.mark.parametrize("invalid", ("symlink", "hardlink", "nonempty"))
+def test_render_worker_refuses_lock_alias_or_existing_data(monkeypatch, tmp_path, invalid, fork_signals):
+    import paper_state_storage as storage
+
+    config = _load_config()
+    target = tmp_path / ".central-gunicorn-worker.lock"
+    other = tmp_path / "existing"
+    other.touch()
+    if invalid == "symlink":
+        target.symlink_to(other)
+    elif invalid == "hardlink":
+        target.hardlink_to(other)
+    else:
+        target.write_bytes(b"preserve")
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.setattr(config, "Path", lambda path: tmp_path / Path(path).name)
+    original = storage.open_paper_binary
+    monkeypatch.setattr(storage, "open_paper_binary", lambda p, m: original(
+        p, m, data_root=tmp_path, require_mount=False))
+    worker = SimpleNamespace()
+    with pytest.raises((RuntimeError, OSError)):
+        config.post_fork(SimpleNamespace(cfg=config), worker)
+    assert not hasattr(worker, "central_runtime_owner")
+    assert target.read_bytes() == (b"preserve" if invalid == "nonempty" else b"")
+    assert other.read_bytes() == b""

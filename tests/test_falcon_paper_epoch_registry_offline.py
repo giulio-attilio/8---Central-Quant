@@ -39,6 +39,7 @@ def _activate_fixture_manifest(epoch_dir: Path) -> None:
     cutoff_ms = _FIXTURE_ACTIVATION_CUTOFF_MS
     redis_namespace_audit = {
         "version": epoch_registry.REDIS_NAMESPACE_AUDIT_VERSION,
+        "projection_read": epoch_registry.REDIS_PROJECTION_READ_PROOF,
         "epoch_id": manifest["epoch_id"],
         "key_prefix": f"falcon:paper_epochs:{manifest['epoch_id']}:",
         "status": "EMPTY",
@@ -114,12 +115,17 @@ def _write_prepared_epoch(
         "legacy_latch_sha256": LATCH_DIGEST,
         "source_commit": source_commit,
         "signal_candle_cutoff_ms": 1786281300000,
+        "prepared_at_utc": _FIXTURE_ACTIVATED_AT,
     }
     (epoch_dir / epoch_registry.MANIFEST_FILENAME).write_text(
         json.dumps(manifest), encoding="utf-8"
     )
     (epoch_dir / epoch_registry.REGISTRY_FILENAME).write_text(
-        json.dumps({"open_trades": {}, "closed_trades": []}), encoding="utf-8"
+        json.dumps({
+            "ok": True, "updated_at": _FIXTURE_ACTIVATED_AT,
+            "version": "2026-07-11-TRADE-REGISTRY-V1.2-CLOSED-TRADE-RECONCILIATION",
+            "open_trades": {}, "closed_trades": [],
+        }), encoding="utf-8"
     )
     if status == "ACTIVE":
         _activate_fixture_manifest(epoch_dir)
@@ -460,10 +466,35 @@ def test_active_context_rejects_v1_activation_artifacts_without_mutation(
     } == artifacts_before
 
 
+@pytest.mark.parametrize("case", ["legacy", "missing", "wrong"])
+def test_active_epoch_refuses_incomplete_redis_proof_even_if_receipts_agree(tmp_path, case):
+    name = "epoch-audit-proof"
+    directory = _write_prepared_epoch(tmp_path, name)
+    _activate_fixture_manifest(directory)
+    for filename in (epoch_registry.MANIFEST_FILENAME, epoch_registry.ACTIVATION_RECEIPT_FILENAME):
+        path = directory / filename
+        body = json.loads(path.read_bytes())
+        audit = body.get("activation", body)["redis_namespace_audit"]
+        if case == "legacy":
+            audit["version"] = "FALCON_PAPER_EPOCH_REDIS_NAMESPACE_AUDIT_V1"
+        if case != "wrong":
+            del audit["projection_read"]
+        else:
+            audit["projection_read"] = "SCAN_ONLY"
+        path.write_bytes(json.dumps(body).encode())
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    with pytest.raises(ValueError, match="REDIS_NAMESPACE_AUDIT_INVALID"):
+        epoch_registry.load_active_falcon_paper_epoch_context(
+            name, expected_source_commit=EXPECTED_COMMIT, data_root=tmp_path
+        )
+    assert before == {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+
 @pytest.mark.parametrize("key_count", [False, True, 0.0, "0", None, 1])
 def test_redis_namespace_audit_rejects_non_exact_zero_key_count(key_count):
     audit = {
         "version": epoch_registry.REDIS_NAMESPACE_AUDIT_VERSION,
+        "projection_read": epoch_registry.REDIS_PROJECTION_READ_PROOF,
         "epoch_id": "epoch-audit-type",
         "key_prefix": "falcon:paper_epochs:epoch-audit-type:",
         "status": "EMPTY",
@@ -480,6 +511,7 @@ def test_redis_namespace_audit_rejects_non_exact_zero_key_count(key_count):
 def test_redis_namespace_audit_rejects_scan_count_outside_budget(scan_calls):
     audit = {
         "version": epoch_registry.REDIS_NAMESPACE_AUDIT_VERSION,
+        "projection_read": epoch_registry.REDIS_PROJECTION_READ_PROOF,
         "epoch_id": "epoch-audit-budget",
         "key_prefix": "falcon:paper_epochs:epoch-audit-budget:",
         "status": "EMPTY",
@@ -829,6 +861,53 @@ def test_lost_selectors_do_not_infer_epoch_or_restore_legacy(monkeypatch, tmp_pa
     with pytest.raises(ValueError, match="FALCON_PAPER_EPOCH_SELECTORS_REQUIRED"):
         epoch_registry.load_configured_active_falcon_paper_epoch_context(data_root=tmp_path)
     assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+
+
+@pytest.mark.parametrize("marker", ["RENDER_SERVICE_ID", "RENDER_INSTANCE_ID", "RENDER_GIT_COMMIT"])
+def test_lost_host_flag_and_selectors_never_route_to_legacy(tmp_path, monkeypatch, marker):
+    for key in (epoch_registry.EPOCH_ID_ENV, epoch_registry.EPOCH_SOURCE_COMMIT_ENV, "RENDER"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(marker, "synthetic")
+    assert epoch_registry.falcon_paper_epoch_isolation_required(data_root=tmp_path)
+    with pytest.raises(ValueError, match="FALCON_PAPER_EPOCH_SELECTORS_REQUIRED"):
+        epoch_registry.load_configured_active_falcon_paper_epoch_context(data_root=tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("root,central,fallback,blocked", [
+    ("/data/other", "/data/other", None, True),
+    (None, None, "/data/other", True),
+    ("/data", "/data/other", None, True),
+    ("/data/other", "/data", None, True),
+    ("/data", "/data", "/data/ignored", False),
+])
+def test_hosted_without_selectors_requires_canonical_root(monkeypatch, root, central, fallback, blocked):
+    for key in (epoch_registry.EPOCH_ID_ENV, epoch_registry.EPOCH_SOURCE_COMMIT_ENV,
+                "CENTRAL_DATA_DIR", "DATA_DIR"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.setenv("RENDER_GIT_COMMIT", EXPECTED_COMMIT)
+    if central:
+        monkeypatch.setenv("CENTRAL_DATA_DIR", central)
+    if fallback:
+        monkeypatch.setenv("DATA_DIR", fallback)
+    monkeypatch.setattr(epoch_registry, "paper_data_mount_verified", lambda path: True)
+    original = Path.lstat
+
+    def empty_disk(path, *args, **kwargs):
+        if path.name == "paper_epochs":
+            raise FileNotFoundError
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as fs:
+        fs.setattr(Path, "lstat", empty_disk)
+        fs.setattr(Path, "is_symlink", lambda path: False)
+        assert epoch_registry.falcon_paper_epoch_isolation_required(data_root=root) is blocked
+        if blocked:
+            with pytest.raises(ValueError, match="FALCON_PAPER_EPOCH_SELECTORS_REQUIRED"):
+                epoch_registry.load_configured_active_falcon_paper_epoch_context(data_root=root)
+        else:
+            assert epoch_registry.load_configured_active_falcon_paper_epoch_context(data_root=root) is None
 
 
 def test_unreadable_epoch_directory_is_not_absence(monkeypatch, tmp_path):

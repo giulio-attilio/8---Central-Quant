@@ -96,6 +96,9 @@ def test_epoch_outcome_records_reconcile_stats_log_and_closed_position(evaluator
     identity = evaluator._closed_execution_identity(position)
     assert identity["ok"] is True
     marker = evaluator._closed_execution_marker(position, identity)
+    position.update(outcome_version=evaluator.VERSION, outcome_execution_key=identity["canonical_key"],
+                    outcome_execution_identity_kind=identity["identity_kind"],
+                    outcome_evaluated_at="12/12/2026 12:00:00")
     stats = {
         "global": evaluator._empty_bucket(),
         "by_bot": {},
@@ -127,6 +130,7 @@ def test_epoch_outcome_records_reconcile_stats_log_and_closed_position(evaluator
         "paper_epoch_id": epoch_id,
     }
     event = {
+        "version": evaluator.VERSION,
         "event_id": evaluator._outcome_event_id(expected),
         "outcome": {**expected, "evaluated_at": "12/12/2026 12:00:00"},
     }
@@ -245,9 +249,18 @@ def test_epoch_outcome_reconcile_allows_durable_event_pending_stats_retry(evalua
         "source": "PAPER",
     }
     event = {
+        "version": evaluator.VERSION,
         "event_id": evaluator._outcome_event_id(expected),
         "outcome": outcome,
     }
+    assert not evaluator._falcon_epoch_outcome_records_reconcile(
+        [position], _empty_stats(evaluator), [event], epoch_id
+    )
+    position.update(outcome_evaluated=True, outcome_version=evaluator.VERSION,
+                    outcome_execution_key=identity["canonical_key"],
+                    outcome_execution_identity_kind=identity["identity_kind"],
+                    outcome_evaluated_at="12/12/2026 12:00:00")
+    outcome["evaluated_at"] = position["outcome_evaluated_at"]
 
     assert evaluator._falcon_epoch_outcome_records_reconcile(
         [position], _empty_stats(evaluator), [event], epoch_id

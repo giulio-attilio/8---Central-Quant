@@ -6,6 +6,7 @@ therefore share one bounded window instead of being performed sequentially.
 """
 
 import os
+from pathlib import Path
 import signal
 import threading
 import time
@@ -32,6 +33,10 @@ _DRAIN_COMPLETE = threading.Event()
 
 
 def _start_central_runtime(central_main):
+    # The shutdown handler can run after Thread.start() but before this
+    # target is first scheduled. Do not register new bot loops in that case.
+    if _SHUTDOWN_REQUESTED_AT is not None:
+        return
     try:
         central_main.start_central_runtime_once()
     except Exception as exc:
@@ -84,9 +89,74 @@ def on_starting(server):
         raise RuntimeError("CENTRAL_GUNICORN_SINGLE_WORKER_REQUIRED")
 
 
+def nworkers_changed(server, new_value, old_value):
+    """Ignore live scale-out (e.g. TTIN); never start a second standby."""
+    if old_value == 1 and new_value > 1 and server.cfg.workers == 1:
+        # Gunicorn's setter calls this hook before manage_workers(). Restoring
+        # 1 re-enters the hook once; shutdown (target zero) is left untouched.
+        server.num_workers = 1
+        print("CENTRAL_GUNICORN_SCALE_OUT_REJECTED", flush=True)
+
+
+def _render_worker():
+    return (os.environ.get("RENDER", "").strip().lower() == "true"
+            or bool(os.environ.get("RENDER_SERVICE_ID")))
+
+
+def _cancel_before_boot(signum, frame):
+    # No WSGI code or bot work yet. Gunicorn treats SystemExit(0) as clean.
+    raise SystemExit(0)
+
+
+def post_fork(server, worker):
+    """Serialize Render workers before WSGI imports, including during HUP."""
+    if not _render_worker():
+        return
+    on_starting(server)
+    # post_fork precedes Worker.init_signals(). The inherited master handlers
+    # queue signals in this child, where no arbiter will process them.
+    # Gunicorn installs its own worker handlers before loading the WSGI app.
+    for name in ("SIGTERM", "SIGINT", "SIGQUIT"):
+        number = getattr(signal, name, None)
+        if number is not None:
+            signal.signal(number, _cancel_before_boot)
+    # workers=1 is a steady-state target: Gunicorn can start the successor
+    # before the old process has completed its drain. Open only in the child
+    # so neither the master nor a sibling inherits the same flock description.
+    import fcntl
+    from paper_state_storage import open_paper_binary
+
+    path = Path("/data/.central-gunicorn-worker.lock")
+    handle = open_paper_binary(path, "a+b")
+    try:
+        deadline = time.monotonic() + graceful_timeout
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("CENTRAL_WORKER_HANDOFF_TIMEOUT") from None
+                time.sleep(min(0.1, remaining))
+        held = os.fstat(handle.fileno())
+        if (held.st_nlink != 1 or held.st_size != 0
+                or not os.path.samestat(held, path.lstat())):
+            raise RuntimeError("CENTRAL_WORKER_LOCK_INVALID")
+        # Do not unlink or release in worker_exit: admitted daemon work may
+        # outlive its drain deadline. Keep the descriptor until process exit.
+        worker.central_runtime_owner = handle
+    except BaseException:
+        handle.close()
+        raise
+
+
 def post_worker_init(worker):
     """Start bot runtime off-thread after the WSGI app has loaded."""
     global _CENTRAL_MAIN, _RUNTIME_START_THREAD
+    owner = getattr(worker, "central_runtime_owner", None)
+    if _render_worker() and (owner is None or owner.closed):
+        raise RuntimeError("CENTRAL_WORKER_OWNER_REQUIRED")
     import central_wsgi
 
     _CENTRAL_MAIN = central_wsgi.central_main
@@ -106,6 +176,12 @@ def post_worker_init(worker):
             _original(signum, frame)
 
         signal.signal(signal_number, _handle_shutdown)
+
+    # Gunicorn's own SIGTERM handler can already have stopped this worker
+    # during a slow WSGI import, before our drain handler was installed.
+    if getattr(worker, "alive", True) is False or _SHUTDOWN_REQUESTED_AT is not None:
+        _request_drain(_CENTRAL_MAIN)
+        return
 
     _RUNTIME_START_THREAD = threading.Thread(
         target=_start_central_runtime,

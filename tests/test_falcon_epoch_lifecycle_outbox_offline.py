@@ -27,24 +27,24 @@ def epoch_outbox(tmp_path, monkeypatch):
     epoch_id = "falcon-outbox-test"
     positions_path = tmp_path / "paper_integrated_positions.json"
     log_path = tmp_path / "paper_lifecycle_log.jsonl"
-    event = {
-        "event": "TRADE_CLOSED",
-        "paper_event": "PAPER_TRADE_CLOSED",
-        "event_id": "lifecycle-event-1",
-        "trade_id": "PAPER-1",
-        "bot": "FALCON",
-        "mode": "PAPER",
-        "paper_epoch_id": epoch_id,
-        "partial_fill": True,
-    }
-    position = {
-        "trade_id": "PAPER-1",
-        "bot": "FALCON",
-        "mode": "PAPER",
-        "paper_epoch_id": epoch_id,
-        "status": "CLOSED",
-        "_lifecycle_pending_events": [event],
-    }
+    opening = dict(
+        trade_id="PAPER-1", idempotency_key="test-key", bot="FALCON", mode="PAPER",
+        paper_epoch_id=epoch_id, status="OPEN", source="PAPER_EXECUTOR_INTEGRATED_V2",
+        symbol="BTCUSDT", side="LONG", setup="OFFLINE_TEST", ny_date="2026-12-16",
+        entry=100.0, sl_initial=90.0, sl_current=90.0, tp50=110.0, risk_pct=None,
+        requested_qty=1.0, capital_allocated=100.0, raw_plan={"test": True},
+        opened_at="16/12/2026 12:00:00", opened_epoch=1797422400.0,
+        simulated_fill={"price": 100.0}, epoch_projection_sha256="a" * 64,
+        exchange_executor_called=False, real_exchange_order_id=None,
+        tp50_hit=False, breakeven=False, trailing_active=False,
+    )
+    opening["simulated_disaster_stop"] = build_epoch_disaster_stop(opening)
+    position = dict(opening, status="CLOSED", close_reason="MANUAL_CLOSE",
+                    closed_at="16/12/2026 12:01:00", closed_epoch=1797422460.0,
+                    last_price=101.0, exit_price=101.0, pnl_pct=1.0, r_result=0.1)
+    event = paper_lifecycle._build_lifecycle_event("PAPER_TRADE_CLOSED", position, opening, 101.0)
+    event.update(event_id="lifecycle-event-1", partial_fill=True)
+    position["_lifecycle_pending_events"] = [event]
     positions_path.write_text(json.dumps([position]), encoding="utf-8")
     log_path.write_text("", encoding="utf-8")
 
@@ -80,6 +80,216 @@ def epoch_outbox(tmp_path, monkeypatch):
 
     monkeypatch.setattr(paper_lifecycle, "_write_json", write_json)
     return positions_path, log_path, event
+
+
+@pytest.mark.parametrize("side,initial,mark,stop,delta", [
+    ("LONG", 90.0, 120.0, 117.0, 1.0),
+    ("SHORT", 110.0, 80.0, 83.0, -1.0),
+])
+@pytest.mark.parametrize("case", [
+    "unchanged", "later-tightening", "regression", "same-tick-change",
+    "later-regression", "ticker-only", "cycle-only", "missing-watermark",
+    "false-activation", "close-disagrees", "close-weakened", "later-close",
+    "pre-close-regression", "pre-close-reset", "pre-close-future", "same-cycle-close",
+])
+def test_trailing_protection_survives_outbox_recovery(
+    epoch_outbox, monkeypatch, side, initial, mark, stop, delta, case,
+):
+    path, log, first = epoch_outbox
+    opening = dict(first["before"], side=side, sl_initial=initial, sl_current=initial,
+                   tp50=100.0 + 10 * delta)
+    opening["simulated_disaster_stop"] = build_epoch_disaster_stop(opening)
+    stamp = int(opening["opened_epoch"] * 1000) + 1000
+    active = dict(opening, last_price=mark, sl_current=stop, tp50_hit=True,
+                  tp50_price=mark, breakeven=True, trailing_active=True,
+                  management_cycles=1, last_ticker_ms=stamp, pnl_pct=20.0, r_result=2.0)
+
+    def transition(name, before, after):
+        event = paper_lifecycle._build_lifecycle_event(name, after, before, after["last_price"])
+        return dict(event, event_id=name)
+
+    events = [transition(name, opening, active) for name in (
+        "PAPER_TP50_HIT", "PAPER_BREAKEVEN_SET", "PAPER_TRAILING_STOP_SET",
+    )]
+    row = dict(active)
+    if case.startswith("later-") or case == "cycle-only":
+        row["management_cycles"] += 1
+    if case.startswith("later-") or case == "ticker-only":
+        row["last_ticker_ms"] += 1000
+    if case in ("later-tightening", "later-close", "same-tick-change", "ticker-only", "cycle-only"):
+        row["sl_current"] += delta
+    if case in ("regression", "later-regression"):
+        row["sl_current"] -= delta
+    if case == "missing-watermark":
+        events[-1]["after"].pop("last_ticker_ms")
+    if case == "false-activation":
+        events[-1] = transition("PAPER_TRAILING_STOP_SET", opening,
+                                dict(active, trailing_active=False, sl_current=100.0))
+    if "close" in case:
+        previous = dict(row)
+        row.update(status="CLOSED", close_reason="STOP_HIT", exit_price=stop,
+                   last_price=stop, closed_epoch=1797422460.0, closed_at="16/12/2026 12:01:00",
+                   management_cycles=row["management_cycles"] + 1,
+                   last_ticker_ms=row["last_ticker_ms"] + 1000, pnl_pct=17.0, r_result=1.7)
+        if case == "close-weakened":
+            previous["sl_current"] += delta
+        if case == "pre-close-regression":
+            previous["sl_current"] -= delta
+        if case == "pre-close-reset":
+            previous.update(sl_current=100.0, trailing_active=False)
+        if case == "pre-close-future":
+            previous["last_ticker_ms"] += 2000
+        if case == "same-cycle-close":
+            row.update(management_cycles=1, last_ticker_ms=stamp, tp50_price=stop)
+            previous = opening
+            events = [transition(event["paper_event"], opening, row) for event in events]
+        events.append(transition("PAPER_TRADE_CLOSED", previous, row))
+        if case == "close-disagrees":
+            row["sl_current"] += delta
+
+    # Simulate interruption with a durable prefix and the whole queue retained.
+    log.write_text(json.dumps(events[0]) + "\n", encoding="utf-8")
+    row["_lifecycle_pending_events"] = events
+    path.write_text(json.dumps([row]), encoding="utf-8")
+    original = path.read_bytes(), log.read_bytes()
+    valid = case in ("unchanged", "later-tightening", "later-close", "same-cycle-close")
+    if not valid:
+        monkeypatch.setattr(paper_lifecycle, "_append_jsonl", lambda *_: pytest.fail("invalid append"))
+        monkeypatch.setattr(paper_lifecycle, "_write_json", lambda *_: pytest.fail("queue cleared"))
+    else:
+        def append(target, event):
+            with target.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(event) + "\n")
+            return True
+
+        monkeypatch.setattr(paper_lifecycle, "_append_jsonl", append)
+    for attempt in (1, 2):
+        result = paper_lifecycle.flush_falcon_paper_epoch_lifecycle_events()
+        assert result["ok"] is valid, result
+        if valid:
+            assert result["flushed_count"] == (len(events) if attempt == 1 else 0)
+            assert [json.loads(line) for line in log.read_bytes().splitlines()] == events
+            assert "_lifecycle_pending_events" not in json.loads(path.read_bytes())[0]
+        else:
+            assert original == (path.read_bytes(), log.read_bytes())
+
+
+@pytest.mark.parametrize("side,initial,mark,stop,delta", [
+    ("LONG", 90.0, 120.0, 117.0, 1.0),
+    ("SHORT", 110.0, 80.0, 83.0, -1.0),
+])
+@pytest.mark.parametrize("case", ["logged", "pending", "foreign", "stronger", "wrong-fill",
+                                  "partial", "disaster", "missing-tick", "duplicate", "peer"])
+def test_manager_cannot_erase_trailing_conflict(
+    epoch_outbox, monkeypatch, side, initial, mark, stop, delta, case,
+):
+    import paper_executor_integrated as executor
+
+    path, log, first = epoch_outbox
+    ctx, _ = paper_lifecycle._load_falcon_paper_epoch_context()
+    opening = dict(first["before"], side=side, sl_initial=initial, sl_current=initial,
+                   tp50=100.0 + 10 * delta)
+    opening["simulated_disaster_stop"] = build_epoch_disaster_stop(opening)
+    stamp = int(opening["opened_epoch"] * 1000) + 1000
+    original = dict(opening, last_price=mark, sl_current=stop, tp50_hit=True,
+                    tp50_price=mark, breakeven=True, trailing_active=True,
+                    management_cycles=1, last_ticker_ms=stamp, pnl_pct=20.0, r_result=2.0)
+    events = [
+        dict(paper_lifecycle._build_lifecycle_event(name, original, opening, mark), event_id=name)
+        for name in ("PAPER_TP50_HIT", "PAPER_BREAKEVEN_SET", "PAPER_TRAILING_STOP_SET")
+    ]
+    row = dict(original, sl_current=stop + (delta if case == "stronger" else -delta))
+    if case == "foreign":
+        events[-1]["paper_epoch_id"] = "foreign"
+    if case == "wrong-fill":
+        events[-1]["after"]["simulated_fill"] = {"price": 11.0}
+    if case == "missing-tick":
+        events[-1]["after"].pop("last_ticker_ms")
+    if case == "duplicate":
+        events.append(events[-1])
+    if case == "pending":
+        row["_lifecycle_pending_events"] = events
+        events = events[:1]
+    text = "".join(json.dumps(e) + "\n" for e in events)
+    if case == "partial":
+        text = text.rstrip()
+    log.write_text(text, encoding="utf-8")
+    # An unresolved sibling close may block settlement, not this trade's stop.
+    peer = dict(opening, trade_id="PEER", idempotency_key="peer", status="CLOSED",
+                close_reason="MANUAL_CLOSE", last_price=mark, exit_price=mark,
+                closed_epoch=1797422460.0, closed_at="16/12/2026 12:01:00")
+    peer["simulated_disaster_stop"] = build_epoch_disaster_stop(peer)
+    rows = [row, peer] if case == "peer" else [row]
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    baseline = path.read_bytes(), log.read_bytes()
+    monkeypatch.setattr(paper_lifecycle, "PAPER_LIFECYCLE_ENABLED", True)
+    monkeypatch.setattr(executor, "_paper_file_access_verified", lambda *_: True)
+    monkeypatch.setattr(executor, "paper_file_exists", paper_lifecycle.paper_file_exists)
+    monkeypatch.setattr(executor, "read_paper_text", paper_lifecycle.read_paper_text)
+    monkeypatch.setattr(paper_lifecycle, "_append_jsonl", lambda *_: pytest.fail("invalid append"))
+
+    def runtime(**_):
+        rows = json.loads(path.read_bytes())
+        batch = executor._falcon_paper_epoch_lifecycle_storage_state(ctx, rows)
+        assert batch["ready"] is False
+        return dict(ready=True, epoch_id=ctx.epoch_id, positions=rows,
+                    lifecycle_log_ready=False, conflicting_trail_stops=batch["conflicting_trail_stops"])
+
+    monkeypatch.setattr(executor, "_falcon_paper_epoch_runtime_state", runtime)
+
+    def update(price, offset):
+        result = paper_lifecycle.update_paper_position_price(
+            trade_id=row["trade_id"], price=price, _falcon_manager_cycle=True,
+            _ticker_ms=stamp + offset, _be_trigger_r=1.5, _trailing_stop=stop + 2 * delta,
+        )
+        assert result["ok"] is False
+
+    update(mark + 3 * delta, 1)
+    assert (path.read_bytes(), log.read_bytes()) == baseline
+    price = stop + (0.5 if case == "stronger" else -0.5) * delta
+    if case == "disaster":
+        price = initial - delta
+    update(price, 2)
+    if case not in ("logged", "pending", "stronger", "disaster", "peer"):
+        assert (path.read_bytes(), log.read_bytes()) == baseline
+        return
+    closed, *others = json.loads(path.read_bytes())
+    assert others == rows[1:]
+    assert closed["status"] == "CLOSED" and closed["exit_price"] == price
+    assert closed["sl_current"] == row["sl_current"]
+    assert closed["close_reason"] == ("PAPER_DISASTER_STOP" if case == "disaster" else "STOP_HIT")
+    assert closed["_lifecycle_pending_events"][-1]["paper_event"] == "PAPER_TRADE_CLOSED"
+    assert not paper_lifecycle.flush_falcon_paper_epoch_lifecycle_events()["ok"]
+    assert log.read_bytes() == baseline[1]
+
+
+@pytest.mark.parametrize("case", ["bad-tail", "foreign-origin", "duplicate-close", "bad-fill", "bad-log"])
+def test_recovery_validates_entire_batch_before_writing(epoch_outbox, monkeypatch, case):
+    from copy import deepcopy
+
+    path, log, event = epoch_outbox
+    rows = json.loads(path.read_bytes())
+    queue = rows[0]["_lifecycle_pending_events"]
+    if case == "bad-tail":
+        queue.append(dict(event, event_id="other", position_id="foreign"))
+    elif case == "foreign-origin":
+        queue[0]["before"]["trade_id"] = "foreign"
+    elif case == "duplicate-close":
+        queue.append(dict(event, event_id="again"))
+    elif case == "bad-fill":
+        queue[0]["after"]["simulated_fill"]["price"] = 99.0
+    else:
+        foreign = deepcopy(event)
+        foreign.update(event_id="other", trade_id="foreign")
+        log.write_text(json.dumps(foreign) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    original = path.read_bytes(), log.read_bytes()
+    monkeypatch.setattr(paper_lifecycle, "_append_jsonl", lambda *_: pytest.fail("invalid append"))
+    monkeypatch.setattr(paper_lifecycle, "_write_json", lambda *_: pytest.fail("queue cleared"))
+    for _ in range(2):
+        result = paper_lifecycle.flush_falcon_paper_epoch_lifecycle_events()
+        assert result["ok"] is False and result["flushed_count"] == 0
+        assert original == (path.read_bytes(), log.read_bytes())
 
 
 def test_epoch_lifecycle_log_failure_keeps_durable_outbox_and_retries(

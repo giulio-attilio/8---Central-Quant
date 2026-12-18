@@ -337,7 +337,7 @@ def test_epoch_config_routes_paper_events_to_epoch_and_live_events_global():
     assert fake.set_calls == []
 
 
-def test_epoch_signal_and_event_histories_round_trip_only_through_epoch_keys():
+def test_epoch_pair_is_readable_but_cannot_be_appended_independently():
     legacy_events = [
         {"id": "legacy-paper", "execution_mode": "PAPER", "paper_epoch_id": "old"},
         {"id": "legacy-live", "execution_mode": "LIVE"},
@@ -368,7 +368,9 @@ def test_epoch_signal_and_event_histories_round_trip_only_through_epoch_keys():
         "execution_mode": "PAPER",
         "paper_epoch_id": epoch_id,
     }
-    assert namespace["redis_list_append"](signal_key, signal) is True
+    assert namespace["redis_list_append"](signal_key, signal) is False
+    assert namespace["redis_set_json"](signal_key, [signal]) is False
+    store.values[signal_key] = json.dumps([signal], ensure_ascii=False)
     assert namespace["get_signals"]() == [signal]
 
     event = {
@@ -376,11 +378,14 @@ def test_epoch_signal_and_event_histories_round_trip_only_through_epoch_keys():
         "execution_mode": "PAPER",
         "paper_epoch_id": epoch_id,
     }
-    assert namespace["redis_list_append"]("falcon:events", event) is True
+    assert namespace["redis_list_append"]("falcon:events", event) is False
+    assert namespace["redis_list_append"](event_key, event) is False
+    assert namespace["redis_set_json"](event_key, [event]) is False
+    store.values[event_key] = json.dumps([event], ensure_ascii=False)
     assert namespace["get_events"]() == [legacy_events[1], event]
 
     writes = [call[1] for call in store.set_calls]
-    assert writes == [signal_key, event_key]
+    assert not writes
     assert store.values[signal_key] == json.dumps([signal], ensure_ascii=False)
     assert store.values[event_key] == json.dumps([event], ensure_ascii=False)
     assert store.values["falcon:events"] == json.dumps(
@@ -769,7 +774,9 @@ def test_epoch_history_writer_accepts_only_current_paper_epoch():
     )
     signal = {"execution_mode": "PAPER", "paper_epoch_id": "e1"}
 
-    assert namespace["redis_list_append"](namespace["SIGNALS_KEY"], signal) is True
+    assert namespace["redis_list_append"](namespace["SIGNALS_KEY"], signal) is False
+    assert not fake.set_calls
+    assert namespace["redis_list_append"](namespace["TRADES_KEY"], signal) is True
     assert json.loads(fake.raw) == [signal]
 
 
@@ -790,7 +797,7 @@ def test_epoch_history_append_does_not_overwrite_after_read_failure():
     )
 
     assert namespace["redis_list_append"](
-        namespace["SIGNALS_KEY"],
+        namespace["TRADES_KEY"],
         {"execution_mode": "PAPER", "paper_epoch_id": "e1"},
     ) is False
     assert fake.set_calls == []
@@ -853,7 +860,7 @@ def test_epoch_history_requires_acknowledged_fresh_write():
     for result in (False, None):
         ns, store = _history_runtime("[]", set_result=result)
         row = {"execution_mode": "PAPER", "paper_epoch_id": "e1"}
-        assert ns["redis_list_append"](ns["SIGNALS_KEY"], row) is False
+        assert ns["redis_list_append"](ns["TRADES_KEY"], row) is False
         assert len(store.set_calls) == 1 and store.raw == "[]"
         assert ns["HEALTH"]["falcon_paper_epoch_routing_status"] == (
             "FALCON_PAPER_EPOCH_HISTORY_WRITE_UNCONFIRMED"
@@ -990,6 +997,8 @@ def test_manual_close_projection_requires_active_epoch_identity():
 def test_lock_order_has_no_redis_to_events_inversion():
     event_lock_callers = {
         "_append_falcon_event_bounded",
+        "_append_epoch_denial",
+        "_recover_epoch_redis_suffix",
         "redis_list_append",
         "record_event",
     }

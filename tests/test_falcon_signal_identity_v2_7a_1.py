@@ -452,13 +452,39 @@ def test_paper_latch_writer_failure_remains_fail_closed(monkeypatch):
     assert health["falcon_paper_persistence_latch_status"] == "WRITE_FAILED:OSError"
 
 
+def _clear_epoch_latch():
+    return dict(version="FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1",
+                paper_epoch_id="falcon-epoch-latch-test", reconciliation_required=False,
+                legacy_history_status="QUARANTINED_UNRECONCILED",
+                legacy_latch_sha256="a" * 64, source_commit="b" * 40)
+
+
+@pytest.mark.parametrize("bad", ["partial", "foreign", "reason", "duplicate", "memory"])
+def test_epoch_latch_read_cannot_clear_missing_or_conflicting_proof(tmp_path, bad):
+    payload = _clear_epoch_latch()
+    if bad == "partial":
+        del payload["source_commit"]
+    elif bad == "foreign":
+        payload["legacy_latch_sha256"] = "c" * 64
+    elif bad == "reason":
+        payload["reason"] = "FALCON_ACCEPTED_SIGNAL_RECONCILIATION_REQUIRED"
+    namespace, health, path, legacy, legacy_bytes = _load_epoch_latch_functions(tmp_path, payload=payload)
+    if bad == "duplicate":
+        path.write_bytes(b'{"reconciliation_required":true,' + path.read_bytes()[1:])
+    elif bad == "memory":
+        namespace["write_json_atomically"] = lambda *args: False
+        assert not namespace["falcon_persist_paper_persistence_latch"]("UNCONFIRMED")["ok"]
+        assert health["falcon_paper_persistence_reconciliation_required"] is True
+    before = path.read_bytes()
+    assert namespace["falcon_paper_persistence_reconciliation_required"]() is True
+    assert health["falcon_paper_persistence_reconciliation_required"] is True
+    assert path.read_bytes() == before and legacy.read_bytes() == legacy_bytes
+
+
 def test_epoch_latch_isolated_from_legacy_and_survives_restart(tmp_path):
     epoch_id = "falcon-epoch-latch-test"
-    initial_epoch_latch = {
-        "version": "FALCON_PAPER_EPOCH_PERSISTENCE_LATCH_V1",
-        "paper_epoch_id": epoch_id,
-        "reconciliation_required": False,
-    }
+    initial_epoch_latch = _clear_epoch_latch()
+    assert initial_epoch_latch["paper_epoch_id"] == epoch_id
     namespace, health, epoch_path, legacy_path, legacy_bytes = (
         _load_epoch_latch_functions(tmp_path, payload=initial_epoch_latch)
     )
