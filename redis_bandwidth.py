@@ -14,6 +14,7 @@ import re
 import threading
 import time
 from collections import deque
+from contextvars import ContextVar
 from datetime import date, datetime, timezone
 from typing import Any, Deque, Dict, Iterable, Mapping, Optional, Tuple
 
@@ -417,8 +418,163 @@ def _record_internal_error(exc: Exception) -> None:
         _last_error = f"{type(exc).__name__}: internal observability failure"
 
 
+_EPOCH_PROJECTION_READ = """-- falcon-paper-epoch-projection-v1
+return {redis.call('GET', KEYS[1]) or '', redis.call('PTTL', KEYS[1]),
+        redis.call('GET', KEYS[2]) or '', redis.call('PTTL', KEYS[2])}
+"""
+_epoch_read_request = ContextVar("falcon_epoch_read_request", default=None)
+_epoch_cas_request = ContextVar("falcon_epoch_cas_request", default=None)
+
+
+# Check both preimages and TTLs before the only mutating Redis command.
+_EPOCH_PROJECTION_WRITE = """-- falcon-paper-epoch-projection-v1
+    for i = 1, 2 do
+      local old = redis.call('GET', KEYS[i])
+      if ARGV[i + 4] == '0' then
+        if old then return 0 end
+      elseif ARGV[i + 4] ~= '1' or old ~= ARGV[i] or redis.call('PTTL', KEYS[i]) ~= -1 then
+        return 0
+      end
+    end
+    if ARGV[3] ~= '' then
+      redis.call('MSET', KEYS[1], ARGV[3], KEYS[2], ARGV[4])
+    else
+      redis.call('SET', KEYS[2], ARGV[4])
+    end
+    return 1
+    """
+
+
+def _epoch_projection_keys(epoch_id: str) -> list[str]:
+    if type(epoch_id) is not str or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{2,63}", epoch_id):
+        raise ValueError("FALCON_PAPER_EPOCH_ID_INVALID")
+    return [f"falcon:paper_epochs:{epoch_id}:{suffix}" for suffix in ("signals", "events")]
+
+
+def submit_falcon_epoch_recovery_once(client: Any, *, epoch_id: str, keys, args) -> int:
+    """One HTTP submission per guarded append, even on lost replies."""
+    target = _epoch_projection_keys(epoch_id)
+    if (type(keys) is not list or any(type(k) is not str for k in keys) or keys != target
+            or type(args) is not list or len(args) != 6 or any(type(a) is not str for a in args)
+            or not args[3] or args[4:] != ["1" if v else "0" for v in args[:2]]):
+        raise ValueError("FALCON_PAPER_EPOCH_RECOVERY_SUBMISSION_REFUSED")
+    # Do not forward caller-owned mutable lists or accept a caller-supplied script.
+    keys, args, script = target, args.copy(), _EPOCH_PROJECTION_WRITE
+    transport = getattr(getattr(client, "_http", None), "_client", None)
+    if not isinstance(transport, _RedisGetTimeoutHTTPClient) or _epoch_cas_request.get() is not None:
+        raise ValueError("FALCON_PAPER_EPOCH_RECOVERY_TRANSPORT_INVALID")
+    # Do not change retry settings on the shared client. An SDK retry must
+    # never repeat a CAS: even the old preimages can reappear after eviction.
+    request = (transport, ["EVAL", script, 2, *keys, *args])
+    scope = _epoch_cas_request.set(request)
+    try:
+        result = client.eval(script, keys=keys, args=args)
+        if type(result) is not int or _epoch_cas_request.get() != result:
+            raise ValueError("FALCON_PAPER_EPOCH_RECOVERY_RESPONSE_INVALID")
+        return result
+    finally:
+        _epoch_cas_request.reset(scope)
+
+
+def _epoch_verified_read(client, command, execute):
+    """Require one validated HTTP reply for this exact read, not just SDK output."""
+    transport = getattr(getattr(client, "_http", None), "_client", None)
+    if not isinstance(transport, _RedisGetTimeoutHTTPClient) or _epoch_read_request.get() is not None:
+        raise ValueError("FALCON_PAPER_EPOCH_REDIS_TRANSPORT_INVALID")
+    scope = _epoch_read_request.set((transport, command, None))
+    try:
+        sample = execute()
+        _, _, proof = _epoch_read_request.get()
+        if proof is None or proof is False or sample != proof:
+            raise ValueError("FALCON_PAPER_EPOCH_REDIS_RESPONSE_INVALID")
+        return sample
+    finally:
+        _epoch_read_request.reset(scope)
+
+
+def read_falcon_epoch_scan_page(client: Any, epoch_id: str, cursor: int):
+    _epoch_projection_keys(epoch_id)  # Reject wildcard or unscoped selectors before SCAN.
+    if type(cursor) is not int or not 0 <= cursor < 1 << 64:
+        raise ValueError("FALCON_PAPER_EPOCH_REDIS_SCAN_INVALID")
+    pattern = f"falcon:paper_epochs:{epoch_id}:*"
+    return _epoch_verified_read(
+        client, ["SCAN", str(cursor), "MATCH", pattern, "COUNT", 1000],
+        lambda: client.scan(cursor, match=pattern, count=1000),
+    )
+
+
+def read_falcon_epoch_projection(client: Any, epoch_id: str, *, caller: str) -> tuple[str, str]:
+    """Read the exact same pair during activation and runtime, never cache or split it."""
+    keys = _epoch_projection_keys(epoch_id)
+    sample = _epoch_verified_read(
+        client, ["EVAL_RO", _EPOCH_PROJECTION_READ, 2, *keys],
+        lambda: client.eval_ro(_EPOCH_PROJECTION_READ, keys=keys),
+    )
+    if type(sample) is not list or len(sample) != 4:
+        raise ValueError("FALCON_PAPER_EPOCH_SAMPLE_INVALID")
+    for raw, ttl in zip(sample[::2], sample[1::2]):
+        if type(raw) is not str or type(ttl) is not int or ttl != (-1 if raw else -2):
+            raise ValueError("FALCON_PAPER_EPOCH_SAMPLE_INVALID")
+    if instrumentation_enabled():
+        size = _payload_size(sample[0]) + _payload_size(sample[2])
+        _record_operation("EVAL_RO", "falcon:paper_epochs:projection", caller,
+                          bytes_in=size, bytes_out=len(_EPOCH_PROJECTION_READ) + sum(map(len, keys)),
+                          payload_bytes=size)
+    return sample[0], sample[2]
+
+
+def _epoch_response_result(response: Any) -> Any:
+    from falcon_paper_epoch_registry import epoch_json_loads
+
+    try:
+        if response.status_code != 200:
+            raise ValueError
+        body = epoch_json_loads(response.content.decode("utf-8"), integers_only=True)
+        if type(body) is not dict or set(body) != {"result"}:
+            raise ValueError
+        return body["result"]
+    except (ValueError, RecursionError, TypeError, AttributeError):
+        raise ValueError("FALCON_PAPER_EPOCH_REDIS_RESPONSE_INVALID") from None
+
+
+def _validate_epoch_read_response(response: Any, *, scan: bool):
+    """Decode independent evidence before the SDK drops fields or coerces values."""
+    import base64
+
+    def canonical_bytes(value: Any) -> bytes:
+        if type(value) is not str:
+            raise ValueError
+        raw = base64.b64decode(value, validate=True)
+        if base64.b64encode(raw).decode("ascii") != value:
+            raise ValueError
+        return raw
+
+    try:
+        result = _epoch_response_result(response)
+        if type(result) is not list:
+            raise ValueError
+        if scan:
+            if len(result) != 2 or type(result[1]) is not list:
+                raise ValueError
+            cursor = canonical_bytes(result[0])
+            if not re.fullmatch(rb"0|[1-9][0-9]{0,19}", cursor) or int(cursor) >= 1 << 64:
+                raise ValueError
+            return int(cursor), [canonical_bytes(key).decode("utf-8") for key in result[1]]
+        if len(result) != 4:
+            raise ValueError
+        pair = []
+        for encoded, ttl in zip(result[::2], result[1::2]):
+            value = canonical_bytes(encoded).decode("utf-8")
+            if type(ttl) is not int or ttl != (-1 if value else -2):
+                raise ValueError
+            pair.extend((value, ttl))
+        return pair
+    except (ValueError, RecursionError, TypeError, AttributeError):
+        raise ValueError("FALCON_PAPER_EPOCH_REDIS_RESPONSE_INVALID") from None
+
+
 class _RedisGetTimeoutHTTPClient:
-    """Add per-request network-inactivity timeouts to Upstash GET commands."""
+    """Bound GET and the Falcon PAPER epoch audit and projection operations."""
 
     def __init__(self, delegate: Any, *, timeout_seconds: float) -> None:
         self._delegate = delegate
@@ -426,15 +582,56 @@ class _RedisGetTimeoutHTTPClient:
 
     def post(self, url: str, *args: Any, **kwargs: Any) -> Any:
         command = kwargs.get("json")
-        if (
-            isinstance(command, (list, tuple))
-            and len(command) >= 1
-            and str(command[0]).upper() == "GET"
-        ):
-            # httpx.Client.post accepts a per-request `timeout`; HTTPX applies
-            # connect/read/write/pool inactivity limits. Bound every read on
-            # this client while leaving writes' timeout semantics unchanged.
+        reservation = _epoch_cas_request.get()
+        read = _epoch_read_request.get()
+        if read is not None:
+            transport, expected, proof = read
+            # Reject changed/repeated commands before I/O. Only a transport
+            # failure without a reply can be retried by the SDK.
+            _epoch_read_request.set((transport, expected, False))
+            if (transport is not self or proof is not None or reservation is not None
+                    or type(command) is not list or command != expected
+                    or any(type(x) is not type(y) for x, y in zip(command, expected))):
+                raise ValueError("FALCON_PAPER_EPOCH_REDIS_RESPONSE_INVALID")
             kwargs["timeout"] = self._timeout_seconds
+            try:
+                response = self._delegate.post(url, *args, **kwargs)
+            except Exception:
+                _epoch_read_request.set(read)
+                raise
+            proof = _validate_epoch_read_response(response, scan=expected[0] == "SCAN")
+            _epoch_read_request.set((transport, expected, proof))
+            return response
+        if not isinstance(command, (list, tuple)) or not command:
+            if reservation is not None:
+                raise ValueError("FALCON_PAPER_EPOCH_RECOVERY_SUBMISSION_REFUSED")
+            return self._delegate.post(url, *args, **kwargs)
+        scan = (len(command) == 6 and command[0] == "SCAN" and command[2] == "MATCH"
+                and isinstance(command[3], str) and command[3].startswith("falcon:paper_epochs:"))
+        projection = (len(command) >= 5 and command[2] == 2 and command[0] in ("EVAL_RO", "EVAL")
+                      and isinstance(command[1], str)
+                      and command[1].startswith("-- falcon-paper-epoch-projection-v1\n"))
+        if str(command[0]).upper() == "GET" or scan or projection:
+            # httpx.Client.post accepts a per-request `timeout`; HTTPX applies
+            # connect/read/write/pool inactivity limits. The projection CAS
+            # must tolerate lost responses; ordinary writes are unchanged.
+            kwargs["timeout"] = self._timeout_seconds
+        reading = projection and command[0] == "EVAL_RO"
+        writing = projection and command[0] == "EVAL"
+        if writing or reservation is not None:
+            if (not writing or not isinstance(reservation, tuple) or reservation[0] is not self
+                    or reservation[1] != command):
+                raise ValueError("FALCON_PAPER_EPOCH_RECOVERY_SUBMISSION_REFUSED")
+            # Consume the reservation before I/O, even if the request raises.
+            _epoch_cas_request.set("SUBMITTED")
+            response = self._delegate.post(url, *args, **kwargs)
+            result = _epoch_response_result(response)
+            if type(result) is not int or result not in (0, 1):
+                raise ValueError("FALCON_PAPER_EPOCH_RECOVERY_RESPONSE_INVALID")
+            _epoch_cas_request.set(result)
+            return response
+        if scan or reading:
+            raise ValueError("FALCON_PAPER_EPOCH_REDIS_READ_UNBOUND")
         return self._delegate.post(url, *args, **kwargs)
 
     def close(self) -> Any:

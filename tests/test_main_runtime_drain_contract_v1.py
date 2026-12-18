@@ -327,6 +327,7 @@ def test_worker_start_failure_aborts_before_starting_later_bots_and_redacts_erro
         "MEMORY_GC_THRESHOLD_MB": 10_000,
         "force_gc_if_needed": lambda *_args, **_kwargs: None,
         "_central_missing_enabled_bot_modules": lambda: [],
+        "_central_bot_uses_local_risk_endpoint": lambda _key, _module: False,
     }
     exec(
         compile(ast.Module(body=[start_enabled_bots], type_ignores=[]), "main.py", "exec"),
@@ -373,6 +374,7 @@ def test_missing_later_worker_hook_aborts_and_does_not_start_following_bots():
         "MEMORY_GC_THRESHOLD_MB": 10_000,
         "force_gc_if_needed": lambda *_args, **_kwargs: None,
         "_central_missing_enabled_bot_modules": lambda: [],
+        "_central_bot_uses_local_risk_endpoint": lambda _key, _module: False,
     }
     exec(
         compile(
@@ -417,6 +419,7 @@ def test_incomplete_enabled_import_set_aborts_before_any_worker_starts():
         "MEMORY_GC_THRESHOLD_MB": 10_000,
         "force_gc_if_needed": lambda *_args, **_kwargs: None,
         "_central_missing_enabled_bot_modules": lambda: ["SECOND"],
+        "_central_bot_uses_local_risk_endpoint": lambda _key, _module: False,
     }
     exec(
         compile(
@@ -435,6 +438,11 @@ def test_incomplete_enabled_import_set_aborts_before_any_worker_starts():
 
 def test_persistent_registry_startup_admission_requires_mount_file_and_schema():
     tree = ast.parse(_source(ROOT / "main.py"))
+    shape = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_trpsf_v1_registry_shape_errors"
+    )
     gate = next(
         node for node in tree.body
         if isinstance(node, ast.FunctionDef)
@@ -479,9 +487,8 @@ def test_persistent_registry_startup_admission_requires_mount_file_and_schema():
         "os": FakeOs,
         "_trpsf_v1_active_file": lambda: active_path[0],
         "_trpsf_v1_read_json": lambda _path: registry,
-        "_trpsf_v1_registry_shape_errors": lambda _registry: [],
     }
-    exec(compile(ast.Module(body=[gate], type_ignores=[]), "main.py", "exec"), namespace)
+    exec(compile(ast.Module(body=[shape, gate], type_ignores=[]), "main.py", "exec"), namespace)
     admission = namespace["_central_persistent_registry_startup_admission_v1"]
 
     assert admission()["status"] == "PERSISTENT_DATA_MOUNT_NOT_VERIFIED"
@@ -491,6 +498,23 @@ def test_persistent_registry_startup_admission_requires_mount_file_and_schema():
 
     FakePath.file_available = True
     assert admission()["status"] == "PERSISTENT_TRADE_REGISTRY_READY"
+    valid = dict(registry, ok=True, closed_trades={"historical": {"symbol": "BTCUSDT"}})
+    registry = valid.copy()
+    assert admission()["status"] == "PERSISTENT_TRADE_REGISTRY_READY"
+    for override in (
+        {"open_trades": None}, {"closed_trades": None}, {"open_trades": []},
+        {"open_trades": {"bad": None}}, {"closed_trades": [None]},
+        {"version": "  "}, {"version": None}, {"ok": False}, {"ok": "true"}, {"ok": 1},
+    ):
+        registry = {**valid, **override}
+        assert admission() == {
+            "ok": False, "status": "PERSISTENT_TRADE_REGISTRY_INVALID_SHAPE"
+        }, override
+    registry = valid
+
+    active_path[0] = "/data/elsewhere/../trade_registry.json"
+    assert admission()["status"] == "PERSISTENT_REGISTRY_PATH_REDIRECTED"
+    active_path[0] = "/data/trade_registry.json"
 
     namespace["_trpsf_v1_registry_shape_errors"] = lambda _registry: ["OPEN_TRADES_INVALID_SHAPE"]
     assert admission()["status"] == "PERSISTENT_TRADE_REGISTRY_INVALID_SHAPE"

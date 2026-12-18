@@ -3577,6 +3577,42 @@ def consultar_central_risk_manager(sinal, motivo="ENTRY"):
     }
 
     try:
+        dispatcher = globals().get("CENTRAL_CAN_OPEN_TRADE_DISPATCH")
+        if EXECUTION_MODE in {"PAPER", "VERIFY"} and callable(dispatcher):
+            try:
+                from local_risk_dispatch import checked_local_risk_decision
+
+                data = checked_local_risk_decision(dispatcher(payload))
+            except Exception:
+                data = {
+                    "allowed": False,
+                    "decision": "DENY",
+                    "reasons": ["CENTRAL_LOCAL_RISK_UNAVAILABLE"],
+                    "warnings": [],
+                    "source": "in_process_error",
+                    "payload": payload,
+                }
+            if data is None:
+                data = {
+                    "allowed": False,
+                    "decision": "DENY",
+                    "reasons": ["Resposta inválida do despacho local da Central"],
+                    "warnings": [],
+                    "source": "in_process_invalid_response",
+                    "payload": payload,
+                }
+            data["decision"] = "ALLOW" if data["allowed"] else "DENY"
+            data.setdefault("source", "central_in_process")
+            data.setdefault("payload", payload)
+            data["dispatch_transport"] = "IN_PROCESS"
+            sinal["risk_precheck_allowed"] = data["allowed"]
+            sinal["risk_precheck_decision"] = data["decision"]
+            sinal["risk_precheck_at"] = data_hora_sp_str()
+            sinal["risk_precheck_payload"] = payload
+            sinal["risk_precheck_reasons"] = data.get("reasons") or data.get("reason") or []
+            sinal["risk_precheck_warnings"] = data.get("warnings") or []
+            return data
+
         response = requests.post(
             url,
             json=payload,

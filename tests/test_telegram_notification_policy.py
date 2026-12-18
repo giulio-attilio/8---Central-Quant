@@ -4,6 +4,7 @@ import ast
 import builtins
 import copy
 import os
+import re
 import socket
 from pathlib import Path
 from types import SimpleNamespace
@@ -490,6 +491,113 @@ def _compile_main_function(function_name: str, namespace: dict):
     return namespace[function_name]
 
 
+def test_central_telegram_polling_redacts_credentials_from_response_and_exception():
+    token = "123456:fake-secret-token"
+    leak = f"https://api.telegram.org/bot{token}/getUpdates"
+    namespace = {
+        "re": re,
+        "requests": SimpleNamespace(
+            get=lambda *_args, **_kwargs: SimpleNamespace(
+                status_code=502,
+                text=f"upstream failed for {leak}",
+            )
+        ),
+    }
+    redact = _compile_main_function("_central_telegram_redact_error", namespace)
+    poll = _compile_main_function("telegram_get_updates_for_token", namespace)
+
+    _, response_error = poll(token)
+    exception_error = redact(f"connection failed for {leak}", token)
+
+    assert token not in response_error
+    assert leak not in response_error
+    assert "[REDACTED]" in response_error
+    assert token not in exception_error
+    assert leak not in exception_error
+    assert "connection failed" in exception_error
+
+    def fail_with_secret_url(*_args, **_kwargs):
+        raise RuntimeError(f"connection failed for {leak}")
+
+    namespace["requests"].get = fail_with_secret_url
+    _, polling_exception_error = poll(token)
+    assert token not in polling_exception_error
+    assert leak not in polling_exception_error
+    assert "connection failed" in polling_exception_error
+
+    printed = []
+    namespace["requests"].get = lambda *_args, **_kwargs: SimpleNamespace(
+        status_code=502,
+        text=f"upstream failed for {leak}",
+    )
+    namespace["print"] = lambda *parts: printed.append(parts)
+    drain = _compile_main_function("telegram_drain_pending_updates", namespace)
+    assert drain(token) is None
+    drain_log = " ".join(str(part) for call in printed for part in call)
+    assert token not in drain_log
+    assert leak not in drain_log
+    assert "[REDACTED]" in drain_log
+
+    printed.clear()
+    namespace.update(
+        {
+            "TELEGRAM_CHUNK_SIZE": 4096,
+            "split_telegram_text": lambda value, _size: [value],
+            "_is_duplicate_recent_central_send": lambda *_args, **_kwargs: False,
+            "time": SimpleNamespace(sleep=lambda *_args, **_kwargs: None),
+        }
+    )
+    send = _compile_main_function("telegram_send_with_token", namespace)
+    namespace["requests"].post = lambda *_args, **_kwargs: SimpleNamespace(
+        status_code=502,
+        text=f"upstream failed for {leak}",
+    )
+    assert send(token, "chat", "safe test") is False
+    send_log = " ".join(str(part) for call in printed for part in call)
+    assert token not in send_log
+    assert leak not in send_log
+    assert "[REDACTED]" in send_log
+
+    printed.clear()
+
+    def fail_send_with_secret_url(*_args, **_kwargs):
+        raise RuntimeError(f"connection failed for {leak}")
+
+    namespace["requests"].post = fail_send_with_secret_url
+    assert send(token, "chat", "safe test") is False
+    send_exception_log = " ".join(str(part) for call in printed for part in call)
+    assert token not in send_exception_log
+    assert leak not in send_exception_log
+    assert "[REDACTED]" in send_exception_log
+
+
+def test_falcon_telegram_health_errors_redact_bot_token():
+    token = "123456:fake-falcon-secret"
+    leak = f"https://api.telegram.org/bot{token}/getUpdates"
+
+    def fail_with_secret_url(*_args, **_kwargs):
+        raise RuntimeError(f"connection failed for {leak}")
+
+    namespace = {
+        "re": re,
+        "TOKEN": token,
+        "CHAT_ID": "chat",
+        "HEALTH": {},
+        "requests": SimpleNamespace(post=fail_with_secret_url, get=fail_with_secret_url),
+    }
+    redact = _compile_falcon_function("_falcon_redact_telegram_error", namespace)
+    send = _compile_falcon_function("send_telegram", namespace)
+    poll = _compile_falcon_function("telegram_get_updates", namespace)
+
+    assert redact(f"error: {leak}", token).find(token) == -1
+    assert send("test message") is False
+    assert poll() == []
+    rendered_health = " ".join(str(value) for value in namespace["HEALTH"].values())
+    assert token not in rendered_health
+    assert leak not in rendered_health
+    assert "[REDACTED]" in rendered_health
+
+
 def _main_function_node(function_name: str):
     source = (ROOT / "main.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -544,6 +652,7 @@ def test_reports_only_mode_returns_static_message_from_central_telegram_loop(mon
         "time": SimpleNamespace(sleep=lambda *_args, **_kwargs: None),
         "print": lambda *_args, **_kwargs: None,
         "_is_duplicate_recent_central_command": lambda *_args, **_kwargs: False,
+        "_central_telegram_command_authorized": lambda *_args, **_kwargs: True,
         "_central_command_title": forbidden,
         "build_central_command_reply": forbidden,
         "bot_health": forbidden,
@@ -600,6 +709,7 @@ def test_reports_only_mode_returns_static_message_from_bot_router_loop(monkeypat
         "time": SimpleNamespace(sleep=lambda *_args, **_kwargs: None),
         "print": lambda *_args, **_kwargs: None,
         "_is_duplicate_recent_bot_command": lambda *_args, **_kwargs: False,
+        "_central_telegram_command_authorized": lambda *_args, **_kwargs: True,
         "get_bot_module": forbidden,
         "build_command_reply_for_module": forbidden,
         "load_events": forbidden,
@@ -795,6 +905,7 @@ def test_health_route_uses_light_projection_and_is_forbidden_from_heavy_paths():
             "include_trades": include_trades,
             "health_light": kwargs.get("health_light"),
         },
+        "_central_trade_registry_scope_metadata": lambda: {},
         "automatic_daily_summaries_health": lambda: {
             "auto_daily_summaries_enabled": False,
         },
@@ -925,6 +1036,7 @@ def test_health_request_context_never_reads_closed_trades_or_calls_heavy_depende
             kwargs
         )
         or {"ok": True, "read_only_snapshot": True},
+        "_central_trade_registry_scope_metadata": lambda: {},
         "automatic_daily_summaries_health": lambda: {},
         "central_daily_scheduler_health": lambda: {},
         "telegram_notification_policy_health": lambda: {

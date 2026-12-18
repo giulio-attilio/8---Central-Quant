@@ -613,7 +613,7 @@ def test_startup_scan_is_one_shot_and_precedes_runtime_append():
     source = (ROOT / "main.py").read_text(encoding="utf-8")
     assert source.count("run_startup_disk_forensics(") == 1
     assert source.index("STARTUP_DISK_FORENSICS_RESULT = run_startup_disk_forensics(") < source.index(
-        "CENTRAL_DATA_DIR.mkdir("
+        "CENTRAL_DATA_DIR_READY = _ensure_guarded_paper_data_dir(CENTRAL_DATA_DIR)"
     )
     assert source.index("STARTUP_DISK_FORENSICS_RESULT = run_startup_disk_forensics(") < source.index(
         "runtime_stability_v1_record_startup()"
@@ -707,6 +707,7 @@ def test_main_health_uses_cached_projection_without_scan():
     namespace = {
         "central_watchdog_status": lambda: {"ok": True},
         "central_trade_registry_snapshot": lambda include_trades=False, **_kwargs: {},
+        "_central_trade_registry_scope_metadata": lambda: {},
         "automatic_daily_summaries_health": lambda: {},
         "automatic_learning_refresh_health": lambda **kwargs: {},
         "LEARNING_AUTO_REFRESH_SECONDS": 900,
@@ -729,6 +730,9 @@ def test_import_and_scan_failures_are_fail_open_in_main():
     import_end = source.index("try:\n    import fcntl", import_start)
     assert "except Exception" in source[import_start:import_end]
     scan_start = source.index("if STARTUP_DISK_FORENSICS_LOADED")
-    scan_end = source.index("CENTRAL_DATA_DIR.mkdir", scan_start)
+    scan_end = source.index(
+        "CENTRAL_DATA_DIR_READY = _ensure_guarded_paper_data_dir(CENTRAL_DATA_DIR)",
+        scan_start,
+    )
     assert "except Exception" in source[scan_start:scan_end]
     assert '"ok": False' in source[scan_start:scan_end]

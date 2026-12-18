@@ -1866,6 +1866,34 @@ def central_can_open_trade(sig):
         return {"allowed": True, "decision": "ALLOW", "reasons": ["PREDATOR_REQUIRE_CENTRAL_RISK=false"], "payload": payload}
 
     try:
+        dispatcher = globals().get("CENTRAL_CAN_OPEN_TRADE_DISPATCH")
+        if PREDATOR_MODE in {"PAPER", "VERIFY"} and callable(dispatcher):
+            try:
+                from local_risk_dispatch import checked_local_risk_decision
+
+                data = checked_local_risk_decision(dispatcher(payload))
+            except Exception:
+                return {
+                    "allowed": False,
+                    "decision": "DENY",
+                    "reasons": ["CENTRAL_LOCAL_RISK_UNAVAILABLE"],
+                    "warnings": [],
+                    "dispatch_transport": "IN_PROCESS",
+                    "payload": payload,
+                }
+            if data is None:
+                return {
+                    "allowed": False,
+                    "decision": "DENY",
+                    "status": "PREDATOR_CENTRAL_RISK_INVALID_IN_PROCESS_RESULT",
+                    "reasons": ["Central in-process risk result is invalid."],
+                    "payload": payload,
+                }
+            data = dict(data)
+            data["payload"] = payload
+            data["dispatch_transport"] = "IN_PROCESS"
+            return data
+
         r = requests.post(
             f"{CENTRAL_BASE_URL}/can_open_trade",
             json=payload,

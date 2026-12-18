@@ -101,7 +101,9 @@ def test_turtle_management_loop_tracks_cycle_and_exits_after_drain():
 
     guarded_try = next(node for node in loop.body if isinstance(node, ast.Try))
     assert calls(guarded_try, "leave_management_cycle")
-    assert calls(guarded_try.finalbody[0], "leave_management_cycle")
+    assert any(
+        calls(node, "leave_management_cycle") for node in guarded_try.finalbody
+    )
 
     drain_if = next(
         node
@@ -137,7 +139,9 @@ def test_falcon_management_loop_tracks_cycle_and_exits_after_drain():
     assert calls(admission_if, "try_enter_management_cycle")
 
     guarded_try = next(node for node in loop.body if isinstance(node, ast.Try))
-    assert calls(guarded_try.finalbody[0], "leave_management_cycle")
+    assert any(
+        calls(node, "leave_management_cycle") for node in guarded_try.finalbody
+    )
 
     drain_if = next(
         node

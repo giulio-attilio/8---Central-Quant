@@ -418,7 +418,11 @@ def _infer_symbol(trade: Dict[str, Any]) -> str:
     return str(trade.get("symbol") or trade.get("ticker") or "").strip().upper()
 
 
-def evaluate_trade_against_policies(trade: Dict[str, Any]) -> Dict[str, Any]:
+def evaluate_trade_against_policies(
+    trade: Dict[str, Any],
+    *,
+    active_policies: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     """
     Retorna decisao executiva para um trade hipotetico/real.
     Nao executa nada. Apenas avalia.
@@ -438,7 +442,13 @@ def evaluate_trade_against_policies(trade: Dict[str, Any]) -> Dict[str, Any]:
     size_multiplier = 1.0
     max_risk_pct: Optional[float] = None
 
-    for p in get_active_policies():
+    policy_rows = get_active_policies() if active_policies is None else active_policies
+    if not isinstance(policy_rows, list) or any(
+        not isinstance(policy, dict) for policy in policy_rows
+    ):
+        raise ValueError("EXECUTIVE_POLICY_SNAPSHOT_INVALID")
+
+    for p in policy_rows:
         code = str(p.get("code") or "").upper()
         payload = p.get("payload") if isinstance(p.get("payload"), dict) else {}
         applied_policy = {"code": code, "title": p.get("title"), "level": p.get("level")}
@@ -537,7 +547,7 @@ def evaluate_trade_against_policies(trade: Dict[str, Any]) -> Dict[str, Any]:
             "bot": bot,
             "setup": setup,
         },
-        "active_policy_count": len(get_active_policies()),
+        "active_policy_count": len(policy_rows),
         "version": EXECUTIVE_POLICY_MANAGER_VERSION,
         "generated_at": _now_str(),
     }

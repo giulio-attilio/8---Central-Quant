@@ -167,6 +167,10 @@ def canonical_falcon_signal_identity_material(
     }
 
 
+def _canonical_json(material: dict[str, Any]) -> str:
+    return json.dumps(material, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+
+
 def build_falcon_signal_identity(
     signal: Mapping[str, Any], *, birth_facts: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -175,9 +179,7 @@ def build_falcon_signal_identity(
     material = canonical_falcon_signal_identity_material(
         signal, birth_facts=birth_facts
     )
-    canonical_json = json.dumps(
-        material, ensure_ascii=True, sort_keys=True, separators=(",", ":")
-    )
+    canonical_json = _canonical_json(material)
     digest = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest().upper()
     position_side = _position_side_provenance(signal)
 
@@ -189,6 +191,9 @@ def build_falcon_signal_identity(
             "mechanism": FALCON_SIGNAL_IDENTITY_MECHANISM,
             "identity_version": FALCON_SIGNAL_IDENTITY_VERSION,
             "canonical_material_sha256": digest,
+            # Retain the exact immutable preimage, never reconstruct missing
+            # historical facts from an ID, an alert or a later position.
+            "canonical_material_json": canonical_json,
             "canonical_material_fields": list(_CANONICAL_MATERIAL_FIELDS),
             "factual_signal_birth_basis": FALCON_SIGNAL_BIRTH_BASIS,
             "legacy_signal_id_equivalence": "NOT_ASSUMED",
@@ -248,6 +253,105 @@ def falcon_signal_identity_receipt(signal: Any) -> dict[str, str] | None:
     return {"version": FALCON_SIGNAL_IDENTITY_VERSION, "sha256": digest}
 
 
+def falcon_birth_matches(
+    fields: Mapping[str, Any], material_json: Any, digest: str, *, plan: bool = False
+) -> bool:
+    """Verify the original V2.7A.1 facts, not a signature or historical proof."""
+    if not isinstance(material_json, str) or len(material_json) > 4096:
+        return False
+    try:
+        if hashlib.sha256(material_json.encode("ascii")).hexdigest().upper() != digest:
+            return False
+        material = json.loads(material_json)
+        strategy = material["strategy"]
+        candle = material["closed_candle"]
+        orb = material["orb_range"]
+        # Reuse the issuer's schema and encoding; a self-consistent hash over
+        # missing, duplicate, extra or non-canonical fields is not a birth.
+        facts = {
+            **{"closed_candle_" + key: value for key, value in candle.items()},
+            **{"orb_range_" + key: value for key, value in orb.items()},
+        }
+        if any(not isinstance(value, str) or len(value) > 512
+               for value in (*facts.values(), *strategy.values())):
+            return False
+        if any("e" in facts[key].lower() for key in (
+            "closed_candle_close", "closed_candle_high", "closed_candle_low",
+            "orb_range_high", "orb_range_low",
+        )):
+            return False
+        rebuilt = canonical_falcon_signal_identity_material(strategy, birth_facts=facts)
+        if _canonical_json(rebuilt) != material_json:
+            return False
+        symbol, side = strategy["symbol"], strategy["side"]
+        if plan:
+            symbol = symbol.replace("/", "").replace(":USDT", "")
+            side = {"BUY": "LONG", "SELL": "SHORT"}.get(side, side)
+            if fields["symbol"] != symbol or fields["side"] != side or type(fields["entry"]) is not float:
+                return False
+        if (
+            _required_text(fields["symbol"], "symbol", uppercase=True) != symbol
+            or _required_text(fields["side"], "side", uppercase=True) != side
+            or _required_text(fields["setup"], "setup", uppercase=True) != strategy["setup"]
+            or fields["ny_date"] != strategy["ny_date"]
+            or fields["timeframe"] != strategy["timeframe"]
+            or _integer_text(fields["signal_ts"], "signal_ts") != candle["ts"]
+            or _number_text(fields["entry"], "entry") != candle["close"]
+        ):
+            return False
+        for name, normalize in (
+            ("high", _number_text), ("low", _number_text), ("minutes", _integer_text),
+            ("start_ny", _required_text), ("end_ny", _required_text),
+        ):
+            key = "range_" + name
+            if key in fields and normalize(fields[key], key) != orb[name]:
+                return False
+        return True
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RecursionError):
+        return False
+
+
+def validate_falcon_signal_epoch_freshness(
+    signal: Any, signal_candle_cutoff_ms: Any
+) -> dict[str, Any]:
+    """Check identity receipt shape and closed-candle epoch freshness.
+
+    This is a structural/replay-boundary check, not a digital signature or
+    proof of an external historical source. Callers must keep their other
+    admission and state-routing gates in force.
+    """
+    cutoff = signal_candle_cutoff_ms
+    if isinstance(cutoff, bool) or not isinstance(cutoff, int) or cutoff <= 0:
+        return {"ok": False, "status": "FALCON_PAPER_EPOCH_SIGNAL_CUTOFF_INVALID"}
+
+    if not isinstance(signal, Mapping):
+        return {"ok": False, "status": "FALCON_SIGNAL_IDENTITY_MISSING"}
+    if not signal.get("signal_id") and not signal.get("signal_identity_version"):
+        return {"ok": False, "status": "FALCON_SIGNAL_IDENTITY_MISSING"}
+    receipt = falcon_signal_identity_receipt(signal)
+    if receipt is None:
+        return {"ok": False, "status": "FALCON_SIGNAL_IDENTITY_INVALID"}
+
+    signal_ts = signal.get("signal_ts")
+    if isinstance(signal_ts, bool) or not isinstance(signal_ts, int) or signal_ts <= 0:
+        return {"ok": False, "status": "FALCON_SIGNAL_CANDLE_TIMESTAMP_INVALID"}
+    if signal_ts <= cutoff:
+        return {"ok": False, "status": "FALCON_SIGNAL_CANDLE_PRECEDES_EPOCH_CUTOFF"}
+    if not falcon_birth_matches(
+        signal, signal["signal_identity_provenance"].get("canonical_material_json"),
+        receipt["sha256"],
+    ):
+        return {"ok": False, "status": "FALCON_SIGNAL_BIRTH_MISMATCH"}
+
+    return {
+        "ok": True,
+        "status": "FALCON_SIGNAL_IDENTITY_AND_EPOCH_FRESHNESS_VALIDATED",
+        "identity_receipt_version": receipt["version"],
+        "signal_ts": signal_ts,
+        "signal_candle_cutoff_ms": cutoff,
+    }
+
+
 __all__ = [
     "FALCON_SIGNAL_BIRTH_BASIS",
     "FalconSignalIdentityConstructionError",
@@ -258,5 +362,7 @@ __all__ = [
     "attach_falcon_signal_identity",
     "build_falcon_signal_identity",
     "canonical_falcon_signal_identity_material",
+    "falcon_birth_matches",
     "falcon_signal_identity_receipt",
+    "validate_falcon_signal_epoch_freshness",
 ]

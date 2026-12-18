@@ -70,7 +70,7 @@ def test_source_hashes_chain_to_the_upstream_patch_plan(anchor_inputs: dict) -> 
 def test_fresh_read_and_insertion_seam_markers_are_exact(anchor_inputs: dict) -> None:
     observed = anchor_inputs["source_anchor_evidence"]["observed_anchors"]
     by_id = {item["writer_id"]: item for item in observed}
-    assert by_id["TRADE_REGISTRY_LOAD_INITIALIZE_OR_MIGRATE"]["fresh_marker"] == "REGISTRY_STORAGE_STATE_GUARD"
+    assert by_id["TRADE_REGISTRY_LOAD_INITIALIZE_OR_MIGRATE"]["fresh_marker"] == "PAPER_FILE_EXISTS_GUARD"
     assert by_id["MAIN_PERSISTENCE_RESTORE_LATEST_SNAPSHOT"]["fresh_marker"] == "REGISTRY_SNAPSHOT_READ_CALL"
     assert by_id["MAIN_TRADE_REGISTRY_STORAGE_BOOTSTRAP"]["fresh_marker"] == "RAW_REGISTRY_READ_CALL"
     assert by_id["TRADE_REGISTRY_RESET"]["fresh_marker"] is None
@@ -87,7 +87,7 @@ def test_all_authoritative_writes_still_have_expected_markers(anchor_inputs: dic
         "ATOMIC_JSON_WRITE_CALL",
         "ATOMIC_JSON_WRITE_CALL",
         "ATOMIC_JSON_WRITE_CALL",
-        "EVENT_APPEND_WRITE_CALL",
+        "AUDIT_EVENT_APPEND_HELPER_CALL",
     ]
     load = next(item for item in observed if item["writer_id"] == "TRADE_REGISTRY_LOAD_INITIALIZE_OR_MIGRATE")
     assert load["write_markers"] == ["REGISTRY_SAVE_CALL", "REGISTRY_SAVE_CALL"]
@@ -104,11 +104,11 @@ def test_all_authoritative_writes_still_have_expected_markers(anchor_inputs: dic
 def test_existing_process_local_lock_markers_are_exact(anchor_inputs: dict) -> None:
     observed = anchor_inputs["source_anchor_evidence"]["observed_anchors"]
     locks = {item["writer_id"]: item["local_lock_marker"] for item in observed if item["local_lock_marker"] is not None}
-    assert len(locks) == 18
-    assert list(locks.values()).count("WITH_MODULE_RLOCK") == 7
+    assert len(locks) == 19
+    assert list(locks.values()).count("WITH_MODULE_RLOCK") == 8
     assert list(locks.values()).count("WITH_C3_BEFORE_LOCAL_LOCK") == 11
     assert all(item["coordinator_scope_verified"] is True for item in observed if item["component"] == "main.py")
-    assert "TRADE_REGISTRY_RESET" not in locks
+    assert locks["TRADE_REGISTRY_RESET"] == "WITH_MODULE_RLOCK"
 
 
 def test_commit_guards_are_observed_without_source_content(anchor_inputs: dict) -> None:

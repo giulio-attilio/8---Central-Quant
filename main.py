@@ -104,6 +104,7 @@ CENTRAL_DATA_DIR = _resolve_central_data_dir()
 os.environ["CENTRAL_DATA_DIR"] = str(CENTRAL_DATA_DIR)
 
 from paper_state_storage import (
+    PAPER_STATE_LOCK as _paper_diagnostic_lock,
     append_paper_text as _append_guarded_paper_text,
     ensure_paper_data_dir as _ensure_guarded_paper_data_dir,
     fsync_paper_directory as _fsync_guarded_paper_directory,
@@ -689,6 +690,8 @@ from execution_pipeline_status import (
 from paper_executor_integrated import (
     paper_integrated_health,
     get_paper_integrated_open_positions,
+    get_falcon_paper_epoch_positions,
+    get_falcon_paper_epoch_state,
     read_paper_integrated_log,
 )
 from paper_lifecycle import (
@@ -2811,6 +2814,96 @@ def _central_missing_enabled_bot_modules():
     ]
 
 
+def _central_bot_uses_local_risk_endpoint(bot_key, module):
+    """Allow in-process risk dispatch only for official non-LIVE bots targeting this service."""
+    key = str(bot_key or "").upper().strip()
+    expected_modules = {
+        "COBRA": "central_bots.cobra",
+        "DONKEY": "central_bots.donkey",
+        "FALCON": "central_bots.falcon",
+        "MEME": "central_bots.meme",
+        "PREDATOR": "central_bots.predator",
+        "TRENDPRO": "central_bots.trendpro",
+        "TURTLE": "central_bots.turtle",
+    }
+    expected_module = expected_modules.get(key)
+    if expected_module is None or getattr(module, "__name__", None) != expected_module:
+        return False
+
+    if key == "TURTLE":
+        if not bool(getattr(module, "TURTLE_RISK_GUARD_CONNECTOR_ENABLED", False)):
+            return False
+        mode = "PAPER" if callable(
+            getattr(module, "build_turtle_risk_guard_payload", None)
+        ) else ""
+    else:
+        mode_name = {
+            "FALCON": "FALCON_MODE",
+            "PREDATOR": "PREDATOR_MODE",
+            "MEME": "MEME_EXECUTION_MODE",
+        }.get(key, "EXECUTION_MODE")
+        mode = str(getattr(module, mode_name, "") or "").upper().strip()
+    if mode not in {"PAPER", "VERIFY"}:
+        return False
+
+    try:
+        expected_port = int(str(os.environ.get("PORT", "10000")).strip())
+        if not 1 <= expected_port <= 65535:
+            return False
+        if key == "FALCON":
+            endpoint = str(getattr(module, "CENTRAL_CAN_OPEN_TRADE_URL", "") or "")
+        elif key in {"PREDATOR", "MEME"}:
+            base_url = str(getattr(module, "CENTRAL_BASE_URL", "") or "").rstrip("/")
+            endpoint = f"{base_url}/can_open_trade"
+        elif key == "TURTLE":
+            endpoint = str(getattr(module, "TURTLE_RISK_GUARD_URL", "") or "")
+        else:
+            url_provider = getattr(module, "central_can_open_trade_url", None)
+            if not callable(url_provider):
+                return False
+            endpoint = str(url_provider() or "")
+        parsed = urlsplit(endpoint)
+        endpoint_valid = bool(
+            parsed.scheme in {"http", "https"}
+            and parsed.hostname
+            and parsed.path == "/can_open_trade"
+            and parsed.username is None
+            and parsed.password is None
+            and not parsed.query
+            and not parsed.fragment
+        )
+        if not endpoint_valid:
+            return False
+        if (
+            parsed.scheme == "http"
+            and parsed.hostname in {"127.0.0.1", "::1"}
+            and parsed.port == expected_port
+        ):
+            return True
+
+        # Some bundled bots use the service's public Render URL for their
+        # self-call. Bind only when that origin exactly matches Render's
+        # runtime-provided URL for this same service.
+        public_base_url = str(os.environ.get("RENDER_EXTERNAL_URL", "") or "")
+        if not public_base_url:
+            return False
+        public_base = urlsplit(public_base_url)
+        return bool(
+            public_base.scheme in {"http", "https"}
+            and public_base.hostname
+            and public_base.path in {"", "/"}
+            and public_base.username is None
+            and public_base.password is None
+            and not public_base.query
+            and not public_base.fragment
+            and parsed.scheme == public_base.scheme
+            and parsed.hostname == public_base.hostname
+            and parsed.port == public_base.port
+        )
+    except (TypeError, ValueError):
+        return False
+
+
 def start_enabled_bots():
     print("BOT STARTUP PHASE: enter_config_loop", flush=True)
     for key, cfg in BOT_CONFIGS.items():
@@ -2821,10 +2914,7 @@ def start_enabled_bots():
             continue
         try:
             memory_profile_step(f"before_load_bot_{key}")
-            print(
-                f"BOT STARTUP LOAD BEGIN: {key} module={cfg['module']}",
-                flush=True,
-            )
+            print(f"BOT STARTUP LOAD BEGIN: {key} module={cfg['module']}", flush=True)
             LOADED_BOTS[key] = load_bot(key, cfg)
             print(f"BOT STARTUP IMPORT COMPLETE: {key}")
             try:
@@ -2855,6 +2945,14 @@ def start_enabled_bots():
             "CENTRAL_BOT_IMPORT_STARTUP_INCOMPLETE:"
             + ",".join(missing_enabled_modules)
         )
+    for key, module in LOADED_BOTS.items():
+        if _central_bot_uses_local_risk_endpoint(key, module):
+            module.CENTRAL_CAN_OPEN_TRADE_DISPATCH = can_open_trade_decision
+            print(
+                f"BOT RISK DISPATCH: {key} uses in-process Central provider "
+                "for PAPER/VERIFY; HTTP route remains available to external callers",
+                flush=True,
+            )
     print("BOT STARTUP PHASE: enter_worker_launch", flush=True)
     for key, cfg in BOT_CONFIGS.items():
         if not env_bool(cfg["enabled_env"], default=False):
@@ -2868,6 +2966,9 @@ def start_enabled_bots():
             LOADED_BOTS.pop(key, None)
             print(f"BOT STARTUP WORKERS BLOCKED: {key} missing start hook", flush=True)
             raise RuntimeError(f"CENTRAL_BOT_START_HOOK_MISSING:{key}")
+        if (key == "FALCON" and getattr(module, "FALCON_PAPER_EPOCH_CONFIGURED", False) is True
+                and getattr(module, "FALCON_MODE", None) == "PAPER" and RUNTIME_DRAIN.is_draining()):
+            return False
         try:
             print(f"BOT STARTUP WORKERS BEGIN: {key}", flush=True)
             starter()
@@ -3075,7 +3176,27 @@ def _update_runner_buckets(buckets: dict, runner_r: float):
 def central_exposure_snapshot():
     memory_profile_step("before_exposure_snapshot")
 
-    positions = get_open_positions_central()
+    try:
+        positions, epoch_open_count = get_open_positions_central(
+            include_epoch_open_count=True
+        )
+    except Exception as exc:
+        memory_profile_step("after_exposure_snapshot")
+        return {
+            "ok": False,
+            "source": "falcon_paper_epoch_or_registry",
+            "status": "CENTRAL_EXPOSURE_SNAPSHOT_UNAVAILABLE",
+            "error_type": type(exc).__name__,
+            "total_positions_open": None,
+            "long_positions_open": None,
+            "short_positions_open": None,
+            "falcon_paper_epoch_open_count": (
+                None if _falcon_paper_epoch_selected() else 0
+            ),
+            "open_runners": None,
+            "best_open_runner": None,
+            "by_bot": None,
+        }
 
     total = 0
     longs = 0
@@ -3138,7 +3259,14 @@ def central_exposure_snapshot():
         total += 1
 
     result = {
-        "source": "trade_registry",
+        "ok": True,
+        "source": (
+            "trade_registry_plus_falcon_paper_epoch"
+            if _falcon_paper_epoch_selected()
+            else "trade_registry"
+        ),
+        "falcon_paper_epoch_included": _falcon_paper_epoch_selected(),
+        "falcon_paper_epoch_open_count": epoch_open_count,
         "total_positions_open": total,
         "long_positions_open": longs,
         "short_positions_open": shorts,
@@ -3376,13 +3504,14 @@ def central_watchdog_loop():
 
 def central_trade_registry_snapshot(include_trades=True):
     """Snapshot seguro do Trade Registry central usando leitura direta do arquivo."""
+    epoch_selected = _falcon_paper_epoch_selected()
     if central_trade_registry is None:
         return {
             "ok": False,
             "loaded": False,
             "module": "trade_registry",
             "import_error": TRADE_REGISTRY_IMPORT_ERROR,
-            "open_count": 0,
+            "open_count": None if epoch_selected else 0,
             "closed_count": 0,
             "by_bot": {},
             "by_symbol": {},
@@ -3390,10 +3519,29 @@ def central_trade_registry_snapshot(include_trades=True):
         }
 
     try:
-        registry = central_trade_registry.load_registry()
+        if epoch_selected:
+            # Normalization invents registry_mode from source text and discards
+            # malformed metadata. Quarantine must use only explicit evidence.
+            reader = getattr(central_trade_registry, "load_registry_raw_read_only", None)
+            if not callable(reader):
+                raise RuntimeError("CENTRAL_TRADE_REGISTRY_READ_ONLY_UNAVAILABLE")
+            registry = reader()
+        else:
+            registry = central_trade_registry.load_registry()
+
+        if epoch_selected and (
+            not isinstance(registry, dict) or registry.get("ok") is not True
+        ):
+            raise RuntimeError("CENTRAL_TRADE_REGISTRY_READ_ONLY_INVALID")
 
         open_raw = registry.get("open_trades", {})
         closed_raw = registry.get("closed_trades", [])
+
+        if epoch_selected and (
+            not isinstance(open_raw, (dict, list))
+            or not isinstance(closed_raw, (dict, list))
+        ):
+            raise RuntimeError("CENTRAL_TRADE_REGISTRY_COLLECTION_INVALID")
 
         if isinstance(open_raw, dict):
             open_trades = list(open_raw.values())
@@ -3408,6 +3556,12 @@ def central_trade_registry_snapshot(include_trades=True):
             closed_trades = closed_raw
         else:
             closed_trades = []
+
+        if epoch_selected and (
+            any(not isinstance(trade, dict) for trade in open_trades)
+            or any(not isinstance(trade, dict) for trade in closed_trades)
+        ):
+            raise RuntimeError("CENTRAL_TRADE_REGISTRY_RECORD_INVALID")
 
         open_trades = [t for t in open_trades if isinstance(t, dict)]
         closed_trades = [t for t in closed_trades if isinstance(t, dict)]
@@ -3452,6 +3606,11 @@ def central_trade_registry_snapshot(include_trades=True):
             "by_bot": by_bot,
             "by_symbol": by_symbol,
             "by_side": by_side,
+            "falcon_paper_legacy_quarantined_open_count": (
+                sum(1 for trade in open_trades if _is_unbound_falcon_paper_trade(trade))
+                if epoch_selected
+                else 0
+            ),
             "trade_registry_file": str(getattr(central_trade_registry, "TRADE_REGISTRY_FILE", "")),
             "data_dir": str(getattr(central_trade_registry, "DATA_DIR", "")),
         }
@@ -3469,7 +3628,7 @@ def central_trade_registry_snapshot(include_trades=True):
             "module": "trade_registry",
             "import_error": None,
             "error": str(exc),
-            "open_count": 0,
+            "open_count": None if _falcon_paper_epoch_selected() else 0,
             "closed_count": 0,
             "by_bot": {},
             "by_symbol": {},
@@ -3479,13 +3638,217 @@ def central_trade_registry_snapshot(include_trades=True):
         }
 
 
-def get_open_positions_central():
+def _falcon_paper_epoch_selected():
+    """Require isolation even if selectors disappeared during a restart."""
+    from falcon_paper_epoch_registry import falcon_paper_epoch_isolation_required
+
+    # A barrier is not authority to select a directory or admit a trade.
+    return falcon_paper_epoch_isolation_required(
+        data_root=globals().get("CENTRAL_DATA_DIR"), environ=os.environ
+    )
+
+
+def _falcon_paper_epoch_modes_are_paper(record):
+    """Require every declared top-level or metadata mode to agree on PAPER."""
+    if not isinstance(record, dict):
+        return False
+    metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+    declared_modes = [
+        str(value).strip().upper()
+        for container in (record, metadata)
+        for field in ("mode", "execution_mode", "registry_mode")
+        for value in (container.get(field),)
+        if value is not None and str(value).strip()
+    ]
+    return bool(declared_modes) and all(mode == "PAPER" for mode in declared_modes)
+
+
+def _is_unbound_falcon_paper_trade(trade):
+    """Only an explicitly PAPER, unbound Falcon row is legacy quarantine."""
+    if not isinstance(trade, dict) or normalize_registry_bot(
+        trade.get("bot") or "UNKNOWN"
+    ) != "FALCON":
+        return False
+    metadata = trade.get("metadata", {})
+    if not isinstance(metadata, dict) or not _falcon_paper_epoch_modes_are_paper(trade):
+        return False
+    if any(row.get("paper_epoch_id") not in (None, "") for row in (trade, metadata)):
+        return False
+    # Never hide possible broker exposure on the strength of a PAPER label.
+    # Use Falcon's own pure detector, never load the bot from a read path.
+    detector = getattr(
+        LOADED_BOTS.get("FALCON"), "falcon_position_has_live_order_evidence", None
+    )
+    return callable(detector) and detector(trade) is False and detector(metadata) is False
+
+
+def _central_trade_registry_scope_metadata():
+    epoch_selected = _falcon_paper_epoch_selected()
+    return {
+        "registry_scope": "SHARED_LEGACY_REGISTRY",
+        "falcon_paper_epoch_selector_present": epoch_selected,
+        "falcon_paper_epoch_positions_included": False,
+        "falcon_legacy_rows_quarantined_from_epoch_exposure": epoch_selected,
+    }
+
+
+def _falcon_paper_epoch_open_positions():
+    """Read only a fully identified active Falcon PAPER epoch ledger."""
+    epoch_id = str(os.environ.get("CENTRAL_FALCON_PAPER_EPOCH_ID") or "").strip()
+    source_commit = str(
+        os.environ.get("CENTRAL_FALCON_PAPER_EPOCH_SOURCE_COMMIT") or ""
+    ).strip()
+    if not epoch_id and not source_commit and not _falcon_paper_epoch_selected():
+        return []
+    if not epoch_id or not source_commit:
+        raise RuntimeError("FALCON_PAPER_EPOCH_CONFIGURATION_INCOMPLETE")
+
+    reader = globals().get("get_falcon_paper_epoch_state")
+    if not callable(reader):
+        raise RuntimeError("FALCON_PAPER_EPOCH_STATE_READER_UNAVAILABLE")
+    state = reader()
+    if (
+        not isinstance(state, dict)
+        or state.get("ok") is not True
+        or state.get("falcon_paper_epoch_id") != epoch_id
+    ):
+        raise RuntimeError("FALCON_PAPER_EPOCH_STATE_UNAVAILABLE")
+    rows = state.get("open_positions")
+    if not isinstance(rows, list):
+        raise RuntimeError("FALCON_PAPER_EPOCH_OPEN_POSITIONS_INVALID")
+
+    validated = []
+    seen_trade_ids = set()
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or normalize_registry_bot(row.get("bot") or "") != "FALCON"
+            or not _falcon_paper_epoch_modes_are_paper(row)
+            or row.get("paper_epoch_id") != epoch_id
+            or str(row.get("status") or "").strip().upper() != "OPEN"
+        ):
+            raise RuntimeError("FALCON_PAPER_EPOCH_POSITION_OWNERSHIP_INVALID")
+        trade_id = str(row.get("trade_id") or "").strip()
+        if not trade_id or trade_id in seen_trade_ids:
+            raise RuntimeError("FALCON_PAPER_EPOCH_POSITION_IDENTITY_INVALID")
+        seen_trade_ids.add(trade_id)
+        validated.append(dict(row))
+    return validated
+
+
+def _falcon_paper_epoch_entry_gate_status(*, bot, mode, intended_live, reduce_only):
+    """Require the isolated PAPER epoch gate on the generic entry API.
+
+    The aggregate admission flag also covers the legacy shared PAPER files.
+    Their absence must keep aggregate health blocked, but must not prevent an
+    independently validated Falcon epoch from using its own state and gates.
     """
-    Fonte oficial de posições abertas da Central Quant.
-    Prioridade: Trade Registry.
-    Fallback: posições lidas diretamente dos robôs.
-    """
-    # 1) Fonte oficial: Trade Registry direto
+    if (
+        not _falcon_paper_epoch_selected()
+        or normalize_registry_bot(bot) != "FALCON"
+        or str(mode or "").strip().upper() != "PAPER"
+        or intended_live
+        or reduce_only
+    ):
+        return None
+
+    health_reader = globals().get("paper_integrated_health")
+    if not callable(health_reader):
+        return "FALCON_PAPER_EPOCH_HEALTH_UNAVAILABLE"
+    try:
+        health = health_reader()
+    except Exception:
+        return "FALCON_PAPER_EPOCH_HEALTH_READ_FAILED"
+    if not isinstance(health, dict):
+        return "FALCON_PAPER_EPOCH_HEALTH_INVALID"
+
+    epoch_id = str(os.environ.get("CENTRAL_FALCON_PAPER_EPOCH_ID") or "").strip()
+    if (
+        health.get("paper_execution_enabled") is not True
+        or health.get("real_execution_enabled") is not False
+        or health.get("falcon_paper_epoch_admission_ready") is not True
+        or health.get("falcon_paper_epoch_runtime_integration_ready") is not True
+        or health.get("falcon_paper_epoch_id") != epoch_id
+    ):
+        return str(
+            health.get("falcon_paper_epoch_runtime_integration_status")
+            or health.get("falcon_paper_epoch_admission_status")
+            or health.get("admission_status")
+            or "FALCON_PAPER_EPOCH_ADMISSION_NOT_READY"
+        )
+    return None
+
+
+def get_open_positions_central(*, include_epoch_open_count=False):
+    """Exposição da Central: Registry, depois robôs; epoch Falcon independente."""
+    # A epoch Falcon é uma autoridade independente. Nunca misture suas
+    # posições com linhas Falcon históricas do Registry compartilhado.
+    epoch_selected = _falcon_paper_epoch_selected()
+    epoch_positions = _falcon_paper_epoch_open_positions() if epoch_selected else []
+
+    def without_legacy_falcon(rows):
+        rows = rows.values() if isinstance(rows, dict) else rows
+        return [
+            row for row in rows if isinstance(row, dict)
+            and not (epoch_selected and _is_unbound_falcon_paper_trade(row))
+        ]
+
+    def scoped_result(rows):
+        return (rows, len(epoch_positions)) if include_epoch_open_count else rows
+
+    if epoch_selected:
+        # Same raw evidence as central_trade_registry_snapshot: no inferred
+        # PAPER modes, mutating reads or flat exposure on read failure.
+        reader = getattr(central_trade_registry, "load_registry_raw_read_only", None)
+        if not callable(reader):
+            raise RuntimeError("CENTRAL_TRADE_REGISTRY_READ_ONLY_UNAVAILABLE")
+        registry = reader()
+        if not isinstance(registry, dict) or registry.get("ok") is not True:
+            raise RuntimeError("CENTRAL_TRADE_REGISTRY_READ_ONLY_INVALID")
+        open_trades = registry.get("open_trades")
+        if isinstance(open_trades, dict):
+            trades = list(open_trades.values())
+        elif isinstance(open_trades, list):
+            trades = open_trades
+        else:
+            raise RuntimeError("CENTRAL_TRADE_REGISTRY_OPEN_TRADES_INVALID")
+        if any(not isinstance(row, dict) for row in trades):
+            raise RuntimeError("CENTRAL_TRADE_REGISTRY_OPEN_TRADE_INVALID")
+
+        # Never let epoch positions suppress the other bots' independent fallback.
+        trades = without_legacy_falcon(trades)
+        if trades:
+            return scoped_result(trades + epoch_positions)
+
+        # An open epoch position says nothing about the other bots when
+        # the shared snapshot is empty. Never load legacy Falcon positions.
+        positions = list(epoch_positions)
+        for key, module in LOADED_BOTS.items():
+            if normalize_registry_bot(key) == "FALCON":
+                continue
+            for position in get_open_positions_from_module(
+                module, key=key, raise_on_error=True
+            ):
+                # Turtle saves its display label in local cards. Scope this to
+                # its own loader and a matching position_id, never the Registry.
+                if key == "TURTLE" and position.get("bot") == "Turtle Breakout PRO 2.0":
+                    setup, side = position.get("setup"), position.get("side")
+                    symbol = position.get("symbol")
+                    if (
+                        setup not in ("TURTLE20", "TURTLE55") or side not in ("LONG", "SHORT")
+                        or not isinstance(symbol, str) or not symbol.strip()
+                        or position.get("status") != "OPEN" or position.get("paper_epoch_id") not in (None, "")
+                        or position.get("id") != f"{setup}:{symbol}:{side}"
+                    ):
+                        raise RuntimeError("CENTRAL_MODULE_POSITION_OWNERSHIP_INVALID")
+                    position = {**position, "bot": key}
+                if normalize_registry_bot(position.get("bot", key)) != normalize_registry_bot(key):
+                    raise RuntimeError("CENTRAL_MODULE_POSITION_OWNERSHIP_INVALID")
+                positions.append({"bot": key, **position})
+        return scoped_result(positions)
+
+    # 1) Fonte oficial: Registry legado para os demais bots, epoch isolada
+    # para Falcon quando selecionada.
     try:
         if central_trade_registry is not None:
             registry = central_trade_registry.load_registry()
@@ -3498,10 +3861,10 @@ def get_open_positions_central():
             else:
                 trades = []
 
-            trades = [t for t in trades if isinstance(t, dict)]
+            trades = without_legacy_falcon(trades)
 
             if trades:
-                return trades
+                return scoped_result(trades)
     except Exception:
         pass
 
@@ -3515,23 +3878,25 @@ def get_open_positions_central():
         elif not isinstance(trades, list):
             trades = []
 
-        trades = [t for t in trades if isinstance(t, dict)]
+        trades = without_legacy_falcon(trades)
 
         if trades:
-            return trades
+            return scoped_result(trades)
     except Exception:
         pass
 
     # 3) Fallback final: posições lidas dos robôs
-    positions = []
+    positions = list(epoch_positions)
     for key, module in LOADED_BOTS.items():
+        if epoch_selected and normalize_registry_bot(key) == "FALCON":
+            continue
         for p in get_open_positions_from_module(module, key=key):
             if isinstance(p, dict):
                 p = dict(p)
                 p.setdefault("bot", key)
                 positions.append(p)
 
-    return positions        
+    return scoped_result(positions)
 
 
 @app.route("/")
@@ -4526,10 +4891,84 @@ def adaptive_weights_log_route():
     return read_adaptive_weights_log(limit=limit)
 
 
+def _paper_diagnostic_version():
+    """Observe the active read set, never grant admission or reconcile a file."""
+    from falcon_paper_epoch_registry import EPOCH_STATE_FILES, load_configured_active_falcon_paper_epoch_context
+
+    context = load_configured_active_falcon_paper_epoch_context(data_root=CENTRAL_DATA_DIR)
+    if context is None:
+        raise ValueError("FALCON_PAPER_EPOCH_CONTEXT_UNAVAILABLE")
+    files = ("paper_positions", "outcome_stats", "outcome_log", "lifecycle_log")
+    version = [context.epoch_id, context.source_commit, context.signal_candle_cutoff_ms,
+               context.legacy_latch_sha256]
+    for root in (CENTRAL_DATA_DIR, context.epoch_dir):
+        names = ([*EPOCH_STATE_FILES.values(), "paper_opening_receipt.json"] if root == context.epoch_dir
+                 else [EPOCH_STATE_FILES[key] for key in files])
+        for name in names:
+            try:
+                stat = _paper_file_stat(root / name)
+            except FileNotFoundError:
+                if root == context.epoch_dir and name != "paper_opening_receipt.json":
+                    raise
+                version.append(None)  # No receipt before the first proposal. Never initialize on GET.
+            else:
+                version.append((stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    return version
+
+
+def _paper_diagnostic_response(read, **kwargs):
+    """Reject overlap with a local writer without holding up management for a GET."""
+    if not _falcon_paper_epoch_selected():
+        return read(**kwargs)
+    headers = {"Cache-Control": "no-store"}
+    busy = ({"ok": False, "status": "FALCON_PAPER_EPOCH_READ_BUSY"},
+            503, {**headers, "Retry-After": "1"})
+
+    def writer_active():
+        if not _paper_diagnostic_lock.acquire(blocking=False):
+            return True
+        _paper_diagnostic_lock.release()
+        return False
+
+    # A writer that finishes between probes replaces JSON files or appends
+    # to a log, changing the version. This is not cross-process coordination.
+    try:
+        if writer_active():
+            return busy
+        before = _paper_diagnostic_version()
+        if writer_active():
+            return busy
+        result = read(**kwargs)
+        if writer_active() or _paper_diagnostic_version() != before:
+            return busy
+        if read is read_outcome_log and result.get("ok") is True:
+            if (result.get("falcon_paper_epoch_id") != before[0]
+                    or result.get("falcon_paper_epoch_outcomes_confirmed") is not True):
+                raise ValueError("FALCON_PAPER_EPOCH_LOG_CONTEXT_MISMATCH")
+        if read is get_outcome_stats and result.get("ok") is True:
+            # The internal evaluator uses empty buckets when shared stats are
+            # absent. Those are not observed zeroes and do not include Falcon.
+            legacy = result.get("legacy_stats_status")
+            active = result["stats"]["falcon_paper_epoch"]
+            if active["falcon_paper_epoch_id"] != before[0]:
+                raise ValueError("FALCON_PAPER_EPOCH_STATS_CONTEXT_MISMATCH")
+            result = dict(result, falcon_paper_epoch_id=before[0], runtime_admission_evaluated=False)
+            if legacy == "OUTCOME_STATS_MISSING":
+                result["stats"] = {"falcon_paper_epoch": active}
+                result["read_scope"] = "FALCON_EPOCH_STATS_ONLY"
+            elif legacy == "OUTCOME_STATS_PRESENT":
+                result["read_scope"] = "SEPARATE_LEGACY_AND_FALCON_EPOCH_STATS"
+            else:
+                raise ValueError("FALCON_PAPER_EPOCH_STATS_SCOPE_UNKNOWN")
+    except Exception:
+        return {"ok": False, "status": "FALCON_PAPER_EPOCH_READ_UNAVAILABLE"}, 503, headers
+    return result, 200, headers
+
+
 @app.route("/outcome/health")
 @app.route("/outcome_evaluator/health")
 def outcome_evaluator_health_route():
-    return outcome_evaluator_health()
+    return _paper_diagnostic_response(outcome_evaluator_health, for_http=True)
 
 
 @app.route("/outcome/evaluate", methods=["POST"])
@@ -4545,30 +4984,26 @@ def outcome_evaluator_evaluate_route():
 @app.route("/outcome/stats")
 @app.route("/outcome_evaluator/stats")
 def outcome_evaluator_stats_route():
-    return get_outcome_stats()
+    return _paper_diagnostic_response(get_outcome_stats, for_http=True)
 
 
 @app.route("/outcome/log")
 @app.route("/outcome_evaluator/log")
 def outcome_evaluator_log_route():
-    try:
-        limit = int(request.args.get("limit", "20"))
-    except Exception:
-        limit = 20
-    return read_outcome_log(limit=limit)
+    return _paper_diagnostic_response(read_outcome_log, limit=request.args.get("limit", default=20, type=int), for_http=True)
 
 
 @app.route("/paper_lifecycle/health")
 @app.route("/paper/lifecycle/health")
 def paper_lifecycle_health_route():
-    return paper_lifecycle_health()
+    return _paper_diagnostic_response(paper_lifecycle_health, for_http=True)
 
 
 @app.route("/paper_lifecycle/positions")
 @app.route("/paper/lifecycle/positions")
 def paper_lifecycle_positions_route():
     status = request.args.get("status")
-    return get_paper_lifecycle_positions(status=status)
+    return _paper_diagnostic_response(get_paper_lifecycle_positions, status=status, for_http=True)
 
 
 @app.route("/paper_lifecycle/update", methods=["POST"])
@@ -4599,7 +5034,7 @@ def paper_lifecycle_log_route():
         limit = int(request.args.get("limit", "20"))
     except Exception:
         limit = 20
-    return read_paper_lifecycle_log(limit=limit)
+    return _paper_diagnostic_response(read_paper_lifecycle_log, limit=limit, for_http=True)
 
 
 @app.route("/paper_lifecycle/test_tp50", methods=["POST"])
@@ -14592,13 +15027,127 @@ def execution_routes_compat_route():
 @app.route("/paper_integrated/health")
 @app.route("/paper/integrated/health")
 def paper_integrated_health_route():
-    return paper_integrated_health()
+    return _paper_executor_http_response(paper_integrated_health(for_http=True))
+
+
+def _paper_executor_http_response(result):
+    if result.get("status") in ("FALCON_PAPER_EPOCH_READ_BUSY", "FALCON_PAPER_EPOCH_READ_UNAVAILABLE"):
+        return result, 503, {"Cache-Control": "no-store", "Retry-After": "1"}
+    return result, 200, {"Cache-Control": "no-store"}
 
 
 @app.route("/paper_integrated/open")
 @app.route("/paper/integrated/open")
 def paper_integrated_open_route():
-    return get_paper_integrated_open_positions()
+    return _paper_executor_http_response(get_paper_integrated_open_positions(for_http=True))
+
+
+@app.route("/paper_integrated/falcon_epoch/state")
+@app.route("/paper/integrated/falcon-epoch/state")
+def falcon_paper_epoch_state_route():
+    """Read the isolated Falcon PAPER epoch ledger without Registry projection."""
+    headers = {"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+               "Pragma": "no-cache", "Expires": "0"}
+    try:
+        state = get_falcon_paper_epoch_state(for_http=True)
+        if state.get("status") in ("FALCON_PAPER_EPOCH_READ_BUSY", "FALCON_PAPER_EPOCH_READ_UNAVAILABLE"):
+            return state, 503, {**headers, "Retry-After": "1"}
+        return dict(state, read_scope="PERSISTED_EPOCH_LEDGER_ONLY", runtime_admission_evaluated=False), 200, headers
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": f"FALCON_PAPER_EPOCH_STATE_READ_FAILED:{type(exc).__name__}",
+            "read_scope": "PERSISTED_EPOCH_LEDGER_ONLY",
+            "runtime_admission_evaluated": False,
+            "falcon_paper_epoch_id": None,
+            "count": None,
+            "positions": None,
+            "open_positions": None,
+            "pending_outcome": None,
+        }, 503, headers
+
+
+@app.route("/paper_integrated/falcon_epoch/events")
+@app.route("/paper/integrated/falcon-epoch/events")
+def falcon_paper_epoch_events_route():
+    """Read a bounded page of active-epoch Falcon PAPER events only."""
+    headers = {
+        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        "Pragma": "no-cache",
+        "Expires": "0",
+    }
+    try:
+        limit = int(request.args.get("limit", "100"))
+    except (TypeError, ValueError):
+        return {"ok": False, "status": "INVALID_LIMIT"}, 400, headers
+    if limit < 1 or limit > 500:
+        return {"ok": False, "status": "INVALID_LIMIT"}, 400, headers
+
+    loaded_bots = globals().get("LOADED_BOTS")
+    falcon = loaded_bots.get("FALCON") if isinstance(loaded_bots, dict) else None
+    context = getattr(falcon, "FALCON_PAPER_EPOCH_CONTEXT", None)
+    epoch_id = getattr(context, "epoch_id", None)
+    reader = getattr(falcon, "read_falcon_paper_epoch_events", None)
+    if (
+        getattr(falcon, "FALCON_PAPER_EPOCH_CONFIGURED", False) is not True
+        or not isinstance(epoch_id, str)
+        or not epoch_id.strip()
+        or not callable(reader)
+    ):
+        return {
+            "ok": False,
+            "status": "FALCON_PAPER_EPOCH_EVENT_READER_UNAVAILABLE",
+            "read_scope": "ACTIVE_FALCON_PAPER_EPOCH_EVENT_STREAM_ONLY",
+            "falcon_paper_epoch_id": None,
+            "events": None,
+        }, 503, headers
+
+    try:
+        read_status, epoch_rows = reader()
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": f"FALCON_PAPER_EPOCH_EVENT_READ_FAILED:{type(exc).__name__}",
+            "read_scope": "ACTIVE_FALCON_PAPER_EPOCH_EVENT_STREAM_ONLY",
+            "falcon_paper_epoch_id": epoch_id,
+            "events": None,
+        }, 503, headers
+    if read_status != "CONFIGURED" or not isinstance(epoch_rows, list):
+        return {
+            "ok": False,
+            "status": (
+                read_status if read_status in (
+                    "FALCON_PAPER_EPOCH_EVENT_READ_FAILED",
+                    "FALCON_PAPER_EPOCH_CONFIGURATION_INVALID",
+                    "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID",
+                )
+                else "FALCON_PAPER_EPOCH_EVENT_STATE_UNVERIFIED"
+            ),
+            "read_scope": "ACTIVE_FALCON_PAPER_EPOCH_EVENT_STREAM_ONLY",
+            "falcon_paper_epoch_id": epoch_id,
+            "events": None,
+        }, 503, headers
+
+    for event in epoch_rows:
+        if not _falcon_paper_epoch_modes_are_paper(event) or event.get("paper_epoch_id") != epoch_id:
+            return {
+                "ok": False,
+                "status": "FALCON_PAPER_EPOCH_EVENT_IDENTITY_INVALID",
+                "read_scope": "ACTIVE_FALCON_PAPER_EPOCH_EVENT_STREAM_ONLY",
+                "falcon_paper_epoch_id": epoch_id,
+                "events": None,
+            }, 503, headers
+
+    return {
+        "ok": True,
+        "status": "FALCON_PAPER_EPOCH_EVENTS_READ_ONLY",
+        "generated_at": data_hora_sp_str(),
+        "falcon_paper_epoch_id": epoch_id,
+        "count": min(len(epoch_rows), limit),
+        "events": epoch_rows[-limit:],
+        "read_scope": "ACTIVE_FALCON_PAPER_EPOCH_EVENT_STREAM_ONLY",
+        "runtime_admission_evaluated": False,
+    }, 200, headers
 
 
 @app.route("/paper_integrated/log")
@@ -14608,7 +15157,7 @@ def paper_integrated_log_route():
         limit = int(request.args.get("limit", "20"))
     except Exception:
         limit = 20
-    return read_paper_integrated_log(limit=limit)
+    return _paper_executor_http_response(read_paper_integrated_log(limit=limit, for_http=True))
 
 
 @app.route("/history/hooks/status")
@@ -14704,7 +15253,10 @@ def data_status_route():
 @app.route("/trades")
 def trade_registry_route():
     full = str(request.args.get("full", "true")).strip().lower() in {"1", "true", "yes", "sim", "on"}
-    return central_trade_registry_snapshot(include_trades=full)
+    payload = central_trade_registry_snapshot(include_trades=full)
+    if isinstance(payload, dict):
+        payload.update(_central_trade_registry_scope_metadata())
+    return payload
 
 
 def _trade_registry_report_iter_trades(values):
@@ -14813,6 +15365,7 @@ def _trade_registry_report_conflicts(open_trades):
 def build_trade_registry_report():
     """Relatório humano do Trade Registry central."""
     snap = central_trade_registry_snapshot(include_trades=True)
+    scope = _central_trade_registry_scope_metadata()
     open_trades = _trade_registry_report_iter_trades(snap.get("open_trades", []))
     closed_trades = _trade_registry_report_iter_trades(snap.get("closed_trades", []))
 
@@ -14875,6 +15428,16 @@ def build_trade_registry_report():
     lines = [
         "📒 TRADE REGISTRY — CENTRAL QUANT",
         f"Data/hora: {data_hora_sp_str()}",
+        f"Escopo do snapshot: {scope.get('registry_scope')}",
+        "- Posições da epoch Falcon PAPER incluídas neste relatório: não",
+        *(
+            [
+                "- A epoch Falcon PAPER é isolada deste Registry; as linhas Falcon legadas permanecem históricas e são excluídas da exposição ativa.",
+                "- Consulte /positions/central para a exposição efetiva e /paper_integrated/falcon_epoch/state para o ledger isolado.",
+            ]
+            if scope.get("falcon_paper_epoch_selector_present")
+            else []
+        ),
         "",
         "Resumo:",
         f"- OK: {snap.get('ok')}",
@@ -14950,6 +15513,14 @@ def build_trade_registry_report():
             and bool(closed_identity_audit.get("safe_to_commit", True))
         ),
         "updated_at": data_hora_sp_str(),
+        "registry_scope": scope.get("registry_scope"),
+        "falcon_paper_epoch_selector_present": scope.get(
+            "falcon_paper_epoch_selector_present"
+        ),
+        "falcon_paper_epoch_positions_included": False,
+        "falcon_legacy_rows_quarantined_from_epoch_exposure": scope.get(
+            "falcon_legacy_rows_quarantined_from_epoch_exposure"
+        ),
         "open_count": open_count,
         "closed_count": closed_count,
         "by_bot": by_bot,
@@ -15390,6 +15961,14 @@ def sync_trade_registry_from_open_positions(
     include_after_snapshot=True,
     include_position_snapshots=False,
 ):
+    """Sync shared positions without adopting quarantined Falcon history.
+
+    Use the exposure reader's isolation rule even for dry runs. Partial
+    preparation or lost selectors must not reintroduce a legacy writer
+    while an operator is recovering the epoch configuration.
+    """
+    falcon_paper_epoch_excluded = _falcon_paper_epoch_selected()
+
     if central_trade_registry is None:
         return {
             "ok": False,
@@ -15410,19 +15989,45 @@ def sync_trade_registry_from_open_positions(
     existing_signature = set()
     existing_map = {}
     try:
-        registry = central_trade_registry.load_registry()
+        registry_reader = (
+            getattr(central_trade_registry, "load_registry_read_only", None)
+            if falcon_paper_epoch_excluded
+            else getattr(central_trade_registry, "load_registry", None)
+        )
+        if not callable(registry_reader):
+            raise RuntimeError(
+                "REGISTRY_READ_ONLY_UNAVAILABLE"
+                if falcon_paper_epoch_excluded
+                else "REGISTRY_READER_UNAVAILABLE"
+            )
+        registry = registry_reader()
         if not isinstance(registry, dict):
             raise TypeError("registry root is not an object")
         existing_open = registry.get("open_trades", {})
         if not isinstance(existing_open, (dict, list)):
             raise TypeError("open_trades is not a collection")
-        existing_signature = _trade_registry_signature_from_items(existing_open)
-        existing_map = _trade_registry_signature_map(existing_open)
-        existing_values = (
+        existing_values_all = (
             existing_open.values()
             if isinstance(existing_open, dict)
             else existing_open
         )
+        if falcon_paper_epoch_excluded:
+            # The legacy Registry may still contain quarantined Falcon history.
+            # Do not use it as a current position source or mark it missing while
+            # Falcon is routed to its separate PAPER epoch Registry.
+            existing_values = [
+                item
+                for item in existing_values_all
+                if not (
+                    isinstance(item, dict)
+                    and normalize_registry_bot(item.get("bot") or "UNKNOWN")
+                    == "FALCON"
+                )
+            ]
+        else:
+            existing_values = list(existing_values_all)
+        existing_signature = _trade_registry_signature_from_items(existing_values)
+        existing_map = _trade_registry_signature_map(existing_values)
         existing_ids = set()
         for item in existing_values:
             if isinstance(item, dict) and item.get("trade_id"):
@@ -15472,12 +16077,19 @@ def sync_trade_registry_from_open_positions(
     if isinstance(bot_configurations, dict) and callable(enabled_check):
         for bot_key, config in bot_configurations.items():
             if not isinstance(config, dict):
-                unavailable_bots.add(normalize_registry_bot(bot_key))
+                normalized_key = normalize_registry_bot(bot_key)
+                if not (
+                    falcon_paper_epoch_excluded and normalized_key == "FALCON"
+                ):
+                    unavailable_bots.add(normalized_key)
                 continue
             enabled_env = config.get("enabled_env")
             if enabled_env and enabled_check(enabled_env, default=False):
                 normalized_key = normalize_registry_bot(bot_key)
-                if normalized_key not in loaded_bot_keys:
+                if (
+                    normalized_key not in loaded_bot_keys
+                    and not (falcon_paper_epoch_excluded and normalized_key == "FALCON")
+                ):
                     unavailable_bots.add(normalized_key)
 
     for item in existing_values:
@@ -15524,6 +16136,11 @@ def sync_trade_registry_from_open_positions(
     # position set, because that could mark valid open trades as missing.
     position_load_errors = []
     for bot_key, module in LOADED_BOTS.items():
+        if (
+            falcon_paper_epoch_excluded
+            and normalize_registry_bot(bot_key) == "FALCON"
+        ):
+            continue
         try:
             positions = get_open_positions_from_module(
                 module,
@@ -15772,6 +16389,14 @@ def sync_trade_registry_from_open_positions(
         ),
         "after_snapshot_skipped": bool(commit and not include_after_snapshot),
         "note": "GET faz prévia/dry-run. Para importar, use POST com confirm=true ou confirm=SYNC.",
+        "falcon_paper_epoch_sync_status": (
+            "FALCON_EXCLUDED_FROM_LEGACY_REGISTRY_SYNC"
+            if falcon_paper_epoch_excluded
+            else "NOT_CONFIGURED"
+        ),
+        "falcon_paper_epoch_excluded_from_legacy_registry": (
+            falcon_paper_epoch_excluded
+        ),
     }
     if include_position_snapshots and result["ok"]:
         # Internal request-local reuse only. The autosync status and HTTP
@@ -15880,6 +16505,13 @@ def trade_registry_sync_route():
 
 @app.route("/traderegistry/reset", methods=["POST"])
 def trade_registry_reset_route():
+    if _falcon_paper_epoch_selected():
+        return {
+            "ok": False,
+            "status": "FALCON_EPOCH_SHARED_REGISTRY_RESET_FORBIDDEN",
+            "reset_performed": False,
+            "registry_scope": "SHARED_LEGACY_REGISTRY",
+        }, 409
     if central_trade_registry is None:
         return {"ok": False, "error": TRADE_REGISTRY_IMPORT_ERROR or "trade_registry import failed"}, 500
 
@@ -15908,7 +16540,27 @@ def trade_registry_reset_route():
 @app.route("/positions/central")
 @app.route("/central/positions")
 def central_positions_route():
-    positions = get_open_positions_central()
+    epoch_included = _falcon_paper_epoch_selected()
+    try:
+        positions = get_open_positions_central()
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": "CENTRAL_POSITIONS_SNAPSHOT_UNAVAILABLE",
+            "source": (
+                "trade_registry_plus_falcon_paper_epoch"
+                if epoch_included
+                else "trade_registry_or_fallback_modules"
+            ),
+            "falcon_paper_epoch_included": epoch_included,
+            "falcon_legacy_rows_quarantined": epoch_included,
+            "count": None,
+            "by_bot": None,
+            "by_side": None,
+            "by_symbol": None,
+            "positions": None,
+            "error_type": type(exc).__name__,
+        }, 503
 
     by_bot = {}
     by_side = {}
@@ -15926,8 +16578,14 @@ def central_positions_route():
         by_symbol[symbol] = by_symbol.get(symbol, 0) + 1
 
     return {
-    "ok": True,
-    "source": "trade_registry" if positions else "fallback_modules",
+        "ok": True,
+        "source": (
+            "trade_registry_plus_falcon_paper_epoch"
+            if epoch_included
+            else "trade_registry_or_fallback_modules"
+        ),
+        "falcon_paper_epoch_included": epoch_included,
+        "falcon_legacy_rows_quarantined": epoch_included,
         "count": len(positions),
         "by_bot": by_bot,
         "by_side": by_side,
@@ -15940,7 +16598,10 @@ def central_positions_route():
 @app.route("/trade_registry/health")
 @app.route("/trades/health")
 def trade_registry_health_route():
-    return central_trade_registry_snapshot(include_trades=False)
+    payload = central_trade_registry_snapshot(include_trades=False)
+    if isinstance(payload, dict):
+        payload.update(_central_trade_registry_scope_metadata())
+    return payload
 
 @app.route("/health")
 def health():
@@ -16024,10 +16685,13 @@ def health():
                 "uptime_hours": None,
             }
     payload["health_profile"] = "LIGHT"
-    payload["trade_registry"] = central_trade_registry_snapshot(
+    registry_health = central_trade_registry_snapshot(
         include_trades=False,
         health_light=True,
     )
+    if isinstance(registry_health, dict):
+        registry_health.update(_central_trade_registry_scope_metadata())
+    payload["trade_registry"] = registry_health
     payload["heavy_audits_executed"] = False
     payload["history_files_read"] = False
     payload["redis_called"] = False
@@ -16264,6 +16928,9 @@ def central():
     loaded = [k for k, v in resumo.items() if v.get("loaded")]
     alerts = [k for k, v in resumo.items() if v.get("enabled") and not v.get("ok")]
     mem = memory_snapshot("route_central_end", store=False)
+    registry_snapshot = central_trade_registry_snapshot(include_trades=False)
+    if isinstance(registry_snapshot, dict):
+        registry_snapshot.update(_central_trade_registry_scope_metadata())
 
     return {
         "ok": status.get("ok"),
@@ -16275,7 +16942,7 @@ def central():
         "reasons": status.get("reasons", []),
         "memory": mem,
         "exposure": exposure_snapshot,
-        "trade_registry": central_trade_registry_snapshot(include_trades=False),
+        "trade_registry": registry_snapshot,
         "open_runners": exposure_snapshot.get("open_runners"),
         "best_open_runner": exposure_snapshot.get("best_open_runner"),
         "bots": resumo,
@@ -19082,15 +19749,32 @@ def _ensure_executive_policy_manager_synced_for_risk(force=False):
             result["reason"] = f"Executive Policy Manager não carregado: {EXECUTIVE_POLICY_MANAGER_ERROR}"
             return result
 
-        before = executive_policy_manager.build_policy_health()
-        before_count = int(before.get("active_policy_count") or 0)
+        active_policy_reader = getattr(
+            executive_policy_manager, "get_active_policies", None
+        )
+        before_policies = None
+        if callable(active_policy_reader):
+            before_policies = active_policy_reader()
+            if not isinstance(before_policies, list) or any(
+                not isinstance(policy, dict) for policy in before_policies
+            ):
+                raise ValueError("EXECUTIVE_POLICY_ACTIVE_SNAPSHOT_INVALID")
+            before_count = len(before_policies)
+            before_codes = [policy.get("code") for policy in before_policies]
+        else:
+            # Compatibility for older manager adapters that expose health only.
+            before = executive_policy_manager.build_policy_health()
+            before_count = int(before.get("active_policy_count") or 0)
+            before_codes = before.get("active_codes") or []
         result["before_active_policy_count"] = before_count
 
         if analytics_gate.get("analytics_ranking_status") == "STATIC_OPERATIONAL_SKIPPED":
             result["ok"] = True
             result["reason"] = "STATIC_OPERATIONAL_HISTORICAL_ANALYTICS_SKIPPED"
             result["after_active_policy_count"] = before_count
-            result["active_codes"] = before.get("active_codes") or []
+            result["active_codes"] = before_codes
+            if before_policies is not None:
+                result["_active_policies_internal"] = before_policies
             return result
 
         if before_count > 0 and not force:
@@ -19103,7 +19787,9 @@ def _ensure_executive_policy_manager_synced_for_risk(force=False):
             result["ok"] = True
             result["reason"] = "policies_already_active"
             result["after_active_policy_count"] = before_count
-            result["active_codes"] = before.get("active_codes") or []
+            result["active_codes"] = before_codes
+            if before_policies is not None:
+                result["_active_policies_internal"] = before_policies
             return result
 
         if "_executive_decision_snapshot_for_reports" not in globals():
@@ -19123,10 +19809,23 @@ def _ensure_executive_policy_manager_synced_for_risk(force=False):
         if isinstance(sync_payload, dict):
             result["ingested"] = int(sync_payload.get("ingested", 0) or 0)
 
-        after = executive_policy_manager.build_policy_health()
-        after_count = int(after.get("active_policy_count") or 0)
+        after_policies = None
+        if callable(active_policy_reader):
+            after_policies = active_policy_reader()
+            if not isinstance(after_policies, list) or any(
+                not isinstance(policy, dict) for policy in after_policies
+            ):
+                raise ValueError("EXECUTIVE_POLICY_ACTIVE_SNAPSHOT_INVALID")
+            after_count = len(after_policies)
+            after_codes = [policy.get("code") for policy in after_policies]
+        else:
+            after = executive_policy_manager.build_policy_health()
+            after_count = int(after.get("active_policy_count") or 0)
+            after_codes = after.get("active_codes") or []
         result["after_active_policy_count"] = after_count
-        result["active_codes"] = after.get("active_codes") or []
+        result["active_codes"] = after_codes
+        if after_policies is not None:
+            result["_active_policies_internal"] = after_policies
         result["ok"] = after_count > 0
         result["reason"] = "synced_from_executive_decision" if result["ok"] else "sync_finished_but_no_active_policies"
         return result
@@ -19230,10 +19929,23 @@ def _apply_executive_policy_to_risk_reasons(trade_payload, reasons, warnings):
     try:
         if EXECUTIVE_POLICY_MANAGER_LOADED and executive_policy_manager is not None:
             sync_result = _ensure_executive_policy_manager_synced_for_risk(force=False)
+            risk_policy_snapshot = (
+                sync_result.pop("_active_policies_internal", None)
+                if isinstance(sync_result, dict)
+                else None
+            )
             if falcon_live_entry and (not isinstance(sync_result, dict) or sync_result.get("ok") is not True):
                 reasons.append("FALCON_LIVE_EXECUTIVE_POLICY_SYNC_UNAVAILABLE")
                 return {"ok": False, "allowed": False, "available": False, "source": "executive_policy_manager", "sync": sync_result}
-            evaluation = executive_policy_manager.evaluate_trade_against_policies(trade_payload)
+            if isinstance(risk_policy_snapshot, list):
+                evaluation = executive_policy_manager.evaluate_trade_against_policies(
+                    trade_payload,
+                    active_policies=risk_policy_snapshot,
+                )
+            else:
+                evaluation = executive_policy_manager.evaluate_trade_against_policies(
+                    trade_payload
+                )
             if falcon_live_entry and (
                 not isinstance(evaluation, dict)
                 or evaluation.get("ok") is not True
@@ -19262,7 +19974,10 @@ def _apply_executive_policy_to_risk_reasons(trade_payload, reasons, warnings):
             # Executive Policy Priority V1 — resolve conflito entre policies ativas
             # e anexa a policy dominante ao payload usado pelo Risk Manager.
             try:
-                priority_eval = resolve_executive_policy_priority(trade_payload=trade_payload, commit=True)
+                priority_kwargs = {"trade_payload": trade_payload, "commit": True}
+                if isinstance(risk_policy_snapshot, list):
+                    priority_kwargs["policies"] = risk_policy_snapshot
+                priority_eval = resolve_executive_policy_priority(**priority_kwargs)
                 if falcon_live_entry and (
                     not isinstance(priority_eval, dict)
                     or priority_eval.get("ok") is not True
@@ -19965,6 +20680,12 @@ def can_open_trade_decision(payload: dict):
     mode = str(payload.get("mode") or payload.get("execution_mode") or EXECUTION_MODE).upper().strip()
     intended_live = bool(payload.get("intended_live", mode == "LIVE"))
     reduce_only = _risk_is_reduce_only(payload)
+    falcon_epoch_admission_status = _falcon_paper_epoch_entry_gate_status(
+        bot=bot,
+        mode=mode,
+        intended_live=intended_live,
+        reduce_only=reduce_only,
+    )
 
     risk_pct = safe_round(payload.get("risk_pct"), 4, 0) or 0
     bot_cfg = real_execution_config_for_bot(bot)
@@ -20021,8 +20742,17 @@ def can_open_trade_decision(payload: dict):
 
     reasons = []
     warnings = []
+    if falcon_epoch_admission_status:
+        reasons.append(
+            "admissão Falcon PAPER epoch bloqueada: "
+            f"{falcon_epoch_admission_status}"
+        )
     if not reduce_only and not registry_sync_ok:
         reasons.append("sincronização do Registry indisponível; novas entradas bloqueadas")
+    if exposure_snapshot.get("ok") is False:
+        reasons.append(
+            "snapshot de exposição Central indisponível; novas entradas bloqueadas"
+        )
     executive_policy_payload = None
     turtle_risk_guard_payload = {"applies": False, "enabled": TURTLE_RISK_GUARD_ENABLED, "version": TURTLE_RISK_GUARD_VERSION}
 
@@ -24379,6 +25109,7 @@ def system_debug_route():
             return None
 
     registry = central_trade_registry_snapshot(include_trades=False)
+    registry_scope = _central_trade_registry_scope_metadata()
 
     return {
         "ok": True,
@@ -24402,6 +25133,7 @@ def system_debug_route():
             "closed_count": registry.get("closed_count"),
             "file": registry.get("trade_registry_file"),
             "data_dir": registry.get("data_dir"),
+            **registry_scope,
         },
         "autosync": TRADE_REGISTRY_AUTOSYNC_STATUS,
         "memory": memory_snapshot("systemdebug", store=False),
@@ -24473,7 +25205,9 @@ def risk_registry_route():
 @app.route("/riskregistry/check", methods=["GET", "POST"])
 def risk_registry_check_route():
     sync_error = None
-    if request.method == "POST":
+    if request.method == "POST" and _falcon_paper_epoch_selected():
+        sync_error = "FALCON_EPOCH_SHARED_REGISTRY_AUTOSYNC_BLOCKED"
+    elif request.method == "POST":
         try:
             autosync_trade_registry(reason="risk_registry_check")
         except Exception as exc:
@@ -24481,16 +25215,59 @@ def risk_registry_check_route():
     exposure = central_exposure_snapshot()
     registry = central_trade_registry_snapshot(include_trades=False)
 
-    risk_total = int(exposure.get("total_positions_open") or 0)
-    risk_long = int(exposure.get("long_positions_open") or 0)
-    risk_short = int(exposure.get("short_positions_open") or 0)
+    def nonnegative_count(value):
+        if isinstance(value, bool):
+            return None
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if parsed < 0 or str(value).strip() not in {str(parsed), f"{parsed}.0"}:
+            return None
+        return parsed
 
-    registry_total = int(registry.get("open_count") or 0)
+    risk_total = nonnegative_count(exposure.get("total_positions_open"))
+    risk_long = nonnegative_count(exposure.get("long_positions_open"))
+    risk_short = nonnegative_count(exposure.get("short_positions_open"))
+    registry_total = nonnegative_count(registry.get("open_count"))
+    legacy_falcon_count = (
+        nonnegative_count(
+            registry.get("falcon_paper_legacy_quarantined_open_count")
+        )
+        if _falcon_paper_epoch_selected()
+        else 0
+    )
+    epoch_included = exposure.get("falcon_paper_epoch_included") is True
+    if not epoch_included:
+        epoch_falcon_count = 0
+    elif exposure.get("ok") is not True:
+        epoch_falcon_count = None
+    else:
+        epoch_falcon_count = nonnegative_count(
+            exposure.get("falcon_paper_epoch_open_count")
+        )
+
+    comparable_registry_total = None
+    if registry_total is not None and legacy_falcon_count is not None and epoch_falcon_count is not None:
+        if legacy_falcon_count <= registry_total:
+            comparable_registry_total = (
+                registry_total - legacy_falcon_count + epoch_falcon_count
+            )
 
     issues = []
 
-    if exposure.get("source") != "trade_registry":
-        issues.append(f"Risk source não é trade_registry: {exposure.get('source')}")
+    expected_source = (
+        "trade_registry_plus_falcon_paper_epoch"
+        if epoch_included
+        else "trade_registry"
+    )
+    if exposure.get("source") != expected_source:
+        issues.append(
+            f"Risk source incompatível com a epoch selecionada: {exposure.get('source')}"
+        )
+
+    if exposure.get("ok") is not True:
+        issues.append("Snapshot de exposição indisponível ou inválido.")
 
     if not registry.get("loaded"):
         issues.append("Trade Registry não carregado.")
@@ -24498,8 +25275,15 @@ def risk_registry_check_route():
     if not registry.get("ok"):
         issues.append("Trade Registry retornou ok=False.")
 
-    if registry_total != risk_total:
-        issues.append(f"Divergência open_count: registry={registry_total} risk={risk_total}")
+    if any(value is None for value in (risk_total, risk_long, risk_short, registry_total)):
+        issues.append("Contadores de exposição/Registry ausentes ou inválidos.")
+    elif comparable_registry_total is None:
+        issues.append("Não foi possível comparar o Registry legado com a exposição ativa.")
+    elif comparable_registry_total != risk_total:
+        issues.append(
+            "Divergência open_count: registry_efetivo="
+            f"{comparable_registry_total} risk={risk_total}"
+        )
 
     return {
         "ok": len(issues) == 0,
@@ -24515,6 +25299,10 @@ def risk_registry_check_route():
             "loaded": registry.get("loaded"),
             "ok": registry.get("ok"),
             "open_count": registry_total,
+            "legacy_falcon_quarantined_open_count": legacy_falcon_count,
+            "falcon_paper_epoch_included": epoch_included,
+            "falcon_paper_epoch_open_count": epoch_falcon_count,
+            "comparable_open_count": comparable_registry_total,
             "updated_at": registry.get("updated_at"),
             "file": registry.get("trade_registry_file"),
         },
@@ -29986,9 +30774,13 @@ def _awe_estimate_module_stats_from_outcomes(records):
     return stats
 
 
-def _awe_recommend_weights(state=None):
+def _awe_recommend_weights(state=None, outcome_records=None):
     state = state or _awe_load_state()
-    records = _awe_extract_outcome_records()
+    records = (
+        _awe_extract_outcome_records()
+        if outcome_records is None
+        else list(outcome_records)
+    )
     inferred_stats = _awe_estimate_module_stats_from_outcomes(records)
 
     table = []
@@ -30079,8 +30871,18 @@ def _awe_score_with_weights(decision_payload, adaptive_weights):
 def build_adaptive_weight_engine_v1(capital=10000.0, bot=None, symbol=None, side=None, entry=None, stop=None, setup=None, leverage=None, mode=None, intended_live=None, persist=False):
     global ADAPTIVE_WEIGHT_ENGINE_V1_CACHE
     capital = _awe_safe_float(capital, 10000.0)
-    state = _awe_load_state()
-    recommendation = _awe_recommend_weights(state)
+    falcon_epoch_isolated = (
+        str(bot or "").strip().upper() == "FALCON"
+        and _falcon_paper_epoch_selected()
+    )
+    # Historical/global adaptive observations are not evidence for an isolated
+    # Falcon epoch. Apply this even if mode is omitted or differs from PAPER;
+    # never persist its baseline weights over shared legacy adaptive state.
+    state = _awe_default_state() if falcon_epoch_isolated else _awe_load_state()
+    recommendation = _awe_recommend_weights(
+        state,
+        outcome_records=[] if falcon_epoch_isolated else None,
+    )
     adaptive_weights = recommendation.get("weights") or dict(DECISION_SCORE_ENGINE_V1_WEIGHTS)
 
     decision_payload = build_decision_score_engine_v1(
@@ -30132,6 +30934,7 @@ def build_adaptive_weight_engine_v1(capital=10000.0, bot=None, symbol=None, side
         "inputs": decision_payload.get("inputs") or {},
         "evidence_quality": evidence_quality,
         "outcome_records_detected": recommendation.get("outcome_records_detected"),
+        "legacy_adaptive_history_isolated": falcon_epoch_isolated,
         "min_observations_required": ADAPTIVE_WEIGHT_ENGINE_V1_MIN_OBSERVATIONS,
         "base_decision_score_version": decision_payload.get("version"),
         "base_decision_score": decision_payload.get("decision_score"),
@@ -30162,7 +30965,7 @@ def build_adaptive_weight_engine_v1(capital=10000.0, bot=None, symbol=None, side
             "Preparado para futura calibração automática de pesos por acerto/erro dos módulos.",
         ],
     }
-    if persist:
+    if persist and not falcon_epoch_isolated:
         new_state = _awe_load_state()
         for item in recommendation.get("table") or []:
             module = item.get("module")
@@ -30186,6 +30989,9 @@ def build_adaptive_weight_engine_v1(capital=10000.0, bot=None, symbol=None, side
             "evidence_quality": payload.get("evidence_quality"),
         }
         payload["state_saved"] = _awe_save_state(new_state)
+    elif persist:
+        payload["state_saved"] = False
+        payload["persistence_skipped_reason"] = "FALCON_PAPER_EPOCH_ISOLATION"
     else:
         payload["state_saved"] = False
 
@@ -33140,10 +33946,11 @@ def central_telegram_command_loop():
                     else:
                         telegram_send_with_token(token, chat_id, "Comando não reconhecido. Use /help para ver os comandos.")
                 except Exception as exc:
-                    print("ERRO COMANDO CENTRAL:", text, exc)
-                    telegram_send_with_token(token, chat_id, f"⚠️ Erro ao executar {text}: {exc}")
+                    safe_error = _central_telegram_redact_error(exc, token)
+                    print("ERRO COMANDO CENTRAL:", text, safe_error)
+                    telegram_send_with_token(token, chat_id, f"⚠️ Erro ao executar {text}: {safe_error}")
         except Exception as exc:
-            print("ERRO ROTEADOR TELEGRAM CENTRAL:", exc)
+            print("ERRO ROTEADOR TELEGRAM CENTRAL:", _central_telegram_redact_error(exc, token))
 
         time.sleep(2)
 
@@ -33409,6 +34216,18 @@ def central_route_enabled_for_bot(key: str) -> bool:
     return env_bool(f"CENTRAL_ROUTE_{key.upper()}_TELEGRAM", default=default)
 
 
+def _central_telegram_redact_error(value, token=None):
+    """Keep Telegram diagnostics useful without leaking bot credentials."""
+    text = str(value or "")
+    if token:
+        text = text.replace(str(token), "[REDACTED]")
+    return re.sub(
+        r"(?i)(https?://api\.telegram\.org/bot)[^/\s?#]+",
+        r"\1[REDACTED]",
+        text,
+    )
+
+
 def telegram_get_updates_for_token(token, offset=None):
     if not token:
         return [], None
@@ -33419,10 +34238,12 @@ def telegram_get_updates_for_token(token, offset=None):
         url = f"https://api.telegram.org/bot{token}/getUpdates"
         r = requests.get(url, params=params, timeout=25)
         if r.status_code != 200:
-            return [], f"getUpdates {r.status_code}: {r.text[:180]}"
+            return [], _central_telegram_redact_error(
+                f"getUpdates {r.status_code}: {r.text[:180]}", token
+            )
         return r.json().get("result", []), None
     except Exception as exc:
-        return [], f"getUpdates: {exc}"
+        return [], _central_telegram_redact_error(f"getUpdates: {exc}", token)
 
 
 
@@ -33438,7 +34259,10 @@ def telegram_drain_pending_updates(token):
         url = f"https://api.telegram.org/bot{token}/getUpdates"
         r = requests.get(url, params={"timeout": 0}, timeout=10)
         if r.status_code != 200:
-            print(f"WARNING TELEGRAM CENTRAL DRAIN: {r.status_code}: {r.text[:180]}")
+            print(
+                "WARNING TELEGRAM CENTRAL DRAIN:",
+                _central_telegram_redact_error(r.text[:180], token),
+            )
             return None
         updates = r.json().get("result", []) or []
         if not updates:
@@ -33448,7 +34272,7 @@ def telegram_drain_pending_updates(token):
         print(f"TELEGRAM CENTRAL: pendentes ignorados no startup = {len(updates)} | next_offset={next_offset}")
         return next_offset
     except Exception as exc:
-        print("WARNING TELEGRAM CENTRAL DRAIN:", exc)
+        print("WARNING TELEGRAM CENTRAL DRAIN:", _central_telegram_redact_error(exc, token))
         return None
 
 
@@ -33571,11 +34395,12 @@ def telegram_send_with_token(token, chat_id, text, title=None):
             r = requests.post(url, json=payload, timeout=20)
             if r.status_code != 200:
                 ok_all = False
-                print(f"ERRO TELEGRAM SEND {r.status_code}: {r.text[:300]}")
+                safe_error = _central_telegram_redact_error(r.text[:300], token)
+                print(f"ERRO TELEGRAM SEND {r.status_code}: {safe_error}")
             time.sleep(0.35)
         return ok_all
     except Exception as exc:
-        print("ERRO TELEGRAM CENTRAL ROUTER:", exc)
+        print("ERRO TELEGRAM CENTRAL ROUTER:", _central_telegram_redact_error(exc, token))
         return False
 
 
@@ -33843,10 +34668,11 @@ def central_command_router_loop(key: str, cfg: dict):
                         health["last_command_run"] = data_hora_sp_str()
 
         except Exception as exc:
-            print(f"ERRO ROTEADOR TELEGRAM {key}:", exc)
+            safe_error = _central_telegram_redact_error(exc, token)
+            print(f"ERRO ROTEADOR TELEGRAM {key}:", safe_error)
             module = get_bot_module(key)
             if module is not None and hasattr(module, "HEALTH"):
-                module.HEALTH["last_warning"] = f"central router: {exc}"
+                module.HEALTH["last_warning"] = f"central router: {safe_error}"
 
         time.sleep(2)
 
@@ -34630,11 +35456,9 @@ def _central_persistent_registry_startup_admission_v1():
         return {"ok": False, "status": "PERSISTENT_REGISTRY_PATH_INVALID"}
     if not active_text.startswith("/data/"):
         try:
-            environment = getattr(os, "environ", {})
-            render_runtime = (
-                str(environment.get("RENDER", "")).strip().lower() == "true"
-                or bool(environment.get("RENDER_SERVICE_ID"))
-            )
+            env = os.environ
+            render_runtime = str(env.get("RENDER", "")).strip().lower() == "true"
+            render_runtime = render_runtime or bool(env.get("RENDER_SERVICE_ID"))
         except Exception:
             return {"ok": False, "status": "RENDER_RUNTIME_IDENTITY_UNAVAILABLE"}
         if render_runtime:
@@ -34642,20 +35466,18 @@ def _central_persistent_registry_startup_admission_v1():
         return {"ok": True, "status": "NON_PERSISTENT_PATH_NOT_GATED"}
 
     try:
-        persistent_root = Path("/data").resolve()
-        active = active.resolve()
-        active.relative_to(persistent_root)
-        active_text = str(active).replace("\\", "/")
+        resolved = active.resolve()
+        resolved.relative_to(Path("/data").resolve())
+        if str(resolved) != str(active):
+            return {"ok": False, "status": "PERSISTENT_REGISTRY_PATH_REDIRECTED"}
     except Exception:
         return {"ok": False, "status": "PERSISTENT_REGISTRY_PATH_OUTSIDE_DATA"}
 
-    if os.name != "nt":
-        try:
-            mount_check = getattr(Path("/data"), "is_mount", None)
-            if not callable(mount_check) or not mount_check():
-                return {"ok": False, "status": "PERSISTENT_DATA_MOUNT_NOT_VERIFIED"}
-        except Exception:
+    try:
+        if os.name != "nt" and not Path("/data").is_mount():
             return {"ok": False, "status": "PERSISTENT_DATA_MOUNT_NOT_VERIFIED"}
+    except Exception:
+        return {"ok": False, "status": "PERSISTENT_DATA_MOUNT_NOT_VERIFIED"}
 
     try:
         if not active.is_file():
@@ -34665,10 +35487,14 @@ def _central_persistent_registry_startup_admission_v1():
         if not callable(read_json) or not callable(shape_errors_fn):
             return {"ok": False, "status": "PERSISTENT_REGISTRY_VALIDATOR_UNAVAILABLE"}
         registry = read_json(active)
-        required_fields = {"version", "open_trades", "closed_trades"}
-        if not isinstance(registry, dict) or not required_fields.issubset(registry):
-            return {"ok": False, "status": "PERSISTENT_TRADE_REGISTRY_INVALID_SHAPE"}
-        if shape_errors_fn(registry):
+        # Match the runtime reader, not the more permissive legacy importer.
+        if (
+            not isinstance(registry, dict) or registry.get("ok", True) is not True
+            or not isinstance(registry.get("version"), str) or not registry["version"].strip()
+            or not isinstance(registry.get("open_trades"), dict)
+            or not isinstance(registry.get("closed_trades"), (dict, list))
+            or shape_errors_fn(registry)
+        ):
             return {"ok": False, "status": "PERSISTENT_TRADE_REGISTRY_INVALID_SHAPE"}
     except Exception:
         return {"ok": False, "status": "PERSISTENT_TRADE_REGISTRY_READ_FAILED"}
@@ -34687,11 +35513,7 @@ def start_central_runtime_once():
             else "PERSISTENT_REGISTRY_STARTUP_BLOCKED"
         )
         raise RuntimeError(f"CENTRAL_RUNTIME_STARTUP_BLOCKED:{reason}")
-    print(
-        "CENTRAL RUNTIME PHASE: registry_admission_passed "
-        f"status={admission.get('status')}",
-        flush=True,
-    )
+    print(f"CENTRAL RUNTIME PHASE: registry_admission_passed status={admission.get('status')}", flush=True)
 
     with CENTRAL_RUNTIME_LOCK:
         if CENTRAL_RUNTIME_STARTED:
@@ -34714,15 +35536,15 @@ def start_central_runtime_once():
     memory_snapshot("before_start_bots", store=True, print_log=True)
     print("CENTRAL RUNTIME PHASE: after_startup_memory_snapshot", flush=True)
     print("CENTRAL RUNTIME PHASE: before_enabled_bot_loading", flush=True)
-    start_enabled_bots()
+    if start_enabled_bots() is False:  # Shutdown during Falcon PAPER epoch import.
+        return
     print("CENTRAL RUNTIME PHASE: after_enabled_bot_loading", flush=True)
     memory_snapshot("after_start_bots", store=True, print_log=True)
     force_gc_if_needed("after_start_bots", force=True)
 
     threading.Thread(target=central_watchdog_loop, daemon=True).start()
     threading.Thread(
-        target=memory_monitor_loop,
-        name="central-memory-monitor",
+        target=memory_monitor_loop, name="central-memory-monitor",
         daemon=True,
     ).start()
 
@@ -34799,6 +35621,10 @@ def start_central_runtime_once():
 
     start_central_command_routers()
     with CENTRAL_RUNTIME_LOCK:
+        falcon = LOADED_BOTS.get("FALCON")
+        if (getattr(falcon, "FALCON_PAPER_EPOCH_CONFIGURED", False) is True
+                and getattr(falcon, "FALCON_MODE", None) == "PAPER" and RUNTIME_DRAIN.is_draining()):
+            return
         CENTRAL_RUNTIME_READY = all(
             not env_bool(cfg["enabled_env"], default=False)
             or (key in LOADED_BOTS and key in BOT_THREADS_STARTED)
@@ -37956,7 +38782,7 @@ def trade_lifecycle_manager_v1_summary_route():
 @app.route("/paperhealth")
 def paper_lifecycle_health_alias_route():
     try:
-        return paper_lifecycle_health()
+        return _paper_diagnostic_response(paper_lifecycle_health, for_http=True)
     except Exception as exc:
         return {
             "ok": False,
@@ -37972,7 +38798,7 @@ def paper_lifecycle_health_alias_route():
 def paper_lifecycle_positions_alias_route():
     try:
         status = request.args.get("status")
-        return get_paper_lifecycle_positions(status=status)
+        return _paper_diagnostic_response(get_paper_lifecycle_positions, status=status, for_http=True)
     except Exception as exc:
         return {
             "ok": False,
@@ -37987,7 +38813,7 @@ def paper_lifecycle_positions_alias_route():
 def paper_lifecycle_log_alias_route():
     try:
         limit = _request_limit(default=50, max_value=300) if "_request_limit" in globals() else int(request.args.get("limit", "50"))
-        return read_paper_lifecycle_log(limit=limit)
+        return _paper_diagnostic_response(read_paper_lifecycle_log, limit=limit, for_http=True)
     except Exception as exc:
         return {
             "ok": False,
@@ -38057,41 +38883,41 @@ def paper_lifecycle_test_close_alias_route():
 @app.route("/paper/integrated/positions")
 def paper_integrated_positions_alias_route():
     try:
-        return get_paper_integrated_open_positions()
+        return paper_integrated_open_route()
     except Exception as exc:
         return {
             "ok": False,
             "route": "/paperintegratedpositions",
             "module": "paper_executor_integrated",
-            "error": str(exc),
-        }, 500
+            "error": type(exc).__name__,
+        }, 500, {"Cache-Control": "no-store"}
 
 
 @app.route("/paperintegratedhealth")
 def paper_integrated_health_alias_route():
     try:
-        return paper_integrated_health()
+        return paper_integrated_health_route()
     except Exception as exc:
         return {
             "ok": False,
             "route": "/paperintegratedhealth",
             "module": "paper_executor_integrated",
-            "error": str(exc),
-        }, 500
+            "error": type(exc).__name__,
+        }, 500, {"Cache-Control": "no-store"}
 
 
 @app.route("/paperintegratedlog")
 def paper_integrated_log_alias_route():
     try:
         limit = _request_limit(default=50, max_value=300) if "_request_limit" in globals() else int(request.args.get("limit", "50"))
-        return read_paper_integrated_log(limit=limit)
+        return _paper_executor_http_response(read_paper_integrated_log(limit=limit, for_http=True))
     except Exception as exc:
         return {
             "ok": False,
             "route": "/paperintegratedlog",
             "module": "paper_executor_integrated",
-            "error": str(exc),
-        }, 500
+            "error": type(exc).__name__,
+        }, 500, {"Cache-Control": "no-store"}
 
 
 @app.route("/paper/routes")

@@ -149,6 +149,7 @@ def test_meme_risk_manager_timeout_blocks_entry_and_records_only_block():
         "requests": SimpleNamespace(post=timeout_post),
         "CENTRAL_BASE_URL": "https://central.invalid",
         "CENTRAL_RISK_TIMEOUT_SECONDS": 10,
+        "MEME_EXECUTION_MODE": "PAPER",
         "central_personal_http_auth": lambda _url: ("synthetic-user", "synthetic-password"),
         "nome_limpo": lambda value: str(value or "").replace("/USDT", "USDT"),
         "data_hora_sp_str": lambda: "synthetic-time",
